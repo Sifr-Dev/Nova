@@ -42,9 +42,11 @@ source. The two helper definitions deliberately use different parameter
 names (``x`` vs ``y``): race_check keys mutex identity by variable name
 file-wide, so reusing one name in both helper signatures would be misread
 as the same mutex being acquired twice. ``Mutex::lock(&m)`` spelling is
-avoided for the same documented reason (race_check double-counts it as a
-reentrant acquire); the spellings generated are ``lock(m)``,
-``try_lock(m)``, ``lock(&m)``, ``m.lock()`` and ``m.try_lock()``.
+also avoided here because the checker subset cannot parse ``::`` calls
+(see the rank family above; race_check handles that spelling -- see the
+``Mutex::lock`` regression snippet tests in ``tools/race_check.py``); the
+spellings generated are ``lock(m)``, ``try_lock(m)``, ``lock(&m)``,
+``m.lock()`` and ``m.try_lock()``.
 
 A deterministic CLI subset (5 seeds x 4 families) additionally runs the
 real entry points as subprocesses -- ``python3 tools/race_check.py

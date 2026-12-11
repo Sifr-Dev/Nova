@@ -13,7 +13,7 @@ check_source() raises ParseError before any type/effect/borrow checking.
 """
 from __future__ import annotations
 from . import ast_nodes as A
-from .lexer import ParseError, tokenize
+from .lexer import ParseError, Token, tokenize
 
 I64_MIN, I64_MAX = -(2**63), 2**63 - 1
 
@@ -47,6 +47,29 @@ class Parser:
     def error(self, msg, code="SV205"):
         t = self.peek()
         raise ParseError(msg, t.line, t.col, code)
+
+    # `>>` lexes as one shift token, but at the end of nested type arguments
+    # it closes two `<` generics (GRAMMAR.md §1). _eat_gt consumes one `>`
+    # at a time, splitting `>>` and leaving a synthetic `>` for the outer type.
+    def _at_gt(self):
+        return self.peek().kind in (">", ">>")
+
+    def _eat_gt(self):
+        t = self.peek()
+        if t.kind == ">":
+            self.pos += 1
+            return True
+        if t.kind == ">>":
+            self.toks[self.pos] = Token(">", ">", t.line, t.col + 1)
+            return True
+        return False
+
+    def _expect_gt(self):
+        if self._eat_gt():
+            return
+        t = self.peek()
+        raise ParseError(f"expected '>', got {t.kind!r} ({t.text!r})",
+                         t.line, t.col, "SV205")
 
     def _semi(self, what="statement"):
         """Require ';' after a simple statement (SV201). No ASI."""
@@ -125,12 +148,12 @@ class Parser:
             name = self.expect("IDENT").text  # last segment names the type
         args = []
         if self.eat("<"):
-            if not self.at(">"):
+            if not self._at_gt():
                 while True:
                     args.append(self.parse_type())
                     if not self.eat(","):
                         break
-            self.expect(">")
+            self._expect_gt()
         return A.PathType(name, args, t.line, t.col)
 
     # -- blocks / statements --

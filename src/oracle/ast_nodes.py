@@ -21,7 +21,7 @@ class Unary:
     operand: object
 @dataclass
 class Binary:
-    op: str  # + - * / % == != < <= > >= && ||
+    op: str  # + - * / % << >> == != < <= > >= && ||
     left: object
     right: object
 @dataclass

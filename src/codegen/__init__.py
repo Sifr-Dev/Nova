@@ -3,11 +3,15 @@
     from codegen import compile_source, compile_file, CodegenError
     Path("hello").write_bytes(compile_source('fn main() { print("hi"); }'))
     Path("fib").write_bytes(compile_source(Path("fib.nova").read_text()))
+    Path("fib").write_bytes(compile_source(src, opt_level=1))  # -O1
 
 `lower_source` returns a `CompiledProgram` (legacy literal subset,
 exact stdout payload + exit code) or a `MachineProgram` (general
 subset: real calls/registers/stack code, value computed at runtime).
-See compiler.py's module docstring for the exact subsets.
+`opt_level=1` enables constant folding + binary-op peepholes for the
+general path (default 0 = historical naive codegen). See
+compiler.py's module docstring and OPTIMIZATIONS.md for the exact
+subsets, the cost model, and measured numbers.
 """
 from .compiler import (
     CodegenError,
@@ -18,7 +22,9 @@ from .compiler import (
     compile_program,
     compile_source,
     default_output_path,
+    fold_expr,
     lower_source,
+    wrap_i64,
 )
 
 __version__ = "0.1.0"

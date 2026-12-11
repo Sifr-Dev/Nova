@@ -641,9 +641,356 @@ fn projection_rejections_sv205() {
     assert_eq!(err_code("fn f<T>(x: <T as Iterator>::Item"), "SV205"); // truncated
 }
 
+fn let_parts(stmt: &Stmt) -> (&Option<TypeExpr>, &Expr) {
+    let Stmt::Let { ty, value, .. } = stmt else {
+        panic!("expected let, got {stmt:?}")
+    };
+    (ty, value)
+}
+
+fn cast_parts(expr: &Expr) -> (CastOp, &Expr, &TypeExpr) {
+    let Expr::Cast {
+        expr: inner,
+        op,
+        ty,
+        ..
+    } = expr
+    else {
+        panic!("expected cast, got {expr:?}")
+    };
+    (*op, inner, ty)
+}
+
+fn dyn_trait_segments(ty: &TypeExpr) -> &[nova_parser::lexer::Token] {
+    let TypeExpr::Dyn { trait_ref, .. } = ty else {
+        panic!("expected dyn type, got {ty:?}")
+    };
+    let TraitRef::Path { segments, .. } = trait_ref.as_ref() else {
+        panic!("expected path trait ref, got {trait_ref:?}")
+    };
+    segments
+}
+
+fn path_type_name(ty: &TypeExpr) -> &str {
+    let TypeExpr::Path { segments, .. } = ty else {
+        panic!("expected path type, got {ty:?}")
+    };
+    segments[0].text.as_str()
+}
+
 #[test]
 fn comments_and_trivia_roundtrip() {
     let src = "// hi\nfn f() { /* block */ let x = 1; }\n";
     let f = ok(src);
     assert_eq!(f.reconstruct(), src);
+}
+
+// -- dyn Trait types + casts (spec/dynamic.md DY-DYN/DY-CAST/DY-GRAMMAR) --
+
+const DYN_TRAIT_FIXTURE: &str =
+    include_str!("../../../conformance/legal/dynamic_dyn_trait.nova");
+
+#[test]
+fn dyn_trait_conformance_fixture_parses() {
+    // conformance/legal/dynamic_dyn_trait.nova: owned + `&` dyn dispatch,
+    // plain-`as` upcasts, `is`/`as?` on dyn.
+    let f = ok(DYN_TRAIT_FIXTURE);
+    assert_eq!(f.items.len(), 6);
+    assert!(matches!(
+        &f.items[0],
+        Decl::Trait { name, .. } if name.text == "Shape"
+    ));
+    let Decl::Fn(func) = &f.items[5] else {
+        panic!("expected main fn, got {:?}", f.items[5])
+    };
+    assert_eq!(func.name.text, "main");
+    assert_eq!(func.body.stmts.len(), 7);
+
+    // let d: &dyn Shape = &rect as dyn Shape;
+    let (ty, value) = let_parts(&func.body.stmts[1]);
+    let ty = ty.as_ref().expect("&dyn Shape annotation");
+    assert_eq!(ty.span().slice(DYN_TRAIT_FIXTURE), "&dyn Shape");
+    let TypeExpr::Ref { inner, mutable, .. } = ty else {
+        panic!("expected &dyn, got {ty:?}")
+    };
+    assert!(mutable.is_none());
+    assert_eq!(dyn_trait_segments(inner)[0].text, "Shape");
+    assert_eq!(inner.span().slice(DYN_TRAIT_FIXTURE), "dyn Shape");
+    assert_eq!(
+        value.span().slice(DYN_TRAIT_FIXTURE),
+        "&rect as dyn Shape"
+    );
+    let (op, src_expr, cast_ty) = cast_parts(value);
+    assert_eq!(op, CastOp::As);
+    assert!(
+        matches!(src_expr, Expr::Unary { mutable: None, .. }),
+        "cast source is the whole `&rect`: {src_expr:?}"
+    );
+    assert_eq!(dyn_trait_segments(cast_ty)[0].text, "Shape");
+
+    // if d is Rect { ... }
+    let Stmt::BlockStmt(Expr::If { cond, .. }) = &func.body.stmts[3] else {
+        panic!("expected if stmt, got {:?}", func.body.stmts[3])
+    };
+    let (op, _, cast_ty) = cast_parts(cond);
+    assert_eq!(op, CastOp::Is);
+    assert_eq!(path_type_name(cast_ty), "Rect");
+
+    // match d as? &Circle { ... }
+    let Stmt::BlockStmt(Expr::Match { scrutinee, .. }) = &func.body.stmts[4] else {
+        panic!("expected match stmt, got {:?}", func.body.stmts[4])
+    };
+    let (op, _, cast_ty) = cast_parts(scrutinee);
+    assert_eq!(op, CastOp::AsQuestion);
+    let TypeExpr::Ref { inner, .. } = cast_ty else {
+        panic!("expected &Circle cast target, got {cast_ty:?}")
+    };
+    assert_eq!(path_type_name(inner), "Circle");
+
+    // let owned: dyn Shape = Rect { w: 2, h: 5 } as dyn Shape;
+    let (ty, value) = let_parts(&func.body.stmts[5]);
+    let ty = ty.as_ref().expect("dyn Shape annotation");
+    assert_eq!(dyn_trait_segments(ty)[0].text, "Shape");
+    let (op, src_expr, _) = cast_parts(value);
+    assert_eq!(op, CastOp::As);
+    assert!(matches!(src_expr, Expr::StructLit { .. }));
+
+    // tail: match owned as? Rect { ... }
+    let Expr::Match { scrutinee, .. } = func.body.tail.as_deref().expect("tail match") else {
+        panic!("expected tail match")
+    };
+    let (op, _, cast_ty) = cast_parts(scrutinee);
+    assert_eq!(op, CastOp::AsQuestion);
+    assert_eq!(path_type_name(cast_ty), "Rect");
+
+    assert_eq!(f.reconstruct(), DYN_TRAIT_FIXTURE);
+}
+
+#[test]
+fn dyn_type_in_all_type_positions_and_generic_trait() {
+    let src = r#"struct Holder { shape: dyn Shape, store: &mut dyn Store<i64>, }
+type ShapeAlias = dyn Shape;
+fn take(v: dyn Shape, w: &dyn Shape) -> dyn Shape { v }
+fn boxed(v: Vec<dyn Shape>) -> (dyn Shape, i64) { fail .Todo; }
+"#;
+    let f = ok(src);
+    // struct fields: plain dyn + `&mut` dyn with a fully applied generic trait
+    let Decl::Struct { fields, .. } = &f.items[0] else {
+        panic!("expected struct")
+    };
+    assert_eq!(dyn_trait_segments(&fields[0].ty)[0].text, "Shape");
+    let TypeExpr::Ref {
+        inner, mutable, ..
+    } = &fields[1].ty
+    else {
+        panic!("expected &mut dyn field, got {:?}", fields[1].ty)
+    };
+    assert!(mutable.is_some());
+    assert_eq!(fields[1].ty.span().slice(src), "&mut dyn Store<i64>");
+    let TypeExpr::Dyn { trait_ref, .. } = inner.as_ref() else {
+        panic!("expected dyn, got {inner:?}")
+    };
+    let TraitRef::Path { segments, args, .. } = trait_ref.as_ref() else {
+        panic!("expected path trait ref, got {trait_ref:?}")
+    };
+    assert_eq!(segments[0].text, "Store");
+    assert_eq!(args.len(), 1);
+    assert!(
+        matches!(&args[0], TypeArg::Type(t) if path_type_name(t) == "i64")
+    );
+    // type alias
+    let Decl::TypeAlias { ty, .. } = &f.items[1] else {
+        panic!("expected type alias")
+    };
+    assert_eq!(dyn_trait_segments(ty)[0].text, "Shape");
+    // params (owned + borrowed) and return type
+    let Decl::Fn(take) = &f.items[2] else {
+        panic!("expected take fn")
+    };
+    let Param::Named { ty: p0, .. } = &take.params[0] else {
+        panic!("param 0")
+    };
+    let Param::Named { ty: p1, .. } = &take.params[1] else {
+        panic!("param 1")
+    };
+    assert_eq!(dyn_trait_segments(p0)[0].text, "Shape");
+    assert!(matches!(p1, TypeExpr::Ref { inner, .. } if matches!(inner.as_ref(), TypeExpr::Dyn { .. })));
+    assert_eq!(
+        dyn_trait_segments(take.ret.as_ref().unwrap())[0].text,
+        "Shape"
+    );
+    // dyn nested in a generic argument and a tuple return type
+    let Decl::Fn(boxed) = &f.items[3] else {
+        panic!("expected boxed fn")
+    };
+    let Param::Named { ty: p0, .. } = &boxed.params[0] else {
+        panic!("param 0")
+    };
+    let TypeExpr::Path { args, .. } = p0 else {
+        panic!("expected Vec<...> param, got {p0:?}")
+    };
+    assert!(matches!(&args[0], TypeArg::Type(t) if matches!(t.as_ref(), TypeExpr::Dyn { .. })));
+    let TypeExpr::Tuple { elems, .. } = boxed.ret.as_ref().unwrap() else {
+        panic!("expected tuple return")
+    };
+    assert!(matches!(&elems[0], TypeExpr::Dyn { .. }));
+    assert_eq!(f.reconstruct(), src);
+}
+
+#[test]
+fn dyn_malformed_forms_are_e_dyn004() {
+    // Bare dyn, multi-trait `dyn A + B` (no + chains in v1), associated
+    // bindings, and non-trait shapes are E-DYN004 in every type position.
+    for src in [
+        "fn main() { let x: dyn = 1; }",
+        "fn f() -> dyn { fail .Todo; }",
+        "fn main() { let d: dyn Shape + Named = rect as dyn Shape; }",
+        "fn f(c: &dyn Container + Clone) {}",
+        "fn main() { let d = rect as dyn Shape + Named; }",
+        "fn main() { let d: dyn Trait<Item = i64> = x; }",
+        "fn main() { let d: dyn &Shape = x; }",
+        "fn main() { let d: dyn (Shape) = x; }",
+    ] {
+        assert_eq!(err_code(src), "E-DYN004", "src: {src}");
+    }
+    // The conformance illegal fixture carries the same primary code.
+    let illegal = include_str!("../../../conformance/illegal/dynamic_dyn_multi_trait.nova");
+    assert_eq!(err_code(illegal), "E-DYN004");
+}
+
+#[test]
+fn dyn_and_is_remain_contextual_identifiers() {
+    // `dyn`/`is` are contextual (DY-GRAMMAR): ordinary identifiers and
+    // field names keep working outside type/cast position.
+    let src = "fn f() -> i64 {\n    let dyn = 1;\n    let is = 2;\n    dyn + is\n}\n";
+    let f = ok(src);
+    assert_eq!(f.reconstruct(), src);
+    ok("struct S { dyn: i64, is: i64 }");
+    ok("fn g(x: i64) -> i64 { x.is }");
+    // A variable named `dyn` as a cast source, target spelled `dyn Shape`.
+    let f = ok("fn h() { let d: dyn Shape = dyn as dyn Shape; }");
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("fn")
+    };
+    let (_, value) = let_parts(&func.body.stmts[0]);
+    let (op, src_expr, cast_ty) = cast_parts(value);
+    assert_eq!(op, CastOp::As);
+    assert!(
+        matches!(src_expr, Expr::Path(p) if p.segments[0].text == "dyn"),
+        "source is the variable `dyn`: {src_expr:?}"
+    );
+    assert_eq!(dyn_trait_segments(cast_ty)[0].text, "Shape");
+}
+
+#[test]
+fn cast_forms_and_precedence() {
+    // DY-CAST: `is`/`as`/`as?`/`as!`; cast binds looser than postfix
+    // call/index/field/`?` and unary `&`, tighter than binary operators.
+    let src = r#"fn f() -> Bool {
+    let a = &rect as dyn Shape;
+    let b = x.field as? &Circle;
+    let c = m() as! Rect;
+    let t = may()? as? Rect;
+    let u = &mut y as dyn Shape;
+    let v = e is Rect == true;
+    e is dyn Shape
+}
+"#;
+    let f = ok(src);
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("fn")
+    };
+
+    let (_, value) = let_parts(&func.body.stmts[0]);
+    let (op, src_expr, _) = cast_parts(value);
+    assert_eq!(op, CastOp::As);
+    assert!(matches!(src_expr, Expr::Unary { mutable: None, .. }));
+
+    let (_, value) = let_parts(&func.body.stmts[1]);
+    let (op, src_expr, cast_ty) = cast_parts(value);
+    assert_eq!(op, CastOp::AsQuestion);
+    assert!(
+        matches!(src_expr, Expr::Field { name, .. } if name.text == "field"),
+        "cast applies to the field: {src_expr:?}"
+    );
+    assert!(matches!(cast_ty, TypeExpr::Ref { .. }));
+
+    let (_, value) = let_parts(&func.body.stmts[2]);
+    let (op, src_expr, cast_ty) = cast_parts(value);
+    assert_eq!(op, CastOp::AsBang);
+    assert!(matches!(src_expr, Expr::Call { .. }));
+    assert_eq!(path_type_name(cast_ty), "Rect");
+    assert_eq!(value.span().slice(src), "m() as! Rect");
+
+    let (_, value) = let_parts(&func.body.stmts[3]);
+    let (op, src_expr, _) = cast_parts(value);
+    assert_eq!(op, CastOp::AsQuestion);
+    assert!(
+        matches!(src_expr, Expr::Try { .. }),
+        "postfix `?` binds tighter than the cast: {src_expr:?}"
+    );
+
+    let (_, value) = let_parts(&func.body.stmts[4]);
+    let (op, src_expr, _) = cast_parts(value);
+    assert_eq!(op, CastOp::As);
+    assert!(matches!(src_expr, Expr::Unary { mutable: Some(_), .. }));
+
+    // Cast is a multiplicative operand: `(e is Rect) == true`.
+    let (_, value) = let_parts(&func.body.stmts[5]);
+    let Expr::Binary { left, .. } = value else {
+        panic!("expected == expression, got {value:?}")
+    };
+    let (op, _, _) = cast_parts(left);
+    assert_eq!(op, CastOp::Is);
+
+    // `is` with a dyn target; operator token text is preserved.
+    let tail = func.body.tail.as_deref().expect("tail cast");
+    let (op, _, cast_ty) = cast_parts(tail);
+    assert_eq!(op, CastOp::Is);
+    assert_eq!(dyn_trait_segments(cast_ty)[0].text, "Shape");
+    let Expr::Cast { op_tok, .. } = tail else {
+        panic!("cast");
+    };
+    assert_eq!(op_tok.text, "is");
+
+    // A cast with no target type is an expected-token error.
+    assert_eq!(err_code("fn f() { let x = e as?; }"), "SV205");
+    assert_eq!(err_code("fn f() { let x = e is; }"), "SV205");
+    assert_eq!(f.reconstruct(), src);
+}
+
+#[test]
+fn chained_casts_are_e_dyn008() {
+    // Casts are non-associative (DY-CAST): a second cast operator in the
+    // same expression is rejected at parse time with E-DYN008.
+    for src in [
+        "fn f() { let x = e as? Rect as? Circle; }",
+        "fn f() { let x = e is Rect is Bool; }",
+        "fn f() { let x = e as Rect as dyn Shape; }",
+    ] {
+        assert_eq!(err_code(src), "E-DYN008", "src: {src}");
+    }
+    // Parenthesised casts are separate expressions and parse fine.
+    ok("fn f() { let x = (e as? Rect) as? Circle; }");
+}
+
+#[test]
+fn as_question_and_as_bang_are_single_tokens() {
+    use nova_parser::lexer::{tokenize, TokenKind};
+    let toks = tokenize("fn f() { let x = e as? Rect; let y = e as! Rect; }").unwrap();
+    let casts: Vec<_> = toks
+        .iter()
+        .filter(|t| matches!(t.kind, TokenKind::AsQuestion | TokenKind::AsBang))
+        .collect();
+    assert_eq!(casts.len(), 2);
+    assert_eq!((casts[0].kind, casts[0].text.as_str()), (TokenKind::AsQuestion, "as?"));
+    assert_eq!((casts[1].kind, casts[1].text.as_str()), (TokenKind::AsBang, "as!"));
+    // Spaced `as ?` stays two tokens (plain `as` + postfix `?`).
+    let spaced = tokenize("e as ?").unwrap();
+    assert!(
+        spaced
+            .iter()
+            .any(|t| t.kind == TokenKind::As && t.text == "as")
+    );
+    assert!(spaced.iter().any(|t| t.kind == TokenKind::Question));
 }

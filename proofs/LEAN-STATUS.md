@@ -1,6 +1,6 @@
 # Lean status — UNAVAILABLE (no Lean proof claimed)
 
-Checked 2026-12-11 (~04:28–04:36 +02:00). **Lean/Lake are not available on this
+Checked 2026-12-11 (~04:28–04:40 +02:00). **Lean/Lake are not available on this
 host, so no Lean file was created and nothing Lean-related is claimed as
 proved.** In particular `proofs/lean/NumericTraps.lean` does **not** exist;
 creating an unbuilt `.lean` file was deliberately avoided because it could be
@@ -36,8 +36,8 @@ Notes / near-misses ruled out:
 
 ### 1. Existing committed verifier: `proofs/numeric_traps.py` — 1232/1232 cases
 
-From the Nova root, `python3 proofs/numeric_traps.py --check` was run three
-times during this session. Case results were identical every time:
+From the Nova root, `python3 proofs/numeric_traps.py --check` was run
+repeatedly during this session. Case results were identical every time:
 
 ```text
 oracle tier (+,-,*,/,%,neg): 252/252 pass
@@ -72,7 +72,9 @@ was concurrently editing the tree (`src/oracle/lexer.py` mtime 04:31:52,
 `proofs/NUMERIC-TRAPS.md` is **not** claimed fresh as of writing; it should be
 regenerated (`python3 proofs/numeric_traps.py`) once those edits settle.
 This status file deliberately does not regenerate it (would race the sibling
-edits). The 1232/1232 case-pass result itself was reproduced on every run.
+edits). The 1232/1232 case-pass result itself was reproduced on every run
+(including a 04:40 run, by which time the shift probe had changed again to
+`Trap('internal')` — sibling shift work in flight — with counts unchanged).
 
 ### 2. Supplementary scratch-Int add/mul exhaustion (run for this check)
 

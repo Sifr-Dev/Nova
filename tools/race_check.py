@@ -734,11 +734,19 @@ class _Checker:
         masked = self.masked
         out: list[tuple[int, int, str]] = []
         seen_tok: set[int] = set()
+        seen_spans: list[tuple[int, int]] = []
 
         def push(tok: int, end: int, chain: str) -> None:
             if tok in seen_tok:
                 return
+            # One call can match two spellings (``Mutex::lock(&m)`` also
+            # matches the free ``lock(&m)`` pattern at the ``lock`` token);
+            # a token-only dedup counted it twice as a reentrant acquire.
+            if any(tok < span_end and span_start < end
+                   for span_start, span_end in seen_spans):
+                return
             seen_tok.add(tok)
+            seen_spans.append((tok, end))
             out.append((tok, end, _root_of(chain)))
 
         for m in re.finditer(
@@ -1361,6 +1369,23 @@ class RaceCheckSnippetTests(unittest.TestCase):
             "    Ok(v)\n"
             "}\n")
 
+    def test_legal_mutex_path_lock_spelling_not_double_counted(self) -> None:
+        # Regression: ``Mutex::lock(&m)`` matched both the ``Mutex::``
+        # pattern (token = ``Mutex``) and the free ``lock(&m)`` pattern
+        # (token = ``lock``), so one acquire was counted twice and
+        # spuriously flagged lock-reentrant/NOVA-R004.
+        self.assertClean(
+            "fn f() -> Result<i64, str> !{alloc, sync, Suspend} {\n"
+            "    let a = Mutex::new(rank: 10, 0)?;\n"
+            "    let b = Mutex::new(rank: 20, 0)?;\n"
+            "    let ga = Mutex::lock(&a)?;\n"
+            "    let gb = Mutex::try_lock(&b)?;\n"
+            "    let v = Guard::get(&gb);\n"
+            "    release(gb);\n"
+            "    release(ga);\n"
+            "    Ok(v)\n"
+            "}\n")
+
     def test_legal_guard_released_before_join(self) -> None:
         self.assertClean(
             "fn f(m: &Mutex<i64>) -> Result<i64, str> "
@@ -1538,6 +1563,18 @@ class RaceCheckSnippetTests(unittest.TestCase):
             "fn f(a: &Mutex<i64>) -> Result<i64, str> !{alloc, sync, Suspend} {\n"
             "    let g1 = lock(a)?;\n"
             "    let g2 = lock(a)?;\n"
+            "    Ok(0)\n"
+            "}\n",
+            [("lock-reentrant", "NOVA-R004")])
+
+    def test_illegal_reentrant_mutex_path_lock(self) -> None:
+        # Companion to the double-count regression above: two distinct
+        # ``Mutex::lock(&m)`` calls are still one reentrant acquire each,
+        # so dedup must not suppress a genuine second acquisition.
+        self.assertHits(
+            "fn f(m: &Mutex<i64>) -> Result<i64, str> !{sync, Suspend} {\n"
+            "    let g1 = Mutex::lock(&m)?;\n"
+            "    let g2 = Mutex::lock(&m)?;\n"
             "    Ok(0)\n"
             "}\n",
             [("lock-reentrant", "NOVA-R004")])

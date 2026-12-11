@@ -3,6 +3,13 @@
 Semantics pinned by SPEC-0001 (Numerics row) + text.md (Display row):
   * ints are i64; runtime overflow / div0 / min/-1 trap with exit code 101,
     never wrap. Literal overflow is a ParseError (compile time), see parser.
+  * shifts (SEMANTICS.md §4, delta<</delta>>): amount outside [0, 64) traps
+    "bad-shift" (101); `<<` is exact `a * 2**s` through `_checked` (a result
+    outside i64 traps "overflow" -- §4's "result in width" read with the
+    never-wrap rule, the interpretation flagged in proofs/NUMERIC-TRAPS.md);
+    `>>` is arithmetic (sign-extending floor). The oracle skeleton does no
+    constant folding, so a literal bad amount also traps here instead of
+    being the full-spec CL-0 `NOVA-OP004` compile error.
   * evaluation is strictly left-to-right: binary operands, call arguments,
     let/assign RHS, each in source order. && / || short-circuit.
   * print(x) is the only output effect; it goes to FakeWorld (recorded,
@@ -737,6 +744,19 @@ class Interpreter:
         if not ints:
             raise Trap("type", f"'{op}' needs int operands, got "
                                f"{type(left).__name__} and {type(right).__name__}")
+        if op in ("<<", ">>"):
+            # Amount is validated only after both operands evaluated (SM-E2
+            # left-to-right, then delta; SEMANTICS.md §4). Width is 64: the
+            # oracle's only integer type is i64.
+            if right < 0 or right >= 64:
+                raise Trap("bad-shift", f"shift amount {right} outside [0, 64) for i64")
+            if op == "<<":
+                # Python `<<` on a non-negative amount is exact a * 2**s;
+                # _checked traps "overflow" when it leaves i64 (never wraps).
+                return self._checked(left << right)
+            # Python `>>` is arithmetic/floor for negative left too; the
+            # result is always in range, but route it through _checked anyway.
+            return self._checked(left >> right)
         if op == "+": return self._checked(left + right)
         if op == "-": return self._checked(left - right)
         if op == "*": return self._checked(left * right)

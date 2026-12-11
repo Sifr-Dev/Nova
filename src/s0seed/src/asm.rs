@@ -281,6 +281,16 @@ impl Assembler {
     pub fn cmp_r64_imm(&mut self, reg: u8, value: i64) {
         self.alu_r64_imm(7, reg, value);
     }
+    pub fn and_r64_imm(&mut self, reg: u8, value: i64) {
+        self.alu_r64_imm(4, reg, value);
+    }
+
+    pub fn shl_r64_imm(&mut self, reg: u8, count: u8) {
+        self.code.push(rex(true, false, reg >= 8));
+        self.code.push(0xC1);
+        self.code.push(modrm(3, 4, reg));
+        self.code.push(count);
+    }
 
     fn unary_r64(&mut self, ext: u8, reg: u8) {
         self.code.push(rex(true, false, reg >= 8));
@@ -339,6 +349,33 @@ impl Assembler {
         self.code.push(0x0F);
         self.code.push(0xB7);
         self.code.push(modrm(3, src, dst));
+    }
+
+    /// `movzx dst64, byte [base + disp]` (unsigned byte load; used for
+    /// string bytes / index-into-str).
+    pub fn movzx_r64_load_byte(&mut self, dst: u8, base: u8, disp: i32) {
+        self.code.push(rex(true, dst >= 8, base >= 8));
+        self.code.push(0x0F);
+        self.code.push(0xB6);
+        let tail: Vec<u8>;
+        let mode: u8;
+        if disp == 0 && (base & 7) != 5 {
+            mode = 0;
+            tail = Vec::new();
+        } else if (-128..=127).contains(&disp) {
+            mode = 1;
+            tail = vec![disp as i8 as u8];
+        } else {
+            mode = 2;
+            tail = disp.to_le_bytes().to_vec();
+        }
+        if (base & 7) == 4 {
+            self.code.push(modrm(mode, dst, base));
+            self.code.push(0x24); // SIB: [rsp]/[r12]
+        } else {
+            self.code.push(modrm(mode, dst, base));
+        }
+        self.code.extend_from_slice(&tail);
     }
 
     // -- byte stores through a pointer register (itoa scratch) --

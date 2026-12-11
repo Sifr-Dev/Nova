@@ -287,36 +287,43 @@ class MachineProgram:
     ``decls`` are the parsed checker AST declarations; ``to_bytes()``
     (re)generates the direct ELF deterministically. Validation of the
     program-level subset rules happens eagerly in ``__post_init__``.
+    ``opt_level`` selects the optimisation level (0 = naive, the
+    default; 1 = constant folding + binary-op peepholes, see the
+    module docstring).
     """
 
     decls: tuple
+    opt_level: int = 0
 
     def __post_init__(self):
+        _check_opt_level(self.opt_level)
         _validate_general_program(self.decls)
 
     def to_bytes(self) -> bytes:
         """The direct ELF64 executable bytes for this program."""
-        return _generate_general_elf(self.decls)
+        return _generate_general_elf(self.decls, opt_level=self.opt_level)
 
     @property
     def elf_bytes(self) -> bytes:
         return self.to_bytes()
 
 
-def lower_source(source: str):
+def lower_source(source: str, *, opt_level: int = 0):
     """Parse + lower `source`.
 
     Returns :class:`CompiledProgram` for legacy-literal programs
-    (exact stdout payload + exit code known at compile time) and
-    :class:`MachineProgram` for general-subset programs (value
-    computed by the emitted code at runtime). Both expose
-    ``to_bytes()`` / ``elf_bytes``. Raises ``ParseError`` for syntax
-    errors and ``CodegenError`` for anything outside both subsets.
+    (exact stdout payload + exit code known at compile time; the
+    legacy path ignores `opt_level`) and :class:`MachineProgram`
+    for general-subset programs (value computed by the emitted code
+    at runtime). Both expose ``to_bytes()`` / ``elf_bytes``. Raises
+    ``ParseError`` for syntax errors and ``CodegenError`` for
+    anything outside both subsets (or an unsupported `opt_level`).
     """
+    _check_opt_level(opt_level)
     decls = _parse(source)
     if _is_legacy_program(decls):
         return _lower_legacy_decls(decls)
-    return MachineProgram(tuple(decls))
+    return MachineProgram(tuple(decls), opt_level=opt_level)
 
 
 # ---------------------------------------------------------------- ELF emit
@@ -770,7 +777,9 @@ class _FnCtx:
 
 
 class _GeneralCompiler:
-    def __init__(self, decls, asm):
+    def __init__(self, decls, asm, opt_level: int = 0):
+        self.opt_level = _check_opt_level(opt_level)
+        self._opt = self.opt_level >= 1
         self.decls = list(decls)
         self.functions = _validate_general_program(self.decls)
         self.asm = asm
@@ -904,6 +913,8 @@ class _GeneralCompiler:
     # -- expressions (result in RAX) --
     def _gen_expr(self, expr) -> None:
         asm = self.asm
+        if self._opt:
+            expr = fold_expr(expr)  # -O1 constant folding (folding.py)
         if isinstance(expr, _A.IntLit):
             asm.mov_r64_imm(RAX, expr.value)
             return
@@ -982,12 +993,45 @@ class _GeneralCompiler:
             asm.mov_r64_imm(RAX, 0)
             asm.label(l_end)
             return
-        # Naive stack spill: RAX = left (pushed), RCX = right.
-        self._gen_expr(expr.left)
-        asm.push_r64(RAX)
-        self._gen_expr(expr.right)
-        asm.mov_r64_r64(RCX, RAX)
-        asm.pop_r64(RAX)
+        # -O1 peepholes (opt-in; the -O0 path below is byte-identical
+        # to the historical naive spill). Evaluation order is kept:
+        # the left operand is always generated first. A literal RHS
+        # may use ALU-immediate forms; a simple RHS (literal/var/-var)
+        # is loaded straight into RCX after the left operand, so the
+        # push/pop spill of the left value is unnecessary. A simple
+        # RHS cannot trap or call, and a callee cannot mutate this
+        # frame's slots, so loading it after a left-side call still
+        # yields the same value.
+        if self._opt:
+            rv = literal_value(expr.right)
+            if rv is not None and -2**31 <= rv < 2**31:
+                if op == "+":
+                    self._gen_expr(expr.left)
+                    asm.add_r64_imm(RAX, rv)
+                    return
+                if op == "-":
+                    self._gen_expr(expr.left)
+                    asm.sub_r64_imm(RAX, rv)
+                    return
+                if op in _CMP_CC:
+                    self._gen_expr(expr.left)
+                    asm.cmp_r64_imm(RAX, rv)
+                    self._gen_cmp_result(_CMP_CC[op])
+                    return
+            self._gen_expr(expr.left)
+            if not self._gen_simple_into(expr.right, RCX):
+                # Complex RHS (may call): spill left, as at -O0.
+                asm.push_r64(RAX)
+                self._gen_expr(expr.right)
+                asm.mov_r64_r64(RCX, RAX)
+                asm.pop_r64(RAX)
+        else:
+            # Naive stack spill: RAX = left (pushed), RCX = right.
+            self._gen_expr(expr.left)
+            asm.push_r64(RAX)
+            self._gen_expr(expr.right)
+            asm.mov_r64_r64(RCX, RAX)
+            asm.pop_r64(RAX)
         if op == "+":
             asm.add_r64_r64(RAX, RCX)
         elif op == "-":
@@ -1003,16 +1047,57 @@ class _GeneralCompiler:
             asm.mov_r64_r64(RAX, RDX)
         elif op in _CMP_CC:
             asm.cmp_r64_r64(RAX, RCX)
-            l_true, l_end = self._new_label(), self._new_label()
-            asm.mov_r64_imm(RAX, 0)
-            asm.jcc(_CMP_CC[op], l_true)
-            asm.jmp(l_end)
-            asm.label(l_true)
-            asm.mov_r64_imm(RAX, 1)
-            asm.label(l_end)
+            self._gen_cmp_result(_CMP_CC[op])
         else:
             raise CodegenError(
                 f"unsupported binary operator {op!r} in the codegen subset")
+
+    def _gen_cmp_result(self, cc: int) -> None:
+        """Flags (just set by a cmp) -> RAX = 0/1 via a branch pair.
+
+        ``mov`` does not disturb flags, so clearing RAX first is
+        safe. The assembler's ``setcc_r64`` helper cannot be used
+        here: it zeroes its target with ``xor`` *before* ``setcc``,
+        which would destroy the comparison flags it means to read.
+        """
+        asm = self.asm
+        l_true, l_end = self._new_label(), self._new_label()
+        asm.mov_r64_imm(RAX, 0)
+        asm.jcc(cc, l_true)
+        asm.jmp(l_end)
+        asm.label(l_true)
+        asm.mov_r64_imm(RAX, 1)
+        asm.label(l_end)
+
+    def _gen_simple_into(self, expr, reg: int) -> bool:
+        """Emit `expr` into `reg` if it is a simple (non-trapping,
+        non-calling) operand; return False (emitting nothing) if not.
+        Handles literals (after folding, unary-minus literals are
+        already IntLits), variables, and ``-var``/``-literal``."""
+        asm = self.asm
+        if isinstance(expr, _A.IntLit):
+            asm.mov_r64_imm(reg, expr.value)
+            return True
+        if isinstance(expr, _A.BoolLit):
+            asm.mov_r64_imm(reg, 1 if expr.value else 0)
+            return True
+        if isinstance(expr, _A.UnitLit):
+            asm.mov_r64_imm(reg, 0)
+            return True
+        if isinstance(expr, _A.Var):
+            asm.mov_r64_load(reg, RBP, -self._slot_of(expr.name))
+            return True
+        if isinstance(expr, _A.Unary) and expr.op == "-":
+            operand = expr.operand
+            if isinstance(operand, _A.Var):
+                asm.mov_r64_load(reg, RBP, -self._slot_of(operand.name))
+                asm.neg_r64(reg)
+                return True
+            v = literal_value(operand)
+            if v is not None:
+                asm.mov_r64_imm(reg, wrap_i64(-v))
+                return True
+        return False
 
     def _gen_call(self, expr) -> None:
         asm = self.asm
@@ -1107,12 +1192,14 @@ class _GeneralCompiler:
         asm.syscall()
 
 
-def _generate_general_elf(decls, *, use_tools: bool = True) -> bytes:
+def _generate_general_elf(decls, *, use_tools: bool = True,
+                          opt_level: int = 0) -> bytes:
     """General-path ELF for parsed `decls` (deterministic bytes)."""
     module = _load_elf_emitter() if use_tools else None
     asm_cls = (getattr(module, "Assembler", None) if module else None) \
         or _FallbackAssembler
-    code = _GeneralCompiler(list(decls), asm_cls()).compile()
+    code = _GeneralCompiler(list(decls), asm_cls(),
+                            opt_level=opt_level).compile()
     if module is not None and hasattr(module, "emit_code"):
         return module.emit_code(code)
     return _wrap_fallback_code(code)
@@ -1120,9 +1207,12 @@ def _generate_general_elf(decls, *, use_tools: bool = True) -> bytes:
 
 # ------------------------------------------------------------------- files
 
-def compile_source(source: str) -> bytes:
-    """Compile Nova source (subset above) to direct ELF64 bytes."""
-    return lower_source(source).to_bytes()
+def compile_source(source: str, *, opt_level: int = 0) -> bytes:
+    """Compile Nova source (subset above) to direct ELF64 bytes.
+
+    `opt_level` 0 (default) is the historical naive codegen; 1 adds
+    constant folding + binary-op peepholes (see module docstring)."""
+    return lower_source(source, opt_level=opt_level).to_bytes()
 
 
 compile_program = compile_source  # alias
@@ -1142,11 +1232,12 @@ def _write_executable(path: Path, data: bytes) -> None:
     path.chmod(0o755)
 
 
-def compile_file(input_path, output_path=None) -> Path:
+def compile_file(input_path, output_path=None, *, opt_level: int = 0) -> Path:
     """Compile `input_path` (.nova) to an executable at `output_path`
     (default: `default_output_path(input_path)`); returns its Path."""
     src = Path(input_path)
-    data = compile_source(src.read_text(encoding="utf-8"))
+    data = compile_source(src.read_text(encoding="utf-8"),
+                          opt_level=opt_level)
     out = Path(output_path) if output_path is not None \
         else default_output_path(src)
     _write_executable(out, data)

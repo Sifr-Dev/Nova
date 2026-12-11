@@ -230,7 +230,22 @@ class ManifestTests(unittest.TestCase):
         mpath = REPO / "conformance/manifest.json"
         self.assertTrue(mpath.is_file(), "run `init` first")
         manifest = load_manifest(mpath)
-        self.assertEqual(verify_manifest(REPO, manifest), [])
+        sig = manifest.get("signature")
+        if sig and sig.get("alg") == "ed25519":
+            # Real manifest is Ed25519-signed (spec/CONFORMANCE.md CR-3
+            # signing note). verify_manifest is fail-closed without an
+            # out-of-band trusted key, so supply the documented pinned
+            # public key as the trust anchor (never the embedded one
+            # alone): the embedded key must match the pinned key and
+            # the signature must verify under it.
+            pinned = ("d857ec6afef749d6bef5ff1b9931661e2e8c9eaad8ce5ac"
+                      "6c11c0b2823119fa8")
+            self.assertEqual(sig.get("public_key"), pinned)
+            self.assertEqual(
+                verify_manifest(REPO, manifest,
+                                pubkey=bytes.fromhex(pinned)), [])
+        else:
+            self.assertEqual(verify_manifest(REPO, manifest), [])
         kinds = [e["kind"] for e in manifest["entries"]]
         self.assertGreaterEqual(kinds.count("legal"), 12)
         self.assertGreaterEqual(kinds.count("illegal"), 16)

@@ -26,11 +26,20 @@ span-annotated CST (tokens with leading trivia are retained on
   bounds are trait refs (path or capital-`Fn(...)`), kept distinct from
   types as `TraitRef`; the shorthand `T::Assoc`/`Self::Assoc` parses as
   a path type (unambiguity is semantic). No lifetimes exist anywhere.
+- `dyn` trait types + casts (spec/dynamic.md DY-DYN/DY-CAST/DY-GRAMMAR):
+  `dyn Trait` (exactly one trait reference, fully applied generics) as a
+  `TypeExpr::Dyn` in any type position, incl. under `&`/`&mut`; casts
+  `e is T` / `e as T` / `e as? T` / `e as! T` (`Expr::Cast`, `as?`/`as!`
+  single lexer tokens, `dyn`/`is` contextual identifiers). Malformed
+  `dyn` forms (bare `dyn`, multi-trait `dyn A + B`, associated-type
+  bindings) are `E-DYN004`; chained casts are `E-DYN008`. Cast-source
+  and dyn-eligibility rules are semantic (CL-1), not parser errors.
 - Statements/blocks (§4): braces mandatory everywhere; `let [mut]`,
   assignment, `return`, `fail e`, `break`, `continue`, `defer expr`
   and `defer { }`; tail expression without `;`.
 - Expressions (§5): precedence chain (range, `||`, `&&`, comparison
-  non-associative, bitwise, shift, additive, multiplicative, unary,
+  non-associative, bitwise, shift, additive, multiplicative, cast
+  (`is`/`as`/`as?`/`as!`, dynamic.md), unary,
   postfix call/index/field/`?`); tuples, lists, struct literals,
   closures, `if`/`while`/`for`.
 - `match` (§5.1): `.Ctor(..)` patterns (leading dot mandatory),
@@ -52,6 +61,8 @@ span-annotated CST (tokens with leading trivia are retained on
 | `SV203` | forbidden `;` after a block statement (`if`/`while`/`for`/`match`/`scope`/`spawn`/`shield`/`select`/`defer {}`/bare block) |
 | `SV204` | braces mandatory: expected `{` (e.g. braceless `if`/`spawn`/fn body) |
 | `SV205` | other expected-token errors (incl. unknown effect atom, float pattern) |
+| `E-DYN004` | malformed `dyn` type (dynamic.md): bare `dyn`, `dyn A + B`, associated binding in `dyn` |
+| `E-DYN008` | chained casts in one expression (dynamic.md; non-associative casts) |
 | `SV200`/`SV100` | construct outside this subset (reserved; no longer emitted for `trait`/`impl`/`mod`/projections) / lexical error |
 
 Newlines are insignificant: the same statement split across lines
@@ -61,9 +72,10 @@ their `;` separators.
 ## Not covered (minimal subset, rejected with SV200/SV205)
 
 trailing closures, string-interpolation hole
-sub-parsing (holes stay inside the string token), macro forms,
-`async`/`await` (diagnosed elsewhere as E2001–E2003), and `dyn`
-trait-object types (dynamic.md, not GRAMMAR §3).
+sub-parsing (holes stay inside the string token), macro forms, and
+`async`/`await` (diagnosed elsewhere as E2001–E2003). The rest of
+dynamic.md (`Erased`/`.erased()`, `TypeId`/`type_id<T>()`, `reflect<T>`,
+dyn-eligibility and cast checking) is semantic and not parsed here.
 
 ## Use
 

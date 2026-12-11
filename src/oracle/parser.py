@@ -223,11 +223,11 @@ class Parser:
             # Only for the literal name `chan`, so `<` stays a comparison elsewhere.
             if isinstance(expr, A.Var) and expr.name == "chan" and self.at("<"):
                 self.pos += 1
-                if not self.at(">"):
+                if not self._at_gt():
                     while True:
                         self._parse_type_arg()
                         if not self.eat(","): break
-                self.expect(">"); continue
+                self._expect_gt(); continue
             if isinstance(expr, A.Var) and expr.name == "chan" and self.at("["):
                 self.pos += 1
                 if not self.at("]"):
