@@ -1,0 +1,24 @@
+// TIMER-LEGAL-07 EXPECT: legal (TC-V1 structural sum, TC-V3 Verified subset, TC-V budget <= period)
+// Declared: caller budget 5ms structurally covers sequential leaf calls
+// (2ms + 2ms <= 5ms, TC-V1). Verified: pure, const-bounded loop, no alloc /
+// spawn / blocking wait (TC-V3). The Verified tick body budget 5ms <= period
+// 10ms, so the absolute schedule of TC-P can be honoured at that tier.
+// expect-output:
+//   42
+fn leaf(x: i64) -> i64 wcet[Declared(budget: Duration::millis_const(2))] !{} {
+ return x + 1;
+}
+
+fn caller(x: i64) -> i64 wcet[Declared(budget: Duration::millis_const(5))] !{} {
+ let a = leaf(x);
+ let b = leaf(a);
+ return b;
+}
+
+fn verified_sum() -> i64 wcet[Verified(budget: Duration::millis_const(3))] !{} {
+ let mut s: i64 = 0;
+ for i in 0..8 {
+ s = s + i;
+ }
+ return s;
+}

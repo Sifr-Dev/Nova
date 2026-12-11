@@ -1,0 +1,4 @@
+fn main() -> i64 {
+    print("bye");
+    return 3;
+}

@@ -1,0 +1,12 @@
+// PI01 — REJECT: budget 0 (Budget requires >= 1) (CL-3)
+// EXPECT: illegal checker rejection of the literal; zero element invocations occur.
+//   A computed zero is rejected at Budget(n) construction (§3), never here.
+// SPEC: spec/parallel.md §3.
+
+fn square(x: i64) -> Result[i64, str] !{} {
+    Ok(x * x)
+}
+
+fn main() -> Result[Unit, str] !{alloc, ThreadSpawn, sync} {
+    let ys = par_map(on: [1, 2, 3], budget: 0, square);
+}

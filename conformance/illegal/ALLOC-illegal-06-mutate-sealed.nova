@@ -1,0 +1,7 @@
+// ALLOC-ILLEGAL-06 EXPECT: illegal primary=NOVA-A007 invariant=AL-M3 mutate-sealed
+// Writing through Sealed[T] after seal; sealing is irreversible, no unseal in v1.
+fn run(s: Sealed[Vec[u8]]) -> i64 !{} {
+    let mut m = &mut s;
+    m.push(1);
+    return 0;
+}

@@ -1,0 +1,30 @@
+
+
+// AL06 — par_reduce inside a handler; actor stays sequential (CL-3)
+// EXPECT: legal ask(.Sum) = Ok(55) for [1..10]; the next message is handled only
+//   after the join returns (handler runs to completion per message).
+// SPEC: spec/actors.md §8; spec/parallel.md §5 (canonical tree sum).
+
+enum SumMsg {
+    .Sum(List<i64>),
+    .Get,
+}
+
+fn add(a: i64, b: i64) -> Result<i64, str> !{} {
+    Ok(a + b)
+}
+
+fn sum_handler(state: i64, msg: SumMsg) -> Result<(i64, Option<i64>), str> !{alloc, ThreadSpawn, sync} {
+    match msg {
+        .Sum(xs) => Ok((state, Some(par_reduce(on: xs, init: 0, budget: 4, add) ?))),
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+    scope {
+        let summer = spawn_actor(capacity: 4, init: 0, sum_handler) ?;
+        let total = ask(&summer, .Sum([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])) ?;
+        stop(&summer);
+    }
+}

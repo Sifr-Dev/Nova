@@ -1,0 +1,11 @@
+// CL-1 illegal. Pins IX-NEG/IX-PAT, NOVA-I004: ordinary code cannot match on an erased index binder.
+// EXPECT: illegal primary=NOVA-I004 (dependent runtime)
+fn classify[N: Nat](a: Array[i64, N]) -> i64 {
+    match N { // runtime dispatch on the erased index: use a comptime fn (spec/indexed.md IX-PAT)
+        .Zero => 0,
+        .Succ(_) => len(a),
+    }
+}
+fn main() {
+    print(0);
+}

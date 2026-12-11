@@ -1,0 +1,20 @@
+
+
+// PL01 — par_map result is index-ordered and budget-invariant (CL-3)
+// EXPECT: legal for budgets 1, 2, 3, 64 and omitted, result is identically
+//   Ok([1, 4, 9, 16, 25, 36]) — output[i] = f(on[i]) regardless of
+//   completion order, budget, or schedule.
+// SPEC: spec/parallel.md §5 (budget-invariance), §7 (par_map success).
+
+fn square(x: i64) -> Result<i64, str> !{} {
+    Ok(x * x)
+}
+
+fn main() -> Result<Unit, str> !{alloc, ThreadSpawn, sync} {
+    let xs = [1, 2, 3, 4, 5, 6];
+    let b1 = par_map(on: xs, budget: 1, square);
+    let b2 = par_map(on: xs, budget: 2, square);
+    let b3 = par_map(on: xs, budget: 3, square);
+    let b64 = par_map(on: xs, budget: 64, square);
+    let b_default = par_map(on: xs, square);
+}

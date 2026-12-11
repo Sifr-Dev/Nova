@@ -1,0 +1,14 @@
+// CL-2 legal. Pins IX-CONV static reshape (closed numel equality), element order preserved.
+// expect-output:
+//   4
+//   6
+//   6
+fn main() {
+ let a: Array[i64, 6] = [1, 2, 3, 4, 5, 6];
+ let t: Tensor[i64, (2, 3)] = reshape[Tensor[i64, (2, 3)]](a);
+ print(t[1, 0]);
+ let t2: Tensor[i64, (3, 2)] = reshape[Tensor[i64, (3, 2)]](t);
+ print(t2[2, 1]);
+ let back: Array[i64, 6] = reshape[Array[i64, 6]](t2);
+ print(back[5]);
+}

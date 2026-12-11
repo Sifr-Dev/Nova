@@ -1,0 +1,18 @@
+// PL04 — empty input: map yields [], reduce yields init, fn never invoked (CL-3)
+// EXPECT: legal par_map(on: [], f) = Ok([]) with zero f invocations;
+//   par_reduce(on: [], init: 42, combine) = Ok(42) with zero combine
+//   invocations (single init leaf, parallel.md §5).
+// SPEC: spec/parallel.md §5 (empty case), §7 (edge cases).
+
+fn square_disguised(x: i64) -> Result<i64, str> !{} {
+    Ok(x * x)
+}
+
+fn sub_disguised(a: i64, b: i64) -> Result<i64, str> !{} {
+    Ok(a - b)
+}
+
+fn main() -> Result<Unit, str> !{alloc, ThreadSpawn, sync} {
+    let mapped_disguised = par_map(on: [], budget: 4, square_disguised);
+    let reduced_disguised = par_reduce(on: [], init: 42, budget: 4, sub_disguised);
+}

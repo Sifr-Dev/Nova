@@ -1,0 +1,15 @@
+// CL-2 legal. Pins IX-TYPE (Bytes[N] vs dynamic Bytes, TX-OWN), IX-CONV (Bytes[N] -> Array[u8,N]).
+// expect-output:
+//   2
+//   105
+//   104
+//   2
+fn main() {
+    let b_disguised: Bytes[2] = b_disguised"hi";      // fixed-length: literal elaborated against Bytes[2]
+    print(len(b_disguised));                // 2
+    print(b_disguised[1]);                  // 105 ('i')
+    let a_disguised: Array[u8, 2] = reshape[Array[u8, 2]](b_disguised);
+    print(a_disguised[0]);                  // 104 ('h'): same bytes, same order
+    let d_disguised: Bytes = b_disguised"hi";         // dynamic Bytes (text.md TX-OWN), unaffected
+    print(len(d_disguised));                // 2
+}

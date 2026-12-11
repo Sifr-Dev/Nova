@@ -1,0 +1,18 @@
+
+
+// CL-2 legal. Pins TX-OWN, TX-CONV.
+// EXPECT: legal  (TX-OWN owned String vs borrowed Str view; TX-CONV to_owned)
+// expect-output:
+//   é
+//   héllo!
+//   abc
+fn main() {
+    let mut s: String = "héllo".to_owned(); // Str -> String copy
+    let view: Str = s[1..3];                // borrowed view, no copy
+    print(view);                            // é
+    s.push_str("!");                        // ok: view dead after last use
+    print(s);                               // héllo!
+    let lit: Str = "abc";
+    let copy: String = lit.to_owned();
+    print(copy);                            // abc
+}

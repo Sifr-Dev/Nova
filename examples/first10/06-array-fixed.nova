@@ -1,0 +1,8 @@
+// Concept: fixed-size Array, len, indexing, mutation.
+fn main() -> Result<Unit, str> !{alloc, IoWrite} {
+    let mut a: Array[i64, 3] = [10, 20, 30];
+    a[2] = 35;
+    print(a[2]);
+    print(len(a));
+    Ok(())
+}

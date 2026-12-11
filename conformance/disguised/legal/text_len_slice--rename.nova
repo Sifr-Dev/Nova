@@ -1,0 +1,19 @@
+// CL-2 legal. Pins TX-LEN, TX-SLICE, TX-CHAR.
+// EXPECT: legal  (TX-LEN byte count; TX-SLICE boundaries; TX-CHAR scalars via chars)
+// expect-output:
+//   6
+//   é
+//   5
+//   4
+fn main() {
+    let s_disguised: Str = "héllo";
+    print(len(s_disguised));        // 6 bytes: h + é(2) + l + l + o
+    print(s_disguised[1..3]);       // "é": bytes 1..3 lie on scalar boundaries
+    let mut n_disguised: i64 = 0;
+    for c in chars(s_disguised) {
+        n_disguised = n_disguised + 1;
+    }
+    print(n_disguised);             // 5 scalars
+    let emoji_disguised: Str = "😀";
+    print(len(emoji_disguised));    // 4 bytes, 1 scalar
+}

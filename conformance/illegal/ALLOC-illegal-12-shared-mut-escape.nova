@@ -1,0 +1,11 @@
+// ALLOC-ILLEGAL-12 EXPECT: illegal primary=NOVA-A008 invariant=AL-M2 shared-mut-escape
+// Sending &mut into Shared contents across a task boundary; cross-task mutation goes through synchronized Shared[T] handles with sync effect, never raw &mut escape.
+fn run(c: Shared[Cell<i64>]) -> Result[i64, AllocError] !{alloc, ThreadSpawn, Suspend, sync} {
+    scope {
+        let t = spawn {
+            let m = &mut c;
+            0
+        };
+        return Ok(t.join());
+    }
+}

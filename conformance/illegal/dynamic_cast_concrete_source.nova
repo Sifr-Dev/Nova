@@ -1,0 +1,7 @@
+// CL-1 illegal. Pins DY-CAST, E-DYN008: is/as?/as! need an erased source; erase explicitly first.
+// EXPECT: illegal primary=E-DYN008 (is on non-erased concrete source)
+struct Rect { w: i64, }
+fn main() {
+    let rect = Rect { w: 3 };
+    if rect is Rect { print(1); } else { print(0); }
+}

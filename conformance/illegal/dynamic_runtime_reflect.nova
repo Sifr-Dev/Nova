@@ -1,0 +1,7 @@
+// CL-1 illegal. Pins DY-REFL, E-DYN010: reflect<T> is comptime-only; runtime sees TypeId only.
+// EXPECT: illegal primary=E-DYN010 (reflect<T> in non-comptime context)
+struct Rect { w: i64, }
+fn main() {
+    let n = reflect<Rect>().name;
+    print(len(n));
+}

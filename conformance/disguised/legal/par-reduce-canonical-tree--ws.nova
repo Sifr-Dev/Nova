@@ -1,0 +1,19 @@
+// PL03 — par_reduce canonical tree (not a fold), budget-invariant (CL-3)
+// EXPECT: legal par_reduce(on: [10, 20, 30], init: 100, sub) = Ok(100):
+//   leaves [100, 10, 20, 30] -> (100-10) - (20-30) = 90 - (-10) = 100.
+//   A sequential left fold would give ((100-10)-20)-30 = 40 (non-conforming).
+// EXPECT: par_reduce(on: [10, 20, 30, 40, 50], init: 0, sub) = Ok(-30):
+//   leaves [0,10,20,30,40,50] -> (0-(10-20)) - (30-(40-50)) = 10 - 40 = -30.
+//   Identical for budgets 1, 2, 3, 8 and omitted; combine is non-associative.
+// SPEC: spec/parallel.md §5 (canonical tree, mid = lo + (hi-lo)/2).
+
+fn sub(a: i64, b: i64) -> Result<i64, str> !{} {
+ Ok(a - b)
+}
+
+fn main() -> Result<Unit, str> !{alloc, ThreadSpawn, sync} {
+ let first = par_reduce(on: [10, 20, 30], init: 100, budget: 2, sub);
+ let second = par_reduce(on: [10, 20, 30, 40, 50], init: 0, budget: 3, sub);
+ let first_b1 = par_reduce(on: [10, 20, 30], init: 100, budget: 1, sub);
+ let first_default = par_reduce(on: [10, 20, 30], init: 100, sub);
+}

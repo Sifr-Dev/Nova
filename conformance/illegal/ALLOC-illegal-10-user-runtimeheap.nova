@@ -1,0 +1,6 @@
+// ALLOC-ILLEGAL-10 EXPECT: illegal primary=NOVA-A009 invariant=AL-D5,AL-D8 user-runtimeheap
+// User code naming RuntimeHeap at an allocation site; RuntimeHeap sites are compiler/stdlib-attributed only (cf. ALLOC-legal-06).
+fn run() -> Result[i64, AllocError] !{alloc} {
+    let buf = alloc[RuntimeHeap] Vec[u8](capacity: 4)?;
+    return Ok(buf.len() as i64);
+}

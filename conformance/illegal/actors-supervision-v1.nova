@@ -1,0 +1,23 @@
+// AI05 — REJECT: supervision vocabulary does not exist in v1 (CL-3)
+// EXPECT: illegal checker rejection (unknown identifiers supervise / restart): v1 has
+//   no supervisor, no restart, no links/monitors. Restarting is the explicit
+//   application-level act of spawning a fresh actor (actors.md §6).
+// SPEC: spec/actors.md §6 (normative no-supervision rule).
+
+enum CMsg {
+    .Get,
+}
+
+fn handler(state: i64, msg: CMsg) -> Result[(i64, Option[i64]), str] !{alloc} {
+    match msg {
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result[Unit, str] !{ThreadSpawn, sync, alloc} {
+    scope {
+        let counter = spawn_actor(capacity: 8, init: 0, handler) ?;
+        supervise(&counter);
+        restart(&counter);
+    }
+}

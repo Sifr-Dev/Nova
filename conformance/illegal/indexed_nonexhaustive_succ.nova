@@ -1,0 +1,7 @@
+// CL-0 illegal. Pins IX-PAT, NOVA-I011: Nat index pattern match must cover .Zero and .Succ(_).
+// EXPECT: illegal primary=NOVA-I011 (non-exhaustive index pattern)
+comptime fn is_succ[N: Nat]() -> Bool {
+    match N {
+        .Succ(_) => true,
+    }
+}

@@ -1,0 +1,20 @@
+// TIMER-LEGAL-08 EXPECT: legal program, runtime Err (TC-W2, NOVA-T010)
+// expect: runtime Err(.StaleGeneration) on the late feed; deadline NOT extended.
+// The 10ms watchdog is never fed; the fake clock passes expiry, the runtime
+// generation-invalidates the slot. The old owner's late feed is rejected by
+// token/generation check (TC-W2) even though the handle still exists:
+// the rejected feed must not resurrect or extend the dead incarnation.
+// expect-output:
+//   expired
+//   rejected
+fn run() -> Result<i64, WatchdogError> !{ClockRead} {
+    let mut wd = watchdog(slot: SLOT_0, timeout: Duration::millis_const(10))?;
+    advance_fake_clock(Duration::millis_const(20));
+    print("expired");
+    let r = wd.feed();
+    match r {
+        .Err(_) => print("rejected"),
+        .Ok(_) => print("unexpected"),
+    }
+    return Ok(0);
+}

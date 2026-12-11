@@ -1,0 +1,9 @@
+// TIMER-ILLEGAL-04 EXPECT: illegal primary=NOVA-T004 invariant=TC-R1 retry-zero-attempts
+// Constant retry budget with max_attempts = 0 (attempts count the first try,
+// TC-R1). Dynamic zero is Err(.InvalidBudget); constant zero is this error.
+fn run() -> i64 !{ClockRead} {
+    let budget = RetryBudget::new(0, Duration::millis_const(1000),
+        Backoff::Fixed(Duration::millis_const(10)));
+    let r = retry(budget: budget) { return Err(UnitErr.Stop); };
+    return 0;
+}

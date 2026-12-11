@@ -1,0 +1,9 @@
+
+
+// CL-2 legal program, runtime panic. Pins IX-OPS: non-constant out-of-range index panics (never a Result).
+// expect: panic (index 5 on Array[i64, 3]; i is not a compile-time constant, so no NOVA-I009)
+fn main() {
+    let a: Array[i64, 3] = [1, 2, 3];
+    let i: i64 = 5;
+    print(a[i]);
+}

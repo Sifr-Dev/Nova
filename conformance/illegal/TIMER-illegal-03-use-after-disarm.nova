@@ -1,0 +1,11 @@
+// TIMER-ILLEGAL-03 EXPECT: illegal primary=NOVA-T003 invariant=TC-S2 use-after-disarm
+// disarm() consumes the handle; waiting on the consumed handle afterwards is
+// statically provable staleness (TC-S2). Rearm returns a fresh handle instead.
+fn run() -> Result[i64, TimerError] !{ClockRead} {
+    scope {
+        let t = Timer::after(Duration::millis_const(10))?;
+        t.disarm();
+        let r = t.wait();
+        return Ok(0);
+    }
+}

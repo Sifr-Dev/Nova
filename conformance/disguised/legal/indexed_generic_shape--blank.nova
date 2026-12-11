@@ -1,0 +1,13 @@
+
+
+// CL-2 legal. Pins IX-CONV binder proof by definitional identity: numel((N)) == N, so (N) <-> N reshapes for every N.
+// expect-output:
+//   43
+fn flatten_row[T, N: Nat](t: Tensor[T, (N)]) -> Array[T, N] {
+    return reshape[Array[T, N]](t);
+}
+fn main() {
+    let t: Tensor[i64, (3)] = [42, 43, 44];
+    let a: Array[i64, 3] = flatten_row(t); // N := 3 at instantiation
+    print(a[1]);                  // 43
+}

@@ -1,0 +1,8 @@
+// Concept: interpolation builds an owned String.
+fn main() -> Result<Unit, str> !{alloc, IoWrite} {
+    let name = "Nova";
+    let mut text: String = "hello {name}";
+    text.push_str("!");
+    print(text);
+    Ok(())
+}

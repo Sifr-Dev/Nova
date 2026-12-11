@@ -1,0 +1,322 @@
+"""Checker tests: valid program, borrow conflict, missing Suspend,
+missing ';' at parse level, plus Result/?/fail, mutability, effects, CLI.
+
+Run from <Nova>/:
+    python3 -m unittest discover -s src/checker/tests -v
+    PYTHONPATH=src python3 -m unittest checker.tests.test_checker -v
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+CHECKER_DIR = Path(__file__).resolve().parents[1]     # src/checker/
+SRC_DIR = CHECKER_DIR.parent                          # src/
+sys.path.insert(0, str(SRC_DIR))
+
+from checker import ParseError, check_source  # noqa: E402
+
+
+def codes(source):
+    return [d.code for d in check_source(source)]
+
+
+def diags(source):
+    return check_source(source)
+
+
+VALID = """
+fn div_hint(x: i64) -> Result<i64, str> !{} {
+    if x == 0 {
+        fail "div0";
+    }
+    Ok(100 / x)
+}
+
+fn bump(r: &mut i64) -> i64 !{} {
+    *r = *r + 1;
+    *r
+}
+
+fn wait_a_bit() -> i64 !{Suspend} {
+    sleep(1);
+    7
+}
+
+fn main() -> Result<i64, str> !{Suspend} {
+    let mut x: i64 = 41;
+    let inc = bump(&mut x);
+    {
+        let s = &x;
+        let t = &x;
+    }
+    x = x + 1;
+    let y = div_hint(2)?;
+    let z = wait_a_bit();
+    Ok(x + y + z + inc)
+}
+"""
+
+
+class TestValid(unittest.TestCase):
+    def test_valid_program(self):
+        # ints, Result + `?` + `fail`, Suspend used & declared, let mut,
+        # &mut through a call (temporary), two shared borrows in a block
+        # released at block end, then assignment.
+        self.assertEqual(diags(VALID), [])
+
+    def test_overdeclared_effect_is_allowed(self):
+        src = "fn f() -> i64 !{Suspend, IoWrite} { 1 }"
+        self.assertEqual(diags(src), [])
+
+
+class TestBorrowConflict(unittest.TestCase):
+    def test_shared_after_exclusive_conflicts(self):
+        src = """
+        fn main() -> i64 !{} {
+            let mut x: i64 = 1;
+            let r = &mut x;
+            let s = &x;
+            0
+        }
+        """
+        self.assertIn("BORROW_CONFLICT", codes(src))
+
+    def test_exclusive_after_shared_conflicts(self):
+        src = """
+        fn main() -> i64 !{} {
+            let mut x: i64 = 1;
+            let s = &x;
+            let r = &mut x;
+            0
+        }
+        """
+        self.assertIn("BORROW_CONFLICT", codes(src))
+
+    def test_assign_while_borrowed_conflicts(self):
+        src = """
+        fn main() -> i64 !{} {
+            let mut x: i64 = 1;
+            let s = &x;
+            x = 2;
+            0
+        }
+        """
+        self.assertIn("BORROW_CONFLICT", codes(src))
+
+    def test_two_shared_borrows_are_fine(self):
+        src = """
+        fn main() -> i64 !{} {
+            let x: i64 = 1;
+            let a = &x;
+            let b = &x;
+            *a + *b
+        }
+        """
+        self.assertEqual(diags(src), [])
+
+    def test_mut_borrow_of_immutable_is_rejected(self):
+        src = """
+        fn main() -> i64 !{} {
+            let x: i64 = 1;
+            let r = &mut x;
+            0
+        }
+        """
+        self.assertIn("IMMUTABLE_ASSIGN", codes(src))
+
+    def test_assign_to_immutable_let_is_rejected(self):
+        src = "fn main() -> i64 !{} { let x: i64 = 1; x = 2; 0 }"
+        self.assertIn("IMMUTABLE_ASSIGN", codes(src))
+
+    def test_borrow_released_at_block_end(self):
+        src = """
+        fn main() -> i64 !{} {
+            let mut x: i64 = 1;
+            {
+                let r = &mut x;
+                *r = 9;
+            }
+            x = x + 1;
+            x
+        }
+        """
+        self.assertEqual(diags(src), [])
+
+
+class TestEffects(unittest.TestCase):
+    def test_missing_suspend_sleep(self):
+        src = """
+        fn main() -> i64 !{} {
+            sleep(1);
+            0
+        }
+        """
+        ds = diags(src)
+        self.assertIn("MISSING_EFFECT", [d.code for d in ds])
+        self.assertTrue(any("Suspend" in d.message for d in ds), ds)
+
+    def test_missing_suspend_join(self):
+        src = """
+        fn f(h: Handle<i64>) -> i64 !{} {
+            h.join()
+        }
+        """
+        ds = diags(src)
+        self.assertIn("MISSING_EFFECT", [d.code for d in ds])
+        self.assertTrue(any("Suspend" in d.message for d in ds), ds)
+
+    def test_suspend_declared_is_fine(self):
+        src = "fn f(h: Handle<i64>) -> i64 !{Suspend, sync} { h.join() }"
+        self.assertEqual(diags(src), [])
+
+    def test_callee_effects_propagate(self):
+        src = """
+        fn nap() -> i64 !{Suspend} { sleep(1); 1 }
+        fn main() -> i64 !{} { nap() }
+        """
+        ds = diags(src)
+        self.assertIn("MISSING_EFFECT", [d.code for d in ds])
+        self.assertTrue(any("Suspend" in d.message for d in ds), ds)
+
+    def test_unknown_effect_atom(self):
+        src = "fn f() -> i64 !{fly} { 1 }"
+        self.assertIn("UNKNOWN_EFFECT", codes(src))
+
+    def test_unknown_effects_sorted_and_deduplicated(self):
+        # Diagnostic order must not depend on source spelling order,
+        # duplicate atoms, or the container a programmatic FnDecl used.
+        ds = diags("fn f() -> i64 !{zzz, aaa, zzz} { 1 }")
+        self.assertEqual([d.code for d in ds],
+                         ["UNKNOWN_EFFECT", "UNKNOWN_EFFECT"], ds)
+        self.assertIn("'aaa'", ds[0].message)
+        self.assertIn("'zzz'", ds[1].message)
+
+    def test_spawn_charges_thread_spawn(self):
+        src = """
+        fn main() -> i64 !{} {
+            let h = scope {
+                spawn {
+                    1
+                }
+            };
+            0
+        }
+        """
+        ds = diags(src)
+        self.assertTrue(any(d.code == "MISSING_EFFECT" and "ThreadSpawn" in d.message
+                            for d in ds), ds)
+
+
+class TestResultTryFail(unittest.TestCase):
+    def test_try_in_non_result_fn(self):
+        src = """
+        fn g() -> Result<i64, str> !{} { Ok(1) }
+        fn main() -> i64 !{} { g()? }
+        """
+        self.assertIn("TRY_NOT_RESULT_FN", codes(src))
+
+    def test_try_on_non_result(self):
+        src = "fn main() -> i64 !{} { let x: i64 = 1; x? }"
+        self.assertIn("TRY_NOT_RESULT", codes(src))
+
+    def test_fail_outside_result_fn(self):
+        src = 'fn main() -> i64 !{} { fail "boom"; }'
+        self.assertIn("FAIL_NOT_RESULT", codes(src))
+
+    def test_fail_error_type_mismatch(self):
+        src = """
+        fn main() -> Result<i64, str> !{} {
+            fail 42;
+        }
+        """
+        self.assertIn("FAIL_TYPE_MISMATCH", codes(src))
+
+    def test_discarded_result_statement(self):
+        src = """
+        fn g() -> Result<i64, str> !{} { Ok(1) }
+        fn main() -> i64 !{} { g(); 0 }
+        """
+        self.assertIn("MUST_USE_RESULT", codes(src))
+
+
+class TestTypes(unittest.TestCase):
+    def test_annotation_mismatch(self):
+        src = 'fn main() -> i64 !{} { let x: i64 = "s"; 0 }'
+        self.assertIn("TYPE_MISMATCH", codes(src))
+
+    def test_binary_operand_mismatch(self):
+        src = 'fn main() -> i64 !{} { 1 + "s" }'
+        self.assertIn("TYPE_MISMATCH", codes(src))
+
+    def test_unbound_name_and_arity(self):
+        self.assertIn("UNKNOWN_NAME", codes("fn main() -> i64 !{} { nope }"))
+        src = """
+        fn g(a: i64) -> i64 !{} { a }
+        fn main() -> i64 !{} { g(1, 2) }
+        """
+        self.assertIn("ARITY", codes(src))
+
+
+class TestMissingSemicolonIsParseLevel(unittest.TestCase):
+    """Missing ';' must be rejected by the PARSER (SV201, GRAMMAR.md §4:
+    no ASI) and never surface as a checker Diagnostic: check_source raises
+    ParseError before any type/effect/borrow checking runs."""
+
+    def test_missing_semi_after_let_is_sv201_parse_error(self):
+        src = "fn main() -> i64 !{} { let x: i64 = 1 0 }"
+        with self.assertRaises(ParseError) as cm:
+            check_source(src)
+        self.assertEqual(cm.exception.code, "SV201")
+
+    def test_missing_semi_between_statements_is_sv201(self):
+        src = "fn main() -> i64 !{} { let x: i64 = 1 let y: i64 = 2; 0 }"
+        with self.assertRaises(ParseError) as cm:
+            check_source(src)
+        self.assertEqual(cm.exception.code, "SV201")
+
+    def test_semi_after_block_statement_is_sv203(self):
+        src = "fn main() -> i64 !{} { if true { } ; 0 }"
+        with self.assertRaises(ParseError) as cm:
+            check_source(src)
+        self.assertEqual(cm.exception.code, "SV203")
+
+
+class TestCli(unittest.TestCase):
+    def run_cli(self, source):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "prog.nova"
+            path.write_text(source, encoding="utf-8")
+            env = {**os.environ, "PYTHONPATH": str(SRC_DIR)}
+            return subprocess.run(
+                [sys.executable, "-m", "checker", str(path)],
+                capture_output=True, text=True, env=env, timeout=30)
+
+    def test_cli_valid_exit_0(self):
+        r = self.run_cli(VALID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ok:", r.stdout)
+
+    def test_cli_borrow_conflict_exit_1(self):
+        src = """
+        fn main() -> i64 !{} {
+            let mut x: i64 = 1;
+            let r = &mut x;
+            let s = &x;
+            0
+        }
+        """
+        r = self.run_cli(src)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("BORROW_CONFLICT", r.stderr)
+
+    def test_cli_missing_semi_exit_2_parse_error(self):
+        r = self.run_cli("fn main() -> i64 !{} { let x: i64 = 1 0 }")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("SV201", r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,23 @@
+// PI04 — REJECT: element fn performing ask is not ParallelSafe (CL-3)
+// EXPECT: illegal checker rejection at the par_map call. The closure captures
+//   &counter immutably (legal capture), but ask carries the sync effect
+//   from a non-join source and blocks — outside the helping guarantee.
+// SPEC: spec/parallel.md §6 rule 1, §8; spec/actors.md §8.
+
+enum CounterMsg {
+    .Get,
+}
+
+fn counter_handler(state: i64, msg: CounterMsg) -> Result[(i64, Option[i64]), str] !{alloc} {
+    match msg {
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result[Unit, str] !{ThreadSpawn, sync, alloc} {
+    scope {
+        let counter = spawn_actor(capacity: 8, init: 0, counter_handler) ?;
+        let ys = par_map(on: [1, 2, 3], budget: 2) { |x| ask(&counter, .Get) };
+        stop(&counter);
+    }
+}

@@ -1,0 +1,5 @@
+// ALLOC-ILLEGAL-02 EXPECT: illegal primary=NOVA-A002 invariant=AL-M1 legacy-mode-name
+// Legacy mode spelling Transfer[T] in mode position; only SendOwner[T] is canonical (rename hint required).
+fn run(x: Transfer[Vec[u8]]) -> i64 !{} {
+    return 0;
+}

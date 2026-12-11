@@ -1,0 +1,38 @@
+// CL-2 legal. Pins FL-OPT, FL-REF.
+// EXPECT: legal  (FL-OPT Option<T> angle generics, total some/none partition; FL-REF isSome/isNone refinement by place, early exit, assignment-created fact, nested Option)
+// expect-output:
+//   7
+//   0
+//   9
+//   5
+//   42
+//   -1
+//   3
+fn require(v: Option<i64>) -> i64 !{panic} {
+    if v.isNone() {
+        return -1;
+    }
+    return v.unwrap();
+}
+fn main() {
+    let x: Option<i64> = .Some(7);
+    if x.isSome() {
+        print(x.unwrap());
+    }
+    let y: Option<i64> = .None;
+    print(y.unwrap_or(0));
+    let mut z: Option<i64> = .None;
+    z = .Some(9);
+    print(z.unwrap());
+    let w: Option<i64> = .None;
+    if !w.isSome() {
+        print(5);
+    }
+    print(require(.Some(42)));
+    print(require(.None));
+    let nested: Option<Option<i64>> = .Some(.Some(3));
+    match nested {
+        .Some(inner) => print(inner.unwrap_or(0)),
+        .None => print(0),
+    }
+}

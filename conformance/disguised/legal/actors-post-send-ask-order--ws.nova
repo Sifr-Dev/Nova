@@ -1,0 +1,26 @@
+// AL01 — post/send/ask FIFO order (non-commutative probe) (CL-3)
+// EXPECT: legal ask(Get) = Ok("ab") — single sender's messages handled in enqueue
+//   order: Push("a") then Push("b") then Get (actors.md §3, §4).
+// SPEC: spec/actors.md §3-§5. Handler reply None for Push, Some for Get.
+
+enum LogMsg {
+ .Push(str),
+ .Get,
+}
+
+fn log_handler(state: str, msg: LogMsg) -> Result<(str, Option<str>), str> !{alloc} {
+ match msg {
+ .Push(s) => Ok((state + s, None)),
+ .Get => Ok((state, Some(state))),
+ }
+}
+
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+ scope {
+ let log = spawn_actor(capacity: 8, init: "", log_handler) ?;
+ post(&log, .Push("a")) ?;
+ send(&log, .Push("b")) ?;
+ let text = ask(&log, .Get) ?;
+ stop(&log);
+ }
+}

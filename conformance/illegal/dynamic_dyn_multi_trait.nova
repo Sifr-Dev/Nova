@@ -1,0 +1,10 @@
+// CL-0 illegal. Pins DY-DYN, E-DYN004: dyn takes exactly one trait; no dyn A + B in v1.
+// EXPECT: illegal primary=E-DYN004 (multi-trait dyn form)
+trait Shape { fn area(&self) -> i64; }
+trait Named { fn name(&self) -> Str; }
+struct Rect { w: i64, h: i64, }
+fn main() {
+    let rect = Rect { w: 3, h: 4 };
+    let d: dyn Shape + Named = rect as dyn Shape;
+    print(1);
+}

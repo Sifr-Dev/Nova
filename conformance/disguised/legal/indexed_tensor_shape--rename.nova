@@ -1,0 +1,17 @@
+// CL-2 legal. Pins IX-TYPE (Tensor/Shape), IX-OPS (nested literal, t[i,j], linear t[k], len=numel).
+// expect-output:
+//   6
+//   6
+//   5
+//   21
+fn main() {
+    let t_disguised: Tensor[i64, (2, 3)] = [[1, 2, 3], [4, 5, 6]];
+    print(len(t_disguised));          // 6: numel (2*3), runtime count
+    print(t_disguised[1, 2]);         // 6: row 1, col 2
+    print(t_disguised[4]);            // 5: linear row-major index 4 = row 1, col 1
+    let mut total_disguised: i64 = 0;
+    for x in t_disguised {
+        total_disguised = total_disguised + x;
+    }
+    print(total_disguised);           // 21: row-major iteration, 1+2+3+4+5+6
+}

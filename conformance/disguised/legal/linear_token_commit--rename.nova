@@ -1,0 +1,25 @@
+// CL-2 legal. Pins LIN-COMMIT, LIN-ONCE.
+// EXPECT: legal  (LIN-COMMIT commit(self) consumes the token as its single commit linearization; LIN-ONCE move-only linear token and handle, consumed exactly once, never Copy/cloned or committed twice)
+// expect-output:
+//   42
+//   2
+struct CommitToken { staged: i64, }
+impl CommitToken {
+    fn begin(staged: i64) -> CommitToken !{} {
+        return CommitToken { staged: staged };
+    }
+    fn commit(self) -> i64 !{} {
+        return self.staged + 1; // consuming self: the one allowed commit
+    }
+}
+fn main() !{ThreadSpawn, Suspend} {
+    scope {
+        let tok_disguised = CommitToken::begin(41);
+        let h_disguised: Handle<i64> = spawn {
+            tok_disguised.commit() // tok moves into the spawned work; commit consumes it there
+        };
+        print(h_disguised.join()); // 42: join consumes the handle exactly once
+        let direct_disguised = CommitToken::begin(1);
+        print(direct_disguised.commit()); // 2: direct commit; no second commit path exists
+    }
+}

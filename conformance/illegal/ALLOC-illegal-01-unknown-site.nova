@@ -1,0 +1,6 @@
+// ALLOC-ILLEGAL-01 EXPECT: illegal primary=NOVA-A001 invariant=AL-D6,AL-A1 unknown-site
+// Allocation immediately erased to runtime Erased: domain identity is lost at the allocation site, so no domain is provable. Must NOT silently default to RuntimeHeap (AL-D6/AL-A4 fail-closed).
+fn run() -> Result[i64, AllocError] !{alloc} {
+    let e: Erased = alloc Vec[i64](capacity: 2)?;
+    return Ok(0);
+}

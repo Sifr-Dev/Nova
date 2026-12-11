@@ -1,0 +1,8 @@
+// ALLOC-ILLEGAL-04 EXPECT: illegal primary=NOVA-A004 invariant=AL-D1 arena-escape
+// ScopeArena allocation returned out of its scope. Legal form requires promote[...] to a longer-lived domain before return (cf. ALLOC-legal-02).
+fn run() -> Result[SendOwner[Vec[i64]], AllocError] !{alloc} {
+    scope {
+        let buf = alloc[ScopeArena] Vec[i64](capacity: 4)?;
+        return Ok(buf);
+    }
+}

@@ -1,0 +1,30 @@
+// TIMER-LEGAL-06 EXPECT: legal (TC-W1 single owner/move, TC-W2 token, TC-W3 feed, TC-W5 release)
+// The watchdog handle MOVES into the spawned feeder task (sole owner; the
+// parent cannot feed after the move). The feeder feeds twice, then disarms
+// (consumes handle, slot released, generation bumped). After join the parent
+// re-acquires the same slot: provably a fresh incarnation (TC-W5).
+// expect-output:
+//   fed
+//   fed
+//   reacquired
+fn feeder(mut wd: Watchdog) -> Result<Unit, WatchdogError> !{ClockRead} {
+    wd.feed()?;
+    print("fed");
+    wd.feed()?;
+    print("fed");
+    wd.disarm();
+    return Ok(());
+}
+
+fn run() -> Result<i64, WatchdogError> !{ClockRead, ThreadSpawn, Suspend} {
+    scope {
+        let wd = watchdog(slot: SLOT_0, timeout: Duration::millis_const(100))?;
+        let t_disguised = spawn { feeder(wd) };
+        let r_disguised = t_disguised.join();
+        r_disguised?;
+        let wd2_disguised = watchdog(slot: SLOT_0, timeout: Duration::millis_const(100))?;
+        wd2_disguised.disarm();
+        print("reacquired");
+        return Ok(0);
+    }
+}

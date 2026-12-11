@@ -1,0 +1,15 @@
+// ALLOC-LEGAL-05 domains=Shared modes=SendOwner,Shared growth=none audit: UnknownHeap sites=0 bytes=0
+// EXPECT: legal  (AL-M2 cloned Shared handles, access under sync effect; last drop frees AL-D4 backing)
+fn run() -> Result<i64, AllocError> !{alloc, ThreadSpawn, Suspend, sync} {
+    scope {
+        let sole = alloc[Shared] Cell<i64>(0)?;
+        let h1 = clone_handle(sole);
+        let t = spawn {
+            h1.add(1)?;
+            Ok(())
+        };
+        let r = t.join();
+        r?;
+        return Ok(sole.get());
+    }
+}

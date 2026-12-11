@@ -1,0 +1,12 @@
+// ALLOC-ILLEGAL-09 EXPECT: illegal primary=NOVA-A010 invariant=AL-M1 sendowner-aliased-send
+// Sending a SendOwner value to a task while retaining a live borrow of it in the sender.
+fn run() -> Result[i64, AllocError] !{alloc, ThreadSpawn, Suspend, sync} {
+    scope {
+        let buf = alloc[ScopeArena] Vec[u8](capacity: 4)?;
+        let held = &buf;
+        let t = spawn {
+            buf.len() as i64
+        };
+        return Ok(t.join() + held.len() as i64);
+    }
+}

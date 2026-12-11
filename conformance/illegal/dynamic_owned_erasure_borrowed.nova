@@ -1,0 +1,11 @@
+// CL-1 illegal. Pins DY-TWO, E-DYN009: owned .erased() of a type holding a borrowed Str would dangle.
+// EXPECT: illegal primary=E-DYN009 (owned erasure of borrowed-region type)
+struct Borrowed { s: Str, }
+fn leak(s: Str) {
+    let b = Borrowed { s: s };
+    let e = b.erased();
+    print(1);
+}
+fn main() {
+    leak("hi");
+}

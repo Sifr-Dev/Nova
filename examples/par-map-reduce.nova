@@ -1,0 +1,33 @@
+// REQUIRES: par_map / par_reduce (spec/parallel.md §1-§2).
+// EXPECT (each line, independently of budget/schedule — parallel.md §5, §7):
+//   squares = [1, 4, 9, 16]
+//   total   = 100   (canonical tree over leaves [100, 10, 20, 30]:
+//                    (100-10) - (20-30) = 100; a sequential fold gives 40)
+//   lowest  = Err("e3") for input [1, 2, 3, 4, 5, 6] (index 2 beats index 5)
+// NOTE: entry point and error plumbing abbreviated pending core slices.
+
+fn square_pass(x: i64) -> Result<i64, str> !{} {
+    if x < 0 {
+        fail "negative";
+    }
+    Ok(x * x)
+}
+
+fn sub(a: i64, b: i64) -> Result<i64, str> !{} {
+    Ok(a - b)
+}
+
+fn fail_some(x: i64) -> Result<i64, str> !{} {
+    match x {
+        3 => fail "e3",
+        6 => fail "e6",
+        _ => Ok(x),
+    }
+}
+
+fn main() -> Result<i64, str> !{alloc, ThreadSpawn, sync} {
+    let squares = par_map(on: [1, 2, 3, 4], budget: 2, square_pass) ?;
+    let total = par_reduce(on: [10, 20, 30], init: 100, budget: 2, sub) ?;
+    let lowest = par_map(on: [1, 2, 3, 4, 5, 6], budget: 4, fail_some);
+    Ok(total)
+}

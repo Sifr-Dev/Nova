@@ -1,0 +1,6 @@
+// CL-0 illegal. Pins DY-BAN, E-DYN001: no Any type; remedy Erased / dyn Trait / generic / enum.
+// EXPECT: illegal primary=E-DYN001 (banned Any type)
+fn main() {
+    let x: Any = 1;
+    print(1);
+}

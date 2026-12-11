@@ -1,0 +1,22 @@
+// AI02 — REJECT: mailbox capacity must be comptime-constant (CL-3)
+// EXPECT: illegal checker rejection (capacity is a const bound, not a runtime value,
+//   mirroring chan[T](capacity: N>0 const)); a variable capacity is illegal
+//   even though its runtime value would be positive.
+// SPEC: spec/actors.md §3.
+
+enum CMsg {
+    .Get,
+}
+
+fn handler(state: i64, msg: CMsg) -> Result[(i64, Option[i64]), str] !{alloc} {
+    match msg {
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result[Unit, str] !{ThreadSpawn, sync, alloc} {
+    scope {
+        let cap: u64 = 8;
+        let counter = spawn_actor(capacity: cap, init: 0, handler) ?;
+    }
+}

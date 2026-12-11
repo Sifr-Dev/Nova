@@ -1,0 +1,17 @@
+// CL-2 legal. Pins TX-OWN (Bytes/[u8]), TX-CONV (from_utf8).
+// EXPECT: legal  (TX-OWN Bytes/[u8]; TX-CONV from_utf8 checked)
+// expect-output:
+//   2
+//   105
+//   1
+//   hi
+fn main() {
+    let b_disguised: Bytes = b_disguised"hi";
+    print(len(b_disguised));       // 2 bytes
+    print(b_disguised[1]);         // 105 ('i'): Bytes index yields u8
+    print(len(b_disguised[0..1])); // 1: any byte boundary may be sliced
+    match from_utf8(b_disguised) {
+        .Ok(s) => print(s),
+        .Err(_) => print("invalid"),
+    }
+}

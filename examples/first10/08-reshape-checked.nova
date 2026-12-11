@@ -1,0 +1,18 @@
+// Concept: reshape_checked crosses dynamic to fixed, or reports mismatch.
+fn main() -> Result<Unit, str> !{alloc, IoWrite} {
+    let mut v: Vec<i64> = Vec<i64>(capacity: 3);
+    v.push(7);
+    v.push(8);
+    v.push(9);
+    match reshape_checked[Array[i64, 3]](v) {
+        .Ok(a) => print(a[2]),
+        .Err(_) => print(-1),
+    }
+    let mut w: Vec<i64> = Vec<i64>(capacity: 2);
+    w.push(1);
+    match reshape_checked[Array[i64, 3]](w) {
+        .Ok(_) => print(99),
+        .Err(_) => print(-1),
+    }
+    Ok(())
+}

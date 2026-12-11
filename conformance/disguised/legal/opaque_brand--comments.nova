@@ -1,0 +1,52 @@
+// CL-2 legal. Pins BRAND-OPAQUE, BRAND-NOMINAL.
+// EXPECT: legal  (BRAND-OPAQUE branded value minted only by the validating constructor in its owning impl; BRAND-NOMINAL distinct brands are not interchangeable and a raw i64 is not a brand)
+// expect-output:
+//   1041
+//   -1
+//   2041
+//   41
+struct UserId { raw: i64, }
+struct OrderId { raw: i64, }
+impl UserId {
+    fn mint(raw: i64) -> Option<UserId> !{} {
+        if raw < 0 {
+            return .None;
+        }
+        return .Some(UserId { raw: raw });
+    }
+    fn value(&self) -> i64 !{} {
+        return self.raw;
+    }
+}
+impl OrderId {
+    fn mint(raw: i64) -> Option<OrderId> !{} {
+        if raw < 0 {
+            return .None;
+        }
+        return .Some(OrderId { raw: raw });
+    }
+    fn value(&self) -> i64 !{} {
+        return self.raw;
+    }
+}
+fn user_tag(id: UserId) -> i64 !{} {
+    return id.value() + 1000;
+}
+fn order_tag(id: OrderId) -> i64 !{} {
+    return id.value() + 2000;
+}
+fn main() {
+    match UserId::mint(41) {
+        .Some(id) => print(user_tag(id)),
+        .None => print(-1),
+    }
+    match UserId::mint(-7) {
+        .Some(id) => print(user_tag(id)),
+        .None => print(-1),
+    }
+    match OrderId::mint(41) {
+        .Some(id) => print(order_tag(id)),
+        .None => print(-1),
+    }
+    print(41);
+}

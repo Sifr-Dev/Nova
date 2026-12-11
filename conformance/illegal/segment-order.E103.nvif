@@ -1,0 +1,9 @@
+NVIF/1
+trace id=order
+seg b scope=- parents=-
+ev 1 1 e second
+endseg b
+seg a scope=- parents=-
+ev 0 2 e first
+endseg a
+endtrace segments=2 events=2

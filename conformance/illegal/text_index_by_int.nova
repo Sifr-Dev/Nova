@@ -1,0 +1,6 @@
+// CL-0 illegal. Pins TX-SLICE: str[i] is ill-typed.
+// EXPECT: illegal  (TX-SLICE str[i] ill-typed)
+fn main() {
+    let s: Str = "héllo";
+    print(s[1]); // integer indexing of Str/String is a compile error
+}

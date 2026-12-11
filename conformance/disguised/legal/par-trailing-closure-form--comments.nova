@@ -1,0 +1,11 @@
+// PL07 — trailing-closure form equivalent to function-item form (CL-3)
+// EXPECT: legal par_map(on: [1, 2, 3], budget: 2) { |x| Ok(x + 1) } =
+//   Ok([2, 3, 4]), identical to passing a named fn item; the capturing
+//   closure yields Ok([11, 12, 13]) — immutable captures are ParallelSafe.
+// SPEC: spec/parallel.md §1 (both forms), §6 rule 2 (immutable captures).
+
+fn main() -> Result<Unit, str> !{alloc, ThreadSpawn, sync} {
+    let via_closure = par_map(on: [1, 2, 3], budget: 2) { |x| Ok(x + 1) };
+    let offset = 10;
+    let captured = par_map(on: [1, 2, 3], budget: 2) { |x| Ok(x + offset) };
+}

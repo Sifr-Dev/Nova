@@ -1,0 +1,13 @@
+// ALLOC-ILLEGAL-11 EXPECT: illegal primary=NOVA-A011 invariant=AL-D3 heap-outlived-by-task
+// ExplicitHeap destroyed while a spawned task still holds a handle into it; heap must outlive holders, join first (AL-D3).
+fn run() -> Result[i64, AllocError] !{alloc, ThreadSpawn, Suspend, sync} {
+    let mut h = ExplicitHeap(capacity: 4096)?;
+    let a = alloc[h] Vec[u8](capacity: 8)?;
+    scope {
+        let t = spawn {
+            a.len() as i64
+        };
+        destroy_heap(h)?;
+        return Ok(t.join());
+    }
+}

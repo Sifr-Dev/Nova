@@ -1,0 +1,13 @@
+// ALLOC-ILLEGAL-05 EXPECT: illegal primary=NOVA-A003 invariant=AL-D2,AL-M2 domain-mode-matrix
+// Shared[T] mode over TaskScope backing is rejected by the matrix; publish via promote[Shared] instead.
+fn run() -> Result[i64, AllocError] !{alloc, ThreadSpawn, Suspend, sync} {
+    scope {
+        let t: Handle<Result[Shared[Vec[i64]], AllocError]> = spawn {
+            let buf = alloc[TaskScope] Vec[i64](capacity: 4)?;
+            Ok(buf)
+        };
+        let r = t.join();
+        let v = r?;
+        return Ok(v.len() as i64);
+    }
+}

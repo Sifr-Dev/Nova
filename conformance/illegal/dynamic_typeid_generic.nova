@@ -1,0 +1,7 @@
+// CL-0 illegal. Pins DY-ID, E-DYN012: TypeId is not generic; write type_id<Rect>().
+// EXPECT: illegal primary=E-DYN012 (TypeId<T> generic spelling)
+struct Rect { w: i64, }
+fn main() {
+    let id: TypeId<Rect> = type_id<Rect>();
+    print(1);
+}

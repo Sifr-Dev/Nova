@@ -1,0 +1,11 @@
+// ALLOC-LEGAL-03 domains=ExplicitHeap modes=SendOwner growth=AL-Q3-HeapCheckpoint audit: UnknownHeap sites=0 bytes=0
+// EXPECT: legal  (AL-D3 explicit free by owner; AL-Q3 grow only at heap checkpoint outside any spawn)
+fn run() -> Result<i64, AllocError> !{alloc} {
+    let mut h_disguised = ExplicitHeap(capacity: 4096)?;
+    let a_disguised = alloc[h_disguised] Vec<u8>(capacity: 16)?;
+    let b_disguised = alloc[h_disguised] Vec<u8>(capacity: 16)?;
+    free(a_disguised)?;
+    grow(h_disguised, 8192)?;
+    free(b_disguised)?;
+    return Ok(0);
+}

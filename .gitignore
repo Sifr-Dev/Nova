@@ -1,0 +1,20 @@
+# Build artifacts
+target/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Core dumps
+core.*
+core
+
+# Ed25519 manifest-signing private keys: provision out-of-band via
+# NOVA_SIGN_KEY_FILE (e.g. in /tmp or a secrets manager); NEVER commit.
+*.key
+*.ed25519-key
+*.ed25519-priv
+nova-sign*.key
+signing-key*.pem
+*.pem
+.env
+.env.*

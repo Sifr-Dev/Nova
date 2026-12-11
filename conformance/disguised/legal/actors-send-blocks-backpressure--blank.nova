@@ -1,0 +1,36 @@
+
+
+// AL03 — send blocks under backpressure until a slot frees (CL-3)
+// EXPECT: legal capacity 1, handler occupied by .Block, Record(1) queued:
+//   a concurrent send(Record(2)) does not return while the mailbox stays
+//   full; after .Block completes and Record(1) is dequeued, send returns
+//   Ok(()) and Record(2) is handled after Record(1): ask(Get) = Ok(3).
+// SPEC: spec/actors.md §4 (send row), §3 (pending-slot accounting).
+// HARNESS: latch and the concurrent sender task are harness-provided; the
+//   ask(.Get) below is issued only after the harness confirms the blocked
+//   send(Record(2)) has returned Ok — ordering (1 before 2) and the final
+//   total 3 are the assertions.
+
+enum Rec2Msg {
+    .Block,
+    .Record(i64),
+    .Get,
+}
+
+fn rec2_handler(state: i64, msg: Rec2Msg) -> Result<(i64, Option<i64>), str> !{alloc, sync} {
+    match msg {
+        .Block => Ok((state, None)),
+        .Record(n) => Ok((state + n, None)),
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+    scope {
+        let rec = spawn_actor(capacity: 1, init: 0, rec2_handler) ?;
+        post(&rec, .Block) ?;
+        send(&rec, .Record(1)) ?;
+        let total = ask(&rec, .Get) ?;
+        stop(&rec);
+    }
+}

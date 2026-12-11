@@ -1,0 +1,18 @@
+// AI03 — REJECT: spawn_actor outside scope{} (CL-3)
+// EXPECT: illegal checker rejection; actor refs are scope-bound (structured
+//   lifetimes, no detached actors in v1), mirroring the S1 spawn construct.
+// SPEC: spec/actors.md §2, §6 rule 3. See DLOG proposal §10.2 of actors.md.
+
+enum CMsg {
+    .Get,
+}
+
+fn handler(state: i64, msg: CMsg) -> Result[(i64, Option[i64]), str] !{alloc} {
+    match msg {
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result[Unit, str] !{ThreadSpawn, sync, alloc} {
+    let counter = spawn_actor(capacity: 8, init: 0, handler) ?;
+}

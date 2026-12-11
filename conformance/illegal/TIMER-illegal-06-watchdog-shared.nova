@@ -1,0 +1,8 @@
+// TIMER-ILLEGAL-06 EXPECT: illegal primary=NOVA-T006 invariant=TC-W1 watchdog-shared-owner
+// Publishing the watchdog as Shared[Watchdog] would create co-owners that can
+// feed. Single-owner rule (TC-W1): transfer is by move only (SendOwner
+// discipline); Shared/clone of the owner handle is rejected.
+fn run(wd: Watchdog) -> Result[Shared[Watchdog], WatchdogError] !{ClockRead} {
+    let s = clone_handle(wd);
+    return Ok(s);
+}

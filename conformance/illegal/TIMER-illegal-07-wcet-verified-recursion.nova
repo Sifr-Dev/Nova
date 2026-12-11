@@ -1,0 +1,9 @@
+// TIMER-ILLEGAL-07 EXPECT: illegal primary=NOVA-T007 invariant=TC-V1,TC-V3 wcet-verified-recursion
+// Verified tier over a (directly) recursive call graph. Both annotated tiers
+// require acyclic graphs in v1 (TC-V1); loops must be const-bounded instead.
+fn f(n: i64) -> i64 wcet[Verified(budget: Duration::millis_const(3))] !{} {
+    if n <= 0 {
+        return 0;
+    }
+    return f(n - 1) + 1;
+}

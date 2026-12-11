@@ -1,0 +1,9 @@
+// ALLOC-ILLEGAL-08 EXPECT: illegal primary=NOVA-A006 invariant=AL-D1 illicit-free
+// Individual free of a ScopeArena allocation; arenas are released wholesale at scope exit only.
+fn run() -> Result[i64, AllocError] !{alloc} {
+    scope {
+        let buf = alloc[ScopeArena] Vec[u8](capacity: 4)?;
+        free(buf)?;
+        return Ok(0);
+    }
+}

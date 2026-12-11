@@ -1,0 +1,8 @@
+// CL-1 illegal. Pins IX-CONV, NOVA-I007: proof would need symbolic arithmetic (2 * N == N).
+// EXPECT: illegal primary=NOVA-I007 (unprovable reshape)
+fn to_row[T, N: Nat](t: Tensor[T, (2, N)]) -> Array[T, N] {
+    return reshape[Array[T, N]](t); // numel LHS is 2 * N: not identical to N, not closed
+}
+fn main() {
+    print(0);
+}

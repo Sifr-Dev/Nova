@@ -1,0 +1,6 @@
+// CL-0 illegal. Pins DY-BAN, E-DYN002: builtin Erased name may not be redeclared.
+// EXPECT: illegal primary=E-DYN002 (reserved builtin type name redeclared)
+struct Erased { x: i64, }
+fn main() {
+    print(1);
+}

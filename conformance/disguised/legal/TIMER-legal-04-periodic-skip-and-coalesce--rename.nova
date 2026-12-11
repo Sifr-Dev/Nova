@@ -1,0 +1,40 @@
+// TIMER-LEGAL-04 EXPECT: legal (TC-P1 absolute schedule, TC-P2 overrun, TC-P3 .SkipMissed/.Coalesce)
+// Period 10ms anchored at t=0. First body runs long (fake clock +25ms via the
+// CL-2 harness, TC-0.3), so ticks 10ms and 20ms pass unrun (missed=2, TC-P2).
+// .SkipMissed: next invocation is tick 3 at t=30, missed_before=2.
+// .Coalesce: one invocation carries the latest missed tick (2 at t=20)
+// immediately at t=25 (missed_before=1), then tick 3 runs on time at t=30.
+// expect-output:
+//   skip tick=0 missed_before=0
+//   skip tick=3 missed_before=2
+//   coal tick=0 missed_before=0
+//   coal tick=2 missed_before=1
+//   coal tick=3 missed_before=1
+fn run() -> i64 !{ClockRead, Suspend} {
+    let n_disguised = Cell<i64>(0);
+    let a_disguised = every(start: now(), period: Duration::millis_const(10),
+        policy: .SkipMissed) { |tick|
+        print("skip tick={tick.index} missed_before={tick.missed_before}");
+        if tick.index == 0 {
+            advance_fake_clock(Duration::millis_const(25));
+        }
+        let k_disguised = n_disguised.get() + 1;
+        n_disguised.set(k_disguised);
+        if k_disguised == 2 {
+            return Err(UnitErr.Stop);
+        }
+        return Ok(());
+    };
+    let b_disguised = every(start: now(), period: Duration::millis_const(10),
+        policy: .Coalesce) { |tick|
+        print("coal tick={tick.index} missed_before={tick.missed_before}");
+        if tick.index == 0 {
+            advance_fake_clock(Duration::millis_const(25));
+        }
+        if tick.index == 3 {
+            return Err(UnitErr.Stop);
+        }
+        return Ok(());
+    };
+    return 0;
+}

@@ -1,0 +1,7 @@
+// CL-1 illegal. Pins IX-CONV, NOVA-I012: reshape preserves the element type exactly.
+// EXPECT: illegal primary=NOVA-I012 (reshape element-type change)
+fn main() {
+    let a: Array[i64, 3] = [1, 2, 3];
+    let t: Tensor[f64, (3)] = reshape[Tensor[f64, (3)]](a); // i64 -> f64 is not a reshape
+    print(len(t));
+}

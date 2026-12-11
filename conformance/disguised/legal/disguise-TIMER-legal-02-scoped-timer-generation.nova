@@ -1,0 +1,20 @@
+// TIMER-LEGAL-02 EXPECT: legal (TC-S1 scoped lifetime, TC-S2 generation guard, TC-S3 linearization)
+// Arm 10ms, then rearm (consumes the handle, bumps the slot generation) for
+// 20ms. Advancing past 10ms must not deliver the first wakeup to the rearmed
+// timer; only the 20ms fire is observed. A second scope activation reuses
+// the slot again and likewise sees only its own generation.
+// expect-output:
+//   fired
+//   fired
+fn run() -> Result<i64, TimerError> !{ClockRead} {
+    for i in 0..2 {
+        scope {
+            let t = Timer::after(Duration::millis_const(10))?;
+            let t = t.rearm(Duration::millis_const(20))?;
+            let r = t.wait();
+            r?;
+            print("fired");
+        }
+    }
+    return Ok(0);
+}

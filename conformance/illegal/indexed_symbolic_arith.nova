@@ -1,0 +1,5 @@
+// CL-0 illegal. Pins IX-IDX/IX-NEG, NOVA-I002: no arithmetic operators in index terms.
+// EXPECT: illegal primary=NOVA-I002 (symbolic arithmetic)
+fn grow[T, N: Nat](a: Array[T, N]) -> Array[T, N + 1] {
+    return a; // unreachable: the signature itself is ill-formed; write Succ(N)
+}

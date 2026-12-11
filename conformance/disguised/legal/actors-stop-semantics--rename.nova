@@ -1,0 +1,33 @@
+// AL05 — stop: idempotent, drops queued work, wakes waiters with .Stopped (CL-3)
+// EXPECT: legal stop(counter) twice succeeds (Unit both times);
+//   an ask queued before stop returns Err(.Stopped);
+//   post after stop = Err(.Stopped) (not .MailboxFull);
+//   send after stop = Err(.Stopped) immediately (does not block);
+//   ask after stop = Err(.Stopped).
+// SPEC: spec/actors.md §6 rule 1, §4 (dead-actor column).
+// HARNESS: the queued-ask wakeup is asserted with a harness ask task issued
+//   before stop; the sequential post-stop results are asserted in code below.
+
+enum StopMsg {
+    .Inc(i64),
+    .Get,
+}
+
+fn stop_handler_disguised(state: i64, msg: StopMsg) -> Result<(i64, Option<i64>), str> !{alloc} {
+    match msg {
+        .Inc(n) => Ok((state + n, None)),
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+    scope {
+        let counter_disguised = spawn_actor(capacity: 4, init: 0, stop_handler_disguised) ?;
+        post(&counter_disguised, .Inc(1)) ?;
+        stop(&counter_disguised);
+        stop(&counter_disguised);
+        let after_post_disguised = post(&counter_disguised, .Inc(2));
+        let after_send_disguised = send(&counter_disguised, .Inc(3));
+        let after_ask_disguised = ask(&counter_disguised, .Get);
+    }
+}

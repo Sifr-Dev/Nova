@@ -1,0 +1,32 @@
+// AL02 — bounded mailbox: post fails fast when full, message dropped (CL-3)
+// EXPECT: legal with capacity 1 and the handler occupied by .Block (harness latch),
+//   post(Record(1)) = Ok(()) fills the single pending slot;
+//   post(Record(2)) = Err(.MailboxFull) immediately and Record(2) is never
+//   handled; after release, ask(Get) shows only Record(1) applied.
+// SPEC: spec/actors.md §3 (slot accounting), §4 (post row).
+// HARNESS: latch/chan plumbing for .Block is supplied by the test harness;
+//   the outcomes above are the conformance assertions.
+
+enum RecMsg {
+    .Block,
+    .Record(i64),
+    .Get,
+}
+
+fn rec_handler(state: i64, msg: RecMsg) -> Result<(i64, Option<i64>), str> !{alloc, sync} {
+    match msg {
+        .Block => Ok((state, None)),
+        .Record(n) => Ok((state + n, None)),
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+    scope {
+        let rec = spawn_actor(capacity: 1, init: 0, rec_handler) ?;
+        post(&rec, .Block) ?;
+        post(&rec, .Record(1)) ?;
+        let second = post(&rec, .Record(2));
+        stop(&rec);
+    }
+}

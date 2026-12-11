@@ -1,0 +1,23 @@
+// AI04 — REJECT: ask message type must match the actor's message type (CL-3)
+// EXPECT: illegal checker rejection; ref is ActorRef[CounterMsg, i64, str] and a
+//   str message (or a variant of another enum) does not typecheck against it.
+// SPEC: spec/actors.md §2 (typed ref), §4.
+
+enum CounterMsg {
+    .Inc(i64),
+    .Get,
+}
+
+fn handler(state: i64, msg: CounterMsg) -> Result[(i64, Option[i64]), str] !{alloc} {
+    match msg {
+        .Inc(n) => Ok((state + n, None)),
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result[Unit, str] !{ThreadSpawn, sync, alloc} {
+    scope {
+        let counter = spawn_actor(capacity: 8, init: 0, handler) ?;
+        let wrong = ask(&counter, "hello");
+    }
+}

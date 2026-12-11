@@ -1,0 +1,10 @@
+// CL-1 illegal. Pins DY-DYN, E-DYN005: a trait with an associated type is not dyn-eligible.
+// EXPECT: illegal primary=E-DYN005 (dyn-ineligible trait: associated type)
+trait Container {
+    type Item;
+    fn get(&self) -> Self::Item;
+}
+fn take(c: &dyn Container) {}
+fn main() {
+    print(1);
+}

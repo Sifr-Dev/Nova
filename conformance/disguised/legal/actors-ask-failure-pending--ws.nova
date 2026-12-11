@@ -1,0 +1,43 @@
+// AL04 — handler failure: standing asks get .Failed, actor terminates (CL-3)
+// EXPECT: legal ask(.Boom) on `direct` = Err(.Failed("kaboom")) (asker of the
+//   failing message);
+//   on `queued`, ask(.Get) enqueued behind a posted .Boom is standing when
+//   the failure is processed = Err(.Failed("kaboom"));
+//   a later ask = Err(.Stopped) (not .Failed);
+//   post/send after failure = Err(.Stopped) immediately; no restart (v1).
+// SPEC: spec/actors.md §5 (failure completion), §6 (no supervision).
+// HARNESS: .Block waits on a harness latch (as in AL02); the latch is
+//   released only after ask(.Get) is queued, so that ask is standing at
+//   failure time deterministically.
+
+enum FailMsg {
+ .Block,
+ .Inc(i64),
+ .Boom,
+ .Get,
+}
+
+fn fail_handler(state: i64, msg: FailMsg) -> Result<(i64, Option<i64>), str> !{alloc} {
+ match msg {
+ .Block => Ok((state, None)),
+ .Inc(n) => Ok((state + n, None)),
+ .Boom => fail "kaboom",
+ .Get => Ok((state, Some(state))),
+ }
+}
+
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+ scope {
+ let direct = spawn_actor(capacity: 8, init: 0, fail_handler) ?;
+ let boomed = ask(&direct, .Boom);
+ let later = ask(&direct, .Get);
+
+ let queued_actor = spawn_actor(capacity: 8, init: 0, fail_handler) ?;
+ post(&queued_actor, .Block) ?;
+ post(&queued_actor, .Inc(1)) ?;
+ post(&queued_actor, .Boom) ?;
+ let queued = ask(&queued_actor, .Get);
+ stop(&direct);
+ stop(&queued_actor);
+ }
+}

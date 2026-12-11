@@ -1,0 +1,25 @@
+// REQUIRES: builtin types `Str`/`String`/`Bytes`/`char` (text.md TX-OWN,
+// not redeclared); `error` module (`AllocError`); `core` module
+// (`Display`); import spelling pending (README).
+// Skeleton only: `.Todo` variants removed at promotion (text.md).
+
+pub enum Utf8Error {
+    .Todo,
+    .InvalidUtf8,
+}
+
+pub fn from_utf8(b: &Bytes) -> Result<String, Utf8Error> !{alloc} {
+    fail .Todo;
+}
+
+pub fn from_char(c: char) -> Result<String, AllocError> !{alloc} {
+    fail .Todo;
+}
+
+pub fn str_to_owned(s: &Str) -> Result<String, AllocError> !{alloc} {
+    fail .Todo;
+}
+
+pub fn to_string<T>(x: &T) -> Result<String, AllocError> !{alloc} where T: Display {
+    fail .Todo;
+}

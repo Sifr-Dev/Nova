@@ -1,0 +1,7 @@
+// CL-1 illegal. Pins IX-CONV, NOVA-I006: closed numels provably unequal (static, not a runtime Err).
+// EXPECT: illegal primary=NOVA-I006 (static reshape mismatch)
+fn main() {
+    let a: Array[i64, 6] = [1, 2, 3, 4, 5, 6];
+    let t: Tensor[i64, (2, 2)] = reshape[Tensor[i64, (2, 2)]](a); // 6 != 4
+    print(len(t));
+}

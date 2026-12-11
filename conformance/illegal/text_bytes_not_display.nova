@@ -1,0 +1,6 @@
+// CL-1 illegal. Pins TX-DISP: Bytes has no Display.
+// EXPECT: illegal  (TX-DISP Bytes has no Display)
+fn main() {
+    let b: Bytes = b"hi";
+    print("b={b}"); // compile error: interpolation requires Display
+}

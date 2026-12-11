@@ -1,0 +1,40 @@
+// TIMER-LEGAL-03 EXPECT: legal (TC-R1 validation, TC-R2 one window, TC-R3 order)
+// Attempt fails twice with .Io, succeeds on attempt 3. max_attempts=3 counts
+// the first attempt; Fixed(100ms) backoff puts attempts at t=0,100,200 inside
+// the single 1000ms window. A second budget with max_attempts=2 over an
+// always-failing attempt returns .Failed(last) after exactly 2 attempts.
+// expect-output:
+//   attempts=3 value=7
+//   attempts=2 failed=Io
+fn flaky(state: &mut Cell<i64>) -> Result<i64, AttemptsErr> !{ClockRead} {
+ let k = state.get() + 1;
+ state.set(k);
+ if k < 3 {
+ return Err(AttemptsErr.Io);
+ }
+ return Ok(7);
+}
+
+fn run() -> Result<i64, RetryError<AttemptsErr>> !{ClockRead} {
+ let budget = RetryBudget::new(3, Duration::millis_const(1000),
+ Backoff::Fixed(Duration::millis_const(100)))?;
+ let state = Cell<i64>(0);
+ let r = retry(budget: budget) { flaky(&state) };
+ match r {
+ .Ok(v) => print("attempts={state.get()} value={v}"),
+ .Err(_) => print("unexpected"),
+ }
+ let budget2 = RetryBudget::new(2, Duration::millis_const(1000),
+ Backoff::Fixed(Duration::millis_const(50)))?;
+ let state2 = Cell<i64>(0);
+ let always = retry(budget: budget2) {
+ let k = state2.get() + 1;
+ state2.set(k);
+ return Err(AttemptsErr.Io);
+ };
+ match always {
+ .Err(.Failed(_)) => print("attempts={state2.get()} failed=Io"),
+ _ => print("unexpected"),
+ }
+ return Ok(0);
+}

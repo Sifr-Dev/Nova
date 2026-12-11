@@ -1,0 +1,18 @@
+
+
+// ALLOC-LEGAL-06 domains=RuntimeHeap(compiler) modes=n/a growth=AL-Q4-ScopeEntry audit: UnknownHeap sites=0 bytes=0
+// EXPECT: legal  (AL-D5/AL-Q4: user names no RuntimeHeap; chan buffer + task block are enumerated RuntimeHeap sites reserved at scope entry)
+fn run() -> Result<i64, AllocError> !{alloc, ThreadSpawn, Suspend, sync} {
+    scope {
+        let ch = chan<i64>(capacity: 1)?;
+        let c = clone_handle(ch);
+        let t = spawn {
+            c.send(1)?;
+            Ok(())
+        };
+        let v = ch.recv()?;
+        let r = t.join();
+        r?;
+        return Ok(v);
+    }
+}

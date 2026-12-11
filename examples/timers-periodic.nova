@@ -1,0 +1,29 @@
+// Example: absolute periodic sampling (TC-P) under an outer timeout (TC-T),
+// feeding a single-owner watchdog from the tick body (TC-W).
+// Body Err(.Stop) is the normal way to end the schedule in this example:
+// the construct surfaces it as PeriodicError.Body(Stop), which the caller
+// matches as completion. Overruns skip missed samples (never replayed).
+// expect-output (fake clock, TC-0.3):
+//   sample tick=0
+//   sample tick=1
+//   sample tick=2
+fn sample(tick: Tick, wd: &mut Watchdog) -> Result<Unit, SampleErr> !{ClockRead} {
+    wd.feed()?;
+    print("sample tick={tick.index}");
+    if tick.index == 2 {
+        return Err(SampleErr.Stop);
+    }
+    return Ok(());
+}
+
+fn run() -> i64 !{ClockRead, Suspend} {
+    scope {
+        let mut wd = watchdog(slot: SLOT_0, timeout: Duration::millis_const(50))?;
+        let r = timeout(Duration::millis_const(1000)) {
+            return every(start: now(), period: Duration::millis_const(10),
+                policy: .SkipMissed) { |tick| sample(tick, &mut wd) };
+        };
+        wd.disarm();
+        return 0;
+    }
+}

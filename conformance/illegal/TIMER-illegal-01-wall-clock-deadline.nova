@@ -1,0 +1,8 @@
+// TIMER-ILLEGAL-01 EXPECT: illegal primary=NOVA-T001 invariant=TC-D2 wall-clock-deadline
+// A wall/system time value used to build a Deadline. No such conversion
+// exists in v1 (TC-D2): deadlines come only from the monotonic clock.
+fn run() -> Result[i64, TimeError] !{ClockRead} {
+    let wall = system_time_now();
+    let d = Deadline::from_wall(wall);
+    return Ok(0);
+}

@@ -1,0 +1,13 @@
+// Concept: structured scope, spawn blocks, joining handles.
+fn square(x: i64) -> i64 !{} {
+    x * x
+}
+
+fn main() -> Result<Unit, str> !{IoWrite, Suspend} {
+    scope {
+        let a: Handle<i64> = spawn { square(4) };
+        let b: Handle<i64> = spawn { square(5) };
+        print(a.join() + b.join());
+        Ok(())
+    }
+}

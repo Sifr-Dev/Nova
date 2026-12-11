@@ -1,0 +1,12 @@
+// CL-1 illegal. Pins DY-DYN, E-DYN006: creation of dyn Trait is explicit plain-as upcast.
+// EXPECT: illegal primary=E-DYN006 (implicit dyn Trait conversion)
+trait Shape { fn area(&self) -> i64; }
+struct Rect { w: i64, h: i64, }
+impl Shape for Rect {
+    fn area(&self) -> i64 { return self.w * self.h; }
+}
+fn main() {
+    let rect = Rect { w: 3, h: 4 };
+    let d: dyn Shape = rect;
+    print(d.area());
+}

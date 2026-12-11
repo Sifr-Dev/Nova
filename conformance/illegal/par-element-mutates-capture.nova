@@ -1,0 +1,10 @@
+// PI05 — REJECT: element fn mutating a capture is not ParallelSafe (CL-3)
+// EXPECT: illegal checker rejection at the par_map call; concurrent invocations
+//   would race on `hits`. Immutable captures are legal (PL07); a captured
+//   mutable place is not.
+// SPEC: spec/parallel.md §6 rule 2.
+
+fn main() -> Result[Unit, str] !{alloc, ThreadSpawn, sync} {
+    let mut hits: i64 = 0;
+    let ys = par_map(on: [1, 2, 3], budget: 2) { |x| hits = hits + 1; Ok(x) };
+}

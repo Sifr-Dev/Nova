@@ -1,0 +1,8 @@
+// CL-0 illegal. Pins IX-IDX, NOVA-I005: a runtime expression in index position.
+// EXPECT: illegal primary=NOVA-I005 (non-constant index term)
+fn main() {
+    let mut v: Vec[i64] = Vec[i64](capacity: 3);
+    v.push(1);
+    let a: Array[i64, len(v)] = [1, 2, 3]; // len(v) is runtime data, not a Nat index
+    print(len(a));
+}

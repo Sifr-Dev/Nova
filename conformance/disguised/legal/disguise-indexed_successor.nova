@@ -1,0 +1,18 @@
+// CL-2 legal. Pins IX-PAT/IX-OPS: Succ(N) signatures, cons/tail, instantiation Succ(N) == 3 => N = 2.
+// expect-output:
+//   7
+//   4
+//   7
+//   9
+fn head[T, N: Nat](a: &Array[T, Succ(N)]) -> T {
+    return a[0];
+}
+fn main() {
+    let a: Array[i64, 3] = [7, 8, 9];
+    print(head(&a));              // 7: N := 2 by structural unification Succ(2) == 3
+    let c: Array[i64, 4] = cons(6, a); // moves a; result index Succ(3) == 4
+    print(len(c));                // 4
+    let t: Array[i64, 3] = tail(c);    // moves c; drops the 6, index Succ(3) -> 3
+    print(t[0]);                  // 7
+    print(t[2]);                  // 9
+}

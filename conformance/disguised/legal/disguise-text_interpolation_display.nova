@@ -1,0 +1,12 @@
+// CL-2 legal. Pins TX-INTERP, TX-DISP.
+// EXPECT: legal  (TX-INTERP {expr}/{{ }}; TX-DISP verbatim Str/char)
+// expect-output:
+//   hello Nova, len=4, {ok}
+//   c=é
+fn main() {
+    let name: Str = "Nova";
+    let text: String = "hello {name}, len={len(name)}, {{ok}}";
+    print(text);
+    let c: char = 'é';
+    print("c={c}"); // char Display: the scalar itself, no quotes
+}

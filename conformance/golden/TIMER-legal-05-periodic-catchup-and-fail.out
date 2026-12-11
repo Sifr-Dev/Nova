@@ -1,0 +1,6 @@
+catch tick=0
+catch tick=1
+catch tick=2
+catch tick=4 missed_before=1
+fail tick=0
+overrun first=1 missed=1

@@ -1,0 +1,12 @@
+// PI06 — REJECT: negative budget literal (CL-3)
+// EXPECT: illegal checker rejection; -1 is not a Budget (positive integer >= 1),
+//   and int literals never wrap to a large positive value (S1 Numerics).
+// SPEC: spec/parallel.md §3.
+
+fn square(x: i64) -> Result[i64, str] !{} {
+    Ok(x * x)
+}
+
+fn main() -> Result[Unit, str] !{alloc, ThreadSpawn, sync} {
+    let ys = par_map(on: [1, 2, 3], budget: -1, square);
+}

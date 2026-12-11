@@ -1,0 +1,29 @@
+// REQUIRES: stdlib `actor` module (proposed, spec/actors.md §10):
+//   spawn_actor, post, send, ask, stop.
+// EXPECT: ask(Get) returns Ok(3) — Inc(1) via post, Inc(2) via send, both
+//   handled in enqueue order before the ask (actors.md §3, §4).
+// NOTE: declaration/import spellings abbreviated pending core slices;
+//   error-enum ? plumbing shown schematically (actors.md §2).
+
+enum CounterMsg {
+    .Inc(i64),
+    .Get,
+}
+
+fn counter_handler(state: i64, msg: CounterMsg) -> Result<(i64, Option[i64]), str> !{alloc} {
+    match msg {
+        .Inc(n) => Ok((state + n, None)),
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result<i64, str> !{ThreadSpawn, sync, alloc} {
+    scope {
+        let counter = spawn_actor(capacity: 8, init: 0, counter_handler) ?;
+        post(&counter, .Inc(1)) ?;
+        send(&counter, .Inc(2)) ?;
+        let total = ask(&counter, .Get) ?;
+        stop(&counter);
+        Ok(total)
+    }
+}

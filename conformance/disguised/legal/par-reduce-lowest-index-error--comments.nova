@@ -1,0 +1,21 @@
+// PL05 — par_reduce lowest-attributed-index error wins (CL-3)
+// EXPECT: legal Err(5) for every budget. Leaves [0, 5, 3, 10, 1]:
+//   node [0,2): combine(0, 5) fails Err(0*1000+5 = 5), attributed leaf 0;
+//   node [3,5): combine(10, 1) = 9 Ok; node [2,5): combine(3, 9) fails
+//   Err(3*1000+9 = 3009), attributed leaf 2.
+//   Smallest attribution (0) wins regardless of which failure lands first.
+// SPEC: spec/parallel.md §7 (par_reduce attribution rule).
+
+fn checked_sub(a: i64, b: i64) -> Result<i64, i64> !{} {
+    if a - b < 0 {
+        fail a * 1000 + b;
+    }
+    Ok(a - b)
+}
+
+fn main() -> Result<Unit, str> !{alloc, ThreadSpawn, sync} {
+    let xs = [5, 3, 10, 1];
+    let b1 = par_reduce(on: xs, init: 0, budget: 1, checked_sub);
+    let b4 = par_reduce(on: xs, init: 0, budget: 4, checked_sub);
+    let b_default = par_reduce(on: xs, init: 0, checked_sub);
+}

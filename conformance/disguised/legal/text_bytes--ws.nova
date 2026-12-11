@@ -1,0 +1,17 @@
+// CL-2 legal. Pins TX-OWN (Bytes/[u8]), TX-CONV (from_utf8).
+// EXPECT: legal  (TX-OWN Bytes/[u8]; TX-CONV from_utf8 checked)
+// expect-output:
+//   2
+//   105
+//   1
+//   hi
+fn main() {
+ let b: Bytes = b"hi";
+ print(len(b));
+ print(b[1]);
+ print(len(b[0..1]));
+ match from_utf8(b) {
+ .Ok(s) => print(s),
+ .Err(_) => print("invalid"),
+ }
+}

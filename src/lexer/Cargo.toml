@@ -1,0 +1,12 @@
+[package]
+name = "nova-lexer"
+version = "0.1.0"
+edition = "2021"
+description = "Lossless Rust lexer for Nova (GRAMMAR v1.0.0 §2, SPEC-0001)"
+license = "MIT"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]

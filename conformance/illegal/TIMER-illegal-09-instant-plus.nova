@@ -1,0 +1,7 @@
+// TIMER-ILLEGAL-09 EXPECT: illegal primary=NOVA-T009 invariant=TC-D1 instant-bare-arithmetic
+// Bare `+` on Instant. Overflow behaviour must be explicit (TC-D1):
+// checked_add (Err) or saturating_add (clamp) — the numerics-row pattern.
+fn run() -> Instant !{ClockRead} {
+    let t = now() + Duration::millis_const(10);
+    return t;
+}

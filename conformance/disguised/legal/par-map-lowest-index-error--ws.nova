@@ -1,0 +1,21 @@
+// PL02 — par_map lowest-index error (timing-independent) (CL-3)
+// EXPECT: legal Err("e3") — element index 2 (value 3) fails with "e3" and wins
+//   over index 5 (value 6, "e6") for every budget (1, 2, 6, omitted),
+//   even if the index-5 element finishes first in wall-clock time.
+// SPEC: spec/parallel.md §7 (par_map rule, cancellation constraint).
+
+fn fail_some(x: i64) -> Result<i64, str> !{} {
+ match x {
+ 3 => fail "e3",
+ 6 => fail "e6",
+ _ => Ok(x),
+ }
+}
+
+fn main() -> Result<Unit, str> !{alloc, ThreadSpawn, sync} {
+ let xs = [1, 2, 3, 4, 5, 6];
+ let b1 = par_map(on: xs, budget: 1, fail_some);
+ let b2 = par_map(on: xs, budget: 2, fail_some);
+ let b6 = par_map(on: xs, budget: 6, fail_some);
+ let b_default = par_map(on: xs, fail_some);
+}

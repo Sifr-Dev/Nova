@@ -1,0 +1,14 @@
+// ALLOC-ILLEGAL-07 EXPECT: illegal primary=NOVA-A005 invariant=AL-Q1,AL-Q3 growth-not-quiescent
+// Growing a Shared backing from inside a spawned task while the parent still holds a Shared handle: no quiescence (AL-Q1) can be proven.
+fn run(h: Shared[Vec[u8]]) -> Result[i64, AllocError] !{alloc, ThreadSpawn, Suspend, sync} {
+    scope {
+        let t = spawn {
+            let mut hh = h;
+            grow(hh, 4096)?;
+            Ok(())
+        };
+        let r = t.join();
+        r?;
+        return Ok(h.len() as i64);
+    }
+}

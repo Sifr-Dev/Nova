@@ -1,0 +1,20 @@
+
+
+// CL-2 legal. Pins DY-REFL: reflect<T> and type_id<T>() inside comptime fn only.
+// expect-output:
+//   1
+//   0
+//   4
+struct Rect { w: i64, h: i64, }
+comptime fn is_rect[T]() -> Bool {
+    return type_id<T>() == type_id<Rect>();
+}
+comptime fn rect_name() -> Str {
+    return reflect<Rect>().name;
+}
+fn main() {
+    if is_rect<Rect>() { print(1); } else { print(0); }
+    if is_rect<i64>() { print(1); } else { print(0); }
+    let n: Str = rect_name();
+    print(len(n));
+}

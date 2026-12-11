@@ -1,0 +1,18 @@
+// Concept: enum values matched with dotted ctor patterns.
+enum Shape {
+    .Circle(i64),
+    .Rect(i64, i64),
+}
+
+fn area(s: Shape) -> i64 !{} {
+    match s {
+        .Circle(r) => r * r * 3,
+        .Rect(w, h) => w * h,
+    }
+}
+
+fn main() -> Result<Unit, str> !{IoWrite} {
+    print(area(.Rect(3, 4)));
+    print(area(.Circle(5)));
+    Ok(())
+}

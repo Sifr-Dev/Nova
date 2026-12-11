@@ -1,0 +1,9 @@
+// Concept: let mut places updated inside a for loop.
+fn main() -> Result<Unit, str> !{alloc, IoWrite} {
+    let mut total: i64 = 0;
+    for x in [1, 2, 3, 4, 5] {
+        total = total + x;
+    }
+    print(total);
+    Ok(())
+}

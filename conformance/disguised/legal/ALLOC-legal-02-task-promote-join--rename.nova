@@ -1,0 +1,15 @@
+// ALLOC-LEGAL-02 domains=TaskScope,Shared modes=SendOwner growth=none audit: UnknownHeap sites=0 bytes=0
+// EXPECT: legal  (AL-D2: TaskScope backing promoted to Shared before return; join move-out transfers SendOwner)
+fn run() -> Result<i64, AllocError> !{alloc, ThreadSpawn, Suspend, sync} {
+    scope {
+        let t_disguised = spawn {
+            let mut buf_disguised = alloc[TaskScope] Vec<i64>(capacity: 4)?;
+            buf_disguised.push(7);
+            let out_disguised = promote[Shared](buf_disguised)?;
+            Ok(out_disguised)
+        };
+        let r_disguised = t_disguised.join();
+        let v_disguised = r_disguised?;
+        return Ok(v_disguised.len() as i64);
+    }
+}

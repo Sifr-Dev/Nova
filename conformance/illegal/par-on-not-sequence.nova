@@ -1,0 +1,12 @@
+// PI02 — REJECT: on: must be an indexed sequence (CL-3)
+// EXPECT: illegal checker rejection; a single i64 (or any non-sequence) has no
+//   index space 0..n-1 for lowest-index error semantics.
+// SPEC: spec/parallel.md §1 (on:), §7 (index space).
+
+fn square(x: i64) -> Result[i64, str] !{} {
+    Ok(x * x)
+}
+
+fn main() -> Result[Unit, str] !{alloc, ThreadSpawn, sync} {
+    let ys = par_map(on: 5, budget: 2, square);
+}

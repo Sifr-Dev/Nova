@@ -1,0 +1,41 @@
+// TIMER-LEGAL-05 EXPECT: legal (TC-P3 .CatchUp(n)/.Fail, TC-P4 accounting)
+// Period 10ms anchored at t=0; first body overruns by +35ms: ticks 1,2,3 missed.
+// .CatchUp(2): burst runs earliest missed ticks 1 and 2 back-to-back, tick 3
+// is dropped (counted skipped), next on-time tick is 4 at t=40.
+// .Fail: a +15ms overrun (missed tick 1 only) ends the schedule after the
+// body with Err(.Overrun(1, 1)); tick 1 never runs.
+// expect-output:
+//   catch tick=0
+//   catch tick=1
+//   catch tick=2
+//   catch tick=4 missed_before=1
+//   fail tick=0
+//   overrun first=1 missed=1
+fn run() -> i64 !{ClockRead, Suspend} {
+    let n = Cell<i64>(0);
+    let a = every(start: now(), period: Duration::millis_const(10),
+        policy: .CatchUp(2)) { |tick|
+        if tick.index == 4 {
+            print("catch tick=4 missed_before={tick.missed_before}");
+            return Err(UnitErr.Stop);
+        }
+        print("catch tick={tick.index}");
+        let k = n.get() + 1;
+        n.set(k);
+        if tick.index == 0 {
+            advance_fake_clock(Duration::millis_const(35));
+        }
+        return Ok(());
+    };
+    let b = every(start: now(), period: Duration::millis_const(10),
+        policy: .Fail) { |tick|
+        print("fail tick={tick.index}");
+        advance_fake_clock(Duration::millis_const(15));
+        return Ok(());
+    };
+    match b {
+        .Err(.Overrun(f, m)) => print("overrun first={f} missed={m}"),
+        _ => print("unexpected"),
+    }
+    return 0;
+}

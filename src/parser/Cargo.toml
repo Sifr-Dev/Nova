@@ -1,0 +1,12 @@
+[package]
+name = "nova-parser"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal recursive-descent parser + CST for the Nova subset in spec/GRAMMAR.md"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "nova-parser"
+path = "src/main.rs"
+
+[dependencies]

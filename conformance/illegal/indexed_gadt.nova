@@ -1,0 +1,9 @@
+// CL-1 illegal. Pins IX-IDX/IX-NEG, NOVA-I003: user indexed types / GADTs do not exist in v1.
+// EXPECT: illegal primary=NOVA-I003 (user indexed type)
+enum MyVec[N: Nat] {
+    .Nil,
+    .Cons(i64, MyVec[Succ(N)]),
+}
+fn main() {
+    print(0);
+}

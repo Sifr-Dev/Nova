@@ -1,0 +1,6 @@
+// CL-0 illegal. Pins IX-OPS, NOVA-I009: constant index out of range for a closed index.
+// EXPECT: illegal primary=NOVA-I009 (constant out-of-range index)
+fn main() {
+    let a: Array[i64, 3] = [1, 2, 3];
+    print(a[3]); // indices 0..2 only; constant, so a compile error (contrast indexed_oob_panics)
+}

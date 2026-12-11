@@ -1,0 +1,21 @@
+// Concept: Model B structured concurrency in the oracle subset --
+// scope{} owns the spawn, chan<T>(capacity:) is bounded, send/recv and
+// join() are Suspend checkpoints, shield{} guards the sends.
+// Expected output:
+//   42
+//   0
+fn main() !{ThreadSpawn, Suspend, sync} {
+    scope {
+        let ch: Chan<i64> = chan<i64>(capacity: 2);
+        let t = spawn {
+            shield {
+                send(ch, 40);
+                send(ch, 2);
+            }
+            0
+        };
+        let total = recv(ch) + recv(ch);
+        print(total);
+        print(t.join());
+    }
+}

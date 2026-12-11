@@ -1,0 +1,7 @@
+// CL-1 illegal. Pins TX-CONV: Bytes -> String is never implicit.
+// EXPECT: illegal  (TX-CONV Bytes->String never implicit)
+fn main() {
+    let b: Bytes = b"hi";
+    let s: String = b; // compile error: use from_utf8(b) -> Result[..]
+    print(s);
+}

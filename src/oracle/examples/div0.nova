@@ -1,0 +1,5 @@
+fn main() {
+    print("before");
+    let x: i64 = 1 / 0;
+    print(x);
+}

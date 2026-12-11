@@ -1,0 +1,6 @@
+// CL-0 illegal. Pins TX-SLICE: constant interior index is a compile error.
+// EXPECT: illegal  (TX-SLICE constant interior index)
+fn main() {
+    let s: Str = "héllo";
+    print(s[0..2]); // byte 2 lies inside "é" (bytes 1..3); indices are const
+}

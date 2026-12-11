@@ -1,0 +1,8 @@
+// CL-1 illegal. Pins DY-CAST 4.4, E-DYN007: plain as never downcasts; use as? / as!.
+// EXPECT: illegal primary=E-DYN007 (plain-as downcast from Erased)
+struct Rect { w: i64, }
+fn main() {
+    let e: Erased = Rect { w: 3 }.erased();
+    let r: Rect = e as Rect;
+    print(r.w);
+}

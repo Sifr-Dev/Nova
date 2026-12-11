@@ -1,0 +1,6 @@
+// CL-0 illegal. Pins IX-OPS, NOVA-I010: ragged nested literal.
+// EXPECT: illegal primary=NOVA-I010 (ragged tensor literal)
+fn main() {
+    let t: Tensor[i64, (2, 2)] = [[1, 2], [3]]; // second row has length 1, shape says 2
+    print(len(t));
+}

@@ -1,0 +1,6 @@
+// CL-0 illegal. Pins DY-BAN, E-DYN001: no dynamic type; remedy Erased / dyn Trait / generic / enum.
+// EXPECT: illegal primary=E-DYN001 (banned dynamic type)
+fn main() {
+    let x: dynamic = 1;
+    print(1);
+}

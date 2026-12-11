@@ -1,0 +1,19 @@
+// Concept: Option matched with .Some and .None patterns.
+fn doubled(x: Option<i64>) -> Option<i64> !{} {
+    match x {
+        .Some(v) => Some(v * 2),
+        .None => None,
+    }
+}
+
+fn main() -> Result<Unit, str> !{IoWrite} {
+    match doubled(Some(21)) {
+        .Some(n) => print(n),
+        .None => print(-1),
+    }
+    match doubled(None) {
+        .Some(n) => print(n),
+        .None => print(-1),
+    }
+    Ok(())
+}

@@ -1,0 +1,32 @@
+// CL-2 legal. Pins DY-DYN (dyn Trait dispatch, plain-as upcast), DY-CAST is/as? on dyn.
+// expect-output:
+//   12
+//   1
+//   12
+//   10
+//   7
+trait Shape { fn area(&self) -> i64; }
+struct Rect { w: i64, h: i64, }
+struct Circle { r: i64, }
+impl Shape for Rect {
+    fn area(&self) -> i64 { return self.w * self.h; }
+}
+impl Shape for Circle {
+    fn area(&self) -> i64 { return self.r * self.r * 3; }
+}
+fn main() {
+    let rect = Rect { w: 3, h: 4 };
+    let d: &dyn Shape = &rect as dyn Shape;
+    print(d.area());
+    if d is Rect { print(1); } else { print(0); }
+    match d as? &Circle {
+        .Some(c) => print(c.r),
+        .None => print(12),
+    }
+    let owned: dyn Shape = Rect { w: 2, h: 5 } as dyn Shape;
+    print(owned.area());
+    match owned as? Rect {
+        .Some(r) => print(r.w + r.h),
+        .None => print(0),
+    }
+}

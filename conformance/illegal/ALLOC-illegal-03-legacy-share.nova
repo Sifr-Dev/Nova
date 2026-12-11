@@ -1,0 +1,5 @@
+// ALLOC-ILLEGAL-03 EXPECT: illegal primary=NOVA-A002 invariant=AL-M2 legacy-mode-name
+// Legacy mode spelling Share[T] in mode position; only Shared[T] is canonical. NOTE domain Shared in alloc[Shared] remains legal and is a different namespace.
+fn run(x: Share[Vec[u8]]) -> i64 !{} {
+    return 0;
+}

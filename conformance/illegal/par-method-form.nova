@@ -1,0 +1,13 @@
+// PI07 — REJECT: method form is illegal (prefix syntax only) (CL-3)
+// EXPECT: illegal checker rejection; par_map is a prefix call with on: label, never
+//   a method on the collection. The equivalent prefix form is legal.
+// SPEC: spec/parallel.md §1.
+
+fn square(x: i64) -> Result[i64, str] !{} {
+    Ok(x * x)
+}
+
+fn main() -> Result[Unit, str] !{alloc, ThreadSpawn, sync} {
+    let xs = [1, 2, 3];
+    let ys = xs.par_map(square);
+}

@@ -1,0 +1,14 @@
+// REQUIRES: nothing (foundation enums). Import spelling pending (README).
+// Skeleton only: `.Todo` variants are provisional so `fail .Todo;` stubs
+// in sibling modules typecheck; remove each `.Todo` when its real
+// implementation lands (see error.md).
+
+pub enum AllocError {
+    .Todo,
+    .OutOfMemory,
+}
+
+pub enum IndexError {
+    .Todo,
+    .OutOfBounds(i64, i64),
+}

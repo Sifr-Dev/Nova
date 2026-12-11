@@ -1,0 +1,6 @@
+// CL-0 illegal. Pins IX-IDX, NOVA-I001: a Nat literal where a Shape is expected.
+// EXPECT: illegal primary=NOVA-I001 (kind mismatch)
+fn main() {
+    let t: Tensor[i64, 3] = [1, 2, 3]; // write Tensor[i64, (3)] for a 1-D shape
+    print(len(t));
+}

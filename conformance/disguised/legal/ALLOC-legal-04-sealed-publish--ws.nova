@@ -1,0 +1,12 @@
+// ALLOC-LEGAL-04 domains=Shared modes=Sealed growth=AL-Q5-none audit: UnknownHeap sites=0 bytes=0
+// EXPECT: legal  (AL-M3 seal from sole SendOwner; Sealed readable cross-task/send with no sync and no mutation)
+fn run() -> Result<i64, AllocError> !{alloc, ThreadSpawn, Suspend, sync} {
+ scope {
+ let raw = alloc[Shared] str("payload")?;
+ let sealed = seal(raw);
+ let t = spawn {
+ sealed.len() as i64
+ };
+ return Ok(t.join());
+ }
+}

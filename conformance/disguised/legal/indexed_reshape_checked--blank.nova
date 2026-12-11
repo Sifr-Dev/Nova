@@ -1,0 +1,22 @@
+
+
+// CL-2 legal. Pins IX-CONV reshape_checked (dynamic -> closed indexed; Ok and LengthMismatch).
+// expect-output:
+//   9
+//   -1
+fn main() {
+    let mut v: Vec<i64> = Vec<i64>(capacity: 3);
+    v.push(7);
+    v.push(8);
+    v.push(9);
+    match reshape_checked[Array[i64, 3]](v) {
+        .Ok(a) => print(a[2]),
+        .Err(_) => print(-1),
+    }                             // prints 9
+    let mut w: Vec<i64> = Vec<i64>(capacity: 2);
+    w.push(1);
+    match reshape_checked[Array[i64, 3]](w) {
+        .Ok(_) => print(99),
+        .Err(_) => print(-1),
+    }                             // prints -1: Err(.LengthMismatch(3, 1)), never panic
+}

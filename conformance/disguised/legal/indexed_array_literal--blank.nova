@@ -1,0 +1,20 @@
+
+
+// CL-2 legal. Pins IX-TYPE (Array), IX-OPS (literal, len, index, mutate, iterate).
+// expect-output:
+//   3
+//   20
+//   35
+//   65
+fn main() {
+    let mut a: Array[i64, 3] = [10, 20, 30];
+    print(len(a));          // 3: runtime element count
+    print(a[1]);            // 20
+    a[2] = 35;
+    print(a[2]);            // 35
+    let mut total: i64 = 0;
+    for x in a {
+        total = total + x;
+    }
+    print(total);           // 65: 10 + 20 + 35, in index order
+}

@@ -1,0 +1,17 @@
+
+
+// PL06 — nested par_map at budget 1 completes via helping (no deadlock) (CL-3)
+// EXPECT: legal outer par_map(on: [10, 20], budget: 1, inner) =
+//   Ok([[10, 20], [20, 40]]) and terminates even though every budget is 1
+//   and the pool may have a single worker: join points help execute
+//   pending segments instead of idle-blocking.
+// SPEC: spec/parallel.md §4 (helping/progress MUST), §6 rule 1 (nested-join
+//   effects allowed), §8 (nesting).
+
+fn inner(x: i64) -> Result<List<i64>, str> !{alloc, ThreadSpawn, sync} {
+    par_map(on: [1, 2], budget: 1) { |y| Ok(y * x) }
+}
+
+fn main() -> Result<Unit, str> !{alloc, ThreadSpawn, sync} {
+    let nested = par_map(on: [10, 20], budget: 1, inner);
+}

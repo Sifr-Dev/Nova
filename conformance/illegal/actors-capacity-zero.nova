@@ -1,0 +1,19 @@
+// AI01 — REJECT: mailbox capacity must be a positive constant (CL-3)
+// EXPECT: illegal checker rejection; no actor is created.
+// SPEC: spec/actors.md §3 (capacity: N>0 const, mirrors chan).
+
+enum CMsg {
+    .Get,
+}
+
+fn handler(state: i64, msg: CMsg) -> Result[(i64, Option[i64]), str] !{alloc} {
+    match msg {
+        .Get => Ok((state, Some(state))),
+    }
+}
+
+fn main() -> Result[Unit, str] !{ThreadSpawn, sync, alloc} {
+    scope {
+        let counter = spawn_actor(capacity: 0, init: 0, handler) ?;
+    }
+}

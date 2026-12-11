@@ -1,0 +1,13 @@
+NVIF/1
+trace id=conformance
+seg g scope=- parents=-
+ev 0 100 start boot%20a%2Fb%20c
+endseg g 
+scope o1 open app parents=g@2d88ea06a45f28b690e81c2f4fb73712c3cc981eef69437b28bfab59cc452547
+endseg o1
+seg d1 scope=app parents=o1@3d4576adcb9166ff05b9b3f1bd1b79b645c3fd9ee9ea4651a715220ac19d9d6a
+ev 1 110 work x
+endseg d1
+scope c1 close app parents=d1@102f6d533ba0d2dd78a994c592fe6444d2ffc75887a83b7266542aa45a1edae5
+endseg c1
+endtrace segments=4 events=2

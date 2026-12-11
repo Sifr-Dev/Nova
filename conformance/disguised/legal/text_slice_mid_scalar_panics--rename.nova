@@ -1,0 +1,8 @@
+// CL-2 legal program, runtime panic. Pins TX-SLICE.
+// EXPECT: panic CL-2  (TX-SLICE runtime interior index)
+// expect: panic (byte 2 is interior to "é", bytes 1..3 of "héllo")
+fn main() {
+    let s_disguised: Str = "héllo";
+    let end_disguised: i64 = 2; // not a compile-time constant index
+    print(s_disguised[0..end]);
+}

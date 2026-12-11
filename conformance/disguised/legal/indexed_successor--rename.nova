@@ -1,0 +1,18 @@
+// CL-2 legal. Pins IX-PAT/IX-OPS: Succ(N) signatures, cons/tail, instantiation Succ(N) == 3 => N = 2.
+// expect-output:
+//   7
+//   4
+//   7
+//   9
+fn head_disguised[T, N: Nat](a: &Array[T, Succ(N)]) -> T {
+    return a[0];
+}
+fn main() {
+    let a: Array[i64, 3] = [7, 8, 9];
+    print(head_disguised(&a));              // 7: N := 2 by structural unification Succ(2) == 3
+    let c_disguised: Array[i64, 4] = cons(6, a); // moves a; result index Succ(3) == 4
+    print(len(c_disguised));                // 4
+    let t_disguised: Array[i64, 3] = tail(c_disguised);    // moves c; drops the 6, index Succ(3) -> 3
+    print(t_disguised[0]);                  // 7
+    print(t_disguised[2]);                  // 9
+}

@@ -1,0 +1,63 @@
+name: nova-conformance
+
+# Gates are defined in spec/CONFORMANCE.md (CR-9). The corpus and
+# disguise gates must pass today; count/signed/gate0 report FAIL until
+# the corpus reaches 50 legal + 50 illegal and a signing key is
+# provisioned as the NOVA_CONFORMANCE_KEY secret — that is the gate
+# telling the truth, not a broken build. Remove continue-on-error
+# from the gate0 step once Gate0 is genuinely met.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-corpus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Runner unit tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -p "test_conformance_runner.py" -v
+      - name: Corpus manifest verify (chain, hashes, goldens)
+        run: PYTHONPATH=src python3 -m nova_conformance verify
+      - name: Corpus + disguise coverage gates
+        run: |
+          PYTHONPATH=src python3 -m nova_conformance gate --gate corpus --gate disguise
+      - name: Gate0 report (informational until corpus/signing complete)
+        continue-on-error: true
+        env:
+          NOVA_CONFORMANCE_KEY: ${{ secrets.NOVA_CONFORMANCE_KEY }}
+        run: |
+          if [ -n "$NOVA_CONFORMANCE_KEY" ]; then
+            PYTHONPATH=src python3 -m nova_conformance verify --require-signature
+            PYTHONPATH=src python3 -m nova_conformance gate --gate gate0
+          else
+            PYTHONPATH=src python3 -m nova_conformance gate --gate gate0 || true
+          fi
+
+  candidate:
+    # Runs only when a candidate command is configured in repo vars,
+    # e.g. NOVA_CANDIDATE_CMD="nova-check {src} {out}" (CR-4).
+    if: ${{ vars.NOVA_CANDIDATE_CMD != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Candidate conformance run
+        env:
+          NOVA_CANDIDATE_CMD: ${{ vars.NOVA_CANDIDATE_CMD }}
+        run: |
+          PYTHONPATH=src python3 -m nova_conformance run \
+            --candidate "$NOVA_CANDIDATE_CMD" --json-report candidate-report.json
+      - name: Candidate CL gates
+        env:
+          NOVA_CANDIDATE_CMD: ${{ vars.NOVA_CANDIDATE_CMD }}
+        run: |
+          PYTHONPATH=src python3 -m nova_conformance gate \
+            --candidate "$NOVA_CANDIDATE_CMD" \
+            --gate candidate-cl01 --gate candidate-cl2 --gate disguise

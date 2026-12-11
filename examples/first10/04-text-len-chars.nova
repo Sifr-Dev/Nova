@@ -1,0 +1,11 @@
+// Concept: len counts UTF-8 bytes, chars yields scalars.
+fn main() -> Result<Unit, str> !{IoWrite} {
+    let s = "héllo";
+    print(len(s));
+    let mut n: i64 = 0;
+    for c in chars(s) {
+        n = n + 1;
+    }
+    print(n);
+    Ok(())
+}

@@ -1,0 +1,9 @@
+// TIMER-ILLEGAL-05 EXPECT: illegal primary=NOVA-T005 invariant=TC-P3 periodic-no-policy
+// Periodic construct without the required overrun policy. v1 has no default
+// (TC-P3): the author must choose .SkipMissed/.Coalesce/.CatchUp(n)/.Fail.
+fn run() -> i64 !{ClockRead, Suspend} {
+    let a = every(start: now(), period: Duration::millis_const(10)) { |tick|
+        return Ok(());
+    };
+    return 0;
+}

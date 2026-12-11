@@ -1,0 +1,8 @@
+// ALLOC-LEGAL-07 domains=Shared modes=Sealed growth=AL-Q1-LocalOwnership,AL-Q5 audit: UnknownHeap sites=0 bytes=0
+// EXPECT: legal  (AL-Q1a grow while sole local owner before any publication; AL-Q5 no growth after seal, capacity frozen)
+fn run() -> Result<Sealed<Vec<u8>>, AllocError> !{alloc} {
+    let mut h = alloc[Shared] Vec<u8>(capacity: 8)?;
+    grow(h, 1024)?;
+    h.push(9);
+    return Ok(seal(h));
+}

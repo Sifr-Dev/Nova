@@ -1,0 +1,9 @@
+// TIMER-ILLEGAL-02 EXPECT: illegal primary=NOVA-T002 invariant=TC-S1 timer-escape
+// A Timer created inside scope{} returned past scope exit. Timers are bound
+// to their creating activation (TC-S1); the legal form waits/disarms inside.
+fn run() -> Result[Timer, TimerError] !{ClockRead} {
+    scope {
+        let t = Timer::after(Duration::millis_const(10))?;
+        return Ok(t);
+    }
+}

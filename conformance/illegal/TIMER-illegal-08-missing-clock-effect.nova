@@ -1,0 +1,10 @@
+// TIMER-ILLEGAL-08 EXPECT: illegal primary=NOVA-T008 invariant=TC-0.4 missing-clock-effect
+// sleep/timeout read the monotonic clock without declaring the ClockRead effect
+// (TC-0.4; SPEC-0001 Effects row: exported fns MUST annotate, and the set
+// must cover the operations used).
+fn run() -> i64 !{} {
+    let r = timeout(Duration::millis_const(10)) {
+        return sleep(Duration::millis_const(10));
+    };
+    return 0;
+}

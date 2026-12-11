@@ -1,0 +1,49 @@
+// REQUIRES: builtin numeric types (GRAMMAR §2.3) and `Str` (TX-OWN).
+// Skeleton only: `i64`/`u64`/`f64` exemplars; per-type expansion is
+// mechanical at implementation (no macros v1). `.Todo` variants are
+// provisional, removed at promotion (numeric.md).
+
+pub enum OverflowError {
+    .Todo,
+    .Overflow,
+    .DivisionByZero,
+}
+
+pub enum ParseIntError {
+    .Todo,
+    .Empty,
+    .InvalidDigit,
+    .Overflow,
+}
+
+pub fn checked_add(a: i64, b: i64) -> Result<i64, OverflowError> !{} {
+    fail .Todo;
+}
+
+pub fn checked_sub(a: i64, b: i64) -> Result<i64, OverflowError> !{} {
+    fail .Todo;
+}
+
+pub fn checked_mul(a: i64, b: i64) -> Result<i64, OverflowError> !{} {
+    fail .Todo;
+}
+
+pub fn checked_div(a: i64, b: i64) -> Result<i64, OverflowError> !{} {
+    fail .Todo;
+}
+
+pub fn checked_rem(a: i64, b: i64) -> Result<i64, OverflowError> !{} {
+    fail .Todo;
+}
+
+pub fn parse_i64(s: &Str) -> Result<i64, ParseIntError> !{} {
+    fail .Todo;
+}
+
+pub fn parse_u64(s: &Str) -> Result<u64, ParseIntError> !{} {
+    fail .Todo;
+}
+
+pub fn parse_f64(s: &Str) -> Result<f64, ParseIntError> !{} {
+    fail .Todo;
+}

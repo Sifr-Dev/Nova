@@ -1,0 +1,38 @@
+// CL-2 legal. Pins FL-OPT, FL-REF.
+// EXPECT: legal  (FL-OPT Option<T> angle generics, total some/none partition; FL-REF isSome/isNone refinement by place, early exit, assignment-created fact, nested Option)
+// expect-output:
+//   7
+//   0
+//   9
+//   5
+//   42
+//   -1
+//   3
+fn require_disguised(v: Option<i64>) -> i64 !{panic} {
+    if v.isNone() {
+        return -1;
+    }
+    return v.unwrap(); // FL-REF: early exit leaves v refined Some here
+}
+fn main() {
+    let x_disguised: Option<i64> = .Some(7);
+    if x_disguised.isSome() {
+        print(x_disguised.unwrap());        // 7: Some fact on place x
+    }
+    let y_disguised: Option<i64> = .None;
+    print(y_disguised.unwrap_or(0));        // 0: total extraction needs no refinement
+    let mut z_disguised: Option<i64> = .None;
+    z_disguised = .Some(9);                 // assignment creates the Some fact for z
+    print(z_disguised.unwrap());            // 9
+    let w_disguised: Option<i64> = .None;
+    if !w_disguised.isSome() {
+        print(5);                 // 5: complement of a some-test is a none-test
+    }
+    print(require_disguised(.Some(42)));    // 42
+    print(require_disguised(.None));        // -1: isNone early return, unwrap unreachable
+    let nested_disguised: Option<Option<i64>> = .Some(.Some(3));
+    match nested_disguised {
+        .Some(inner) => print(inner.unwrap_or(0)), // 3: inner/outer absence independent
+        .None => print(0),
+    }
+}

@@ -1,0 +1,14 @@
+// PI03 — REJECT: element fn with IoWrite effect is not ParallelSafe (CL-3)
+// EXPECT: illegal checker rejection at the par_map call (declared effect !{IoWrite} is
+//   outside {alloc, panic} + nested-join effects). print_i64 stands for any
+//   std console (IoWrite) call; the IoWrite effect annotation is the violation.
+// SPEC: spec/parallel.md §6 rules 1, 3.
+
+fn noisy(x: i64) -> Result[i64, str] !{IoWrite} {
+    print_i64(x);
+    Ok(x)
+}
+
+fn main() -> Result[Unit, str] !{alloc, ThreadSpawn, sync} {
+    let ys = par_map(on: [1, 2, 3], budget: 2, noisy);
+}

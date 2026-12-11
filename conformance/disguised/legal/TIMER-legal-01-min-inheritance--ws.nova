@@ -1,0 +1,30 @@
+// TIMER-LEGAL-01 EXPECT: legal (TC-D3 min-inheritance, TC-D4/D5, TC-T1/T2/T3)
+// Fake-clock trace (TC-0.3): outer timeout 100ms; inner timeout 500ms can only
+// tighten, never extend. At t=100 the INNER wait expires with the OUTER value:
+// it reports DeadlineExceeded at 100, not 500. Handling it does not revive the
+// outer deadline: the next checkpoint also reports DeadlineExceeded.
+// expect-output:
+//   100
+//   inner-expired
+//   outer-expired
+fn run() -> Result<i64, TimeError> !{ClockRead} {
+ let outer = timeout(Duration::millis_const(100)) {
+ let r = timeout(Duration::millis_const(500)) {
+ match remaining() {
+ .Some(d) => print(d.as_millis()),
+ .None => print(-1),
+ }
+ return sleep(Duration::millis_const(500));
+ };
+ match r {
+ .Ok(_) => print("inner-completed"),
+ .Err(_) => print("inner-expired"),
+ }
+ return sleep(Duration::millis_const(1));
+ };
+ match outer {
+ .Ok(_) => print("outer-completed"),
+ .Err(_) => print("outer-expired"),
+ }
+ return Ok(0);
+}

@@ -1,0 +1,7 @@
+// CL-1 illegal. Pins IX-CONV, NOVA-I008: indexed conversions are never implicit, even when numels match.
+// EXPECT: illegal primary=NOVA-I008 (implicit conversion)
+fn main() {
+    let a: Array[i64, 3] = [1, 2, 3];
+    let t: Tensor[i64, (3)] = a; // must write reshape[Tensor[i64, (3)]](a)
+    print(len(t));
+}

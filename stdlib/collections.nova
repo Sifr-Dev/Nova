@@ -1,0 +1,21 @@
+// REQUIRES: `error` module (`AllocError`, `IndexError`); import spelling
+// pending (README). Skeleton only: `.Todo` belongs to the error enums in
+// error.nova. Method-form reconciliation: see collections.md DLOG-2.
+
+pub struct Vec<T> {
+    // opaque: owned contiguous storage, no public fields
+}
+
+impl<T> Vec<T> {
+    pub fn push(&mut self, x: T) -> Result<Unit, AllocError> !{alloc} {
+        fail .Todo;
+    }
+
+    pub fn get(&self, i: i64) -> Result<T, IndexError> !{} {
+        fail .Todo;
+    }
+}
+
+pub fn vec_with_capacity<T>(capacity: i64) -> Result<Vec<T>, AllocError> !{alloc} {
+    fail .Todo;
+}
