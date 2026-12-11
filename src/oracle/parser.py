@@ -65,6 +65,10 @@ class Parser:
                 decls.append(self.parse_struct_decl())
             elif self.at("enum"):
                 decls.append(self.parse_enum_decl())
+            elif self.at("trait"):
+                decls.append(self.parse_trait_decl())
+            elif self.at("impl"):
+                decls.append(self.parse_impl_decl())
             else:
                 decls.append(self.parse_fn())
         return decls
@@ -86,14 +90,15 @@ class Parser:
                 self.pos += 1
         self.error("unterminated generic parameter list")
 
-    def _skip_where(self):
-        """Consume an optional `where ...` clause up to the body `{`.
-        Bounds are not interpreted (oracle drops all type-level info); a
-        bound containing a bare `{` (effect set in an Fn bound) would end
-        the clause early -- accepted leniency, documented in the README."""
+    def _skip_where(self, stops=("{",)):
+        """Consume an optional `where ...` clause up to a stop token (the
+        body `{`, or `;` for a trait fn-head). Bounds are not interpreted
+        (oracle drops all type-level info); a bound containing a bare `{`
+        (effect set in an Fn bound) would end the clause early --
+        accepted leniency, documented in the README."""
         if not self.eat("where"):
             return
-        while not self.at("{"):
+        while self.peek().kind not in stops:
             if self.at("EOF"):
                 self.error("unterminated where clause")
             self.pos += 1
@@ -153,17 +158,117 @@ class Parser:
         self.expect("}")
         return A.EnumDecl(name, variants)
 
+    def _parse_bound_list(self):
+        """`bound {+ bound}` after a trait `:`: each bound is a trait-ref
+        type; only nominal head names are kept (bounds not interpreted)."""
+        names = []
+        while True:
+            head = self.parse_type()
+            if head is not None:
+                names.append(head)
+            if not self.eat("+"):
+                break
+        return names
+
+    def parse_trait_decl(self) -> A.TraitDecl:
+        self.expect("trait")
+        name = self.expect("IDENT").text
+        self._skip_generic_params()
+        supertraits = self._parse_bound_list() if self.eat(":") else []
+        self._skip_where()
+        self.expect("{")
+        methods, assoc_types, consts = [], [], []
+        while not self.at("}"):
+            if self.at("EOF"):
+                self.error("unterminated trait declaration")
+            self.eat("pub")  # lenient: grammar puts no `pub` on trait items
+            if self.at("fn"):
+                head = self._parse_fn_head(allow_receiver=True, with_body=False)
+                self.expect(";")
+                methods.append(head)
+            elif self.eat("type"):
+                assoc_types.append(self.expect("IDENT").text)
+                self._skip_generic_params()
+                self.expect(";")  # no default (GRAMMAR section 3.5)
+            elif self.eat("const"):
+                consts.append(self.expect("IDENT").text)
+                self.expect(":")
+                self.parse_type()
+                self.expect("=")
+                self.parse_expr()  # const value parsed & ignored
+                self.expect(";")
+            else:
+                self.error("expected a trait item (fn-head, type, or const)")
+        self.expect("}")
+        return A.TraitDecl(name, methods, assoc_types, consts, supertraits)
+
+    def parse_impl_decl(self) -> A.ImplDecl:
+        self.expect("impl")
+        self._skip_generic_params()
+        # A trait-ref `for` a Self type, or a bare Self type (inherent).
+        # parse_type returns the nominal head name, type args dropped, so
+        # `impl<T> Container<T> for Vec<T>` registers under `Vec`.
+        head = self.parse_type()
+        if self.eat("for"):
+            trait_name, type_name = head, self.parse_type()
+        else:
+            trait_name, type_name = None, head
+        if type_name is None:
+            self.error("impl needs a named Self type")
+        self._skip_where()
+        self.expect("{")
+        methods, assoc_types = [], []
+        while not self.at("}"):
+            if self.at("EOF"):
+                self.error("unterminated impl declaration")
+            self.eat("pub")  # `pub fn` on impl methods (parsed, dropped)
+            if self.at("fn"):
+                methods.append(self._parse_fn_head(allow_receiver=True, with_body=True))
+            elif self.eat("type"):
+                assoc_types.append(self.expect("IDENT").text)
+                self._skip_generic_params()
+                self.expect("=")
+                self.parse_type()  # assoc binding value parsed & ignored
+                self.expect(";")
+            else:
+                self.error("expected an impl item (fn or type)")
+        self.expect("}")
+        return A.ImplDecl(trait_name, type_name, methods, assoc_types)
+
     def parse_fn(self) -> A.FnDecl:
+        return self._parse_fn_head()
+
+    def _parse_fn_head(self, allow_receiver=False, with_body=True) -> A.FnDecl:
+        """`fn name(params) [-> T] [!{...}] [where ...]` plus the body
+        block, or (trait items) terminated by the caller's `;`."""
         self.expect("fn")
         name = self.expect("IDENT").text
         self._skip_generic_params()
         self.expect("(")
         params, muts = [], []
+        has_receiver = False
         if not self.at(")"):
             while True:
-                muts.append(self.eat("mut"))  # `mut x: T`: binding mutability
-                params.append(self.expect("IDENT").text)
-                if self.eat(":"): self.parse_type()
+                if allow_receiver and (self.at("&") or (
+                        self.at("IDENT") and self.peek().text == "self"
+                        and self.peek(1).kind != ":")):
+                    # Receiver-param: [ `&` [mut] ] self (GRAMMAR §3.1).
+                    # Only `&mut self` binds mutably; field writes through
+                    # `&self`/`self` trap `immutable` at run time.
+                    if has_receiver or params:
+                        self.error("a receiver param must come first")
+                    recv_mut = False
+                    if self.eat("&"):
+                        recv_mut = self.eat("mut")
+                    if not (self.at("IDENT") and self.peek().text == "self"):
+                        self.error("expected 'self' in receiver param")
+                    self.pos += 1
+                    has_receiver = True
+                    params.append("self"); muts.append(recv_mut)
+                else:
+                    muts.append(self.eat("mut"))  # `mut x: T`: binding mutability
+                    params.append(self.expect("IDENT").text)
+                    if self.eat(":"): self.parse_type()
                 if not self.eat(","): break
         self.expect(")")
         if self.eat("->"): self.parse_type()
@@ -174,11 +279,16 @@ class Parser:
                 if self.at("EOF"): self.error("unterminated effect set")
                 self.pos += 1
             self.expect("}")
-        self._skip_where()
-        return A.FnDecl(name, params, self.parse_block(), muts)
+        self._skip_where(stops=("{",) if with_body else (";",))
+        body = self.parse_block() if with_body else None
+        return A.FnDecl(name, params, body, muts, has_receiver)
 
     def parse_type(self):
-        """Skip one type: IDENT [<type,...> | [type,...]] | '(' [type,...] ')' | IDENT '.' IDENT ..."""
+        """Skip one type, returning its nominal head name (last path
+        segment) or None for fn/tuple types. The head is only used to key
+        impl registration; every type is otherwise parsed & dropped:
+        IDENT ['.'|'::' IDENT] [<args>|[args]] | '(' [type,...] ')'
+        | '&' [mut] type | 'dyn' type | '<' type 'as' trait-ref '>' '::' IDENT"""
         if self.at("fn"):  # fn-type: `fn(T, ...) -> T !{...}` (types dropped)
             self.pos += 1
             self.expect("(")
@@ -196,21 +306,34 @@ class Parser:
                         self.error("unterminated effect set")
                     self.pos += 1
                 self.expect("}")
-            return
+            return None
+        if self.at("<"):  # projection `<T as Trait>::Assoc` (GRAMMAR §3.3)
+            self.pos += 1
+            self.parse_type()
+            if not self.eat("as"):
+                self.error("expected 'as' in a projection type")
+            self.parse_type()
+            self._expect_gt()
+            self.expect("::")
+            return self.expect("IDENT").text
         if self.eat("("):
             if not self.at(")"):
                 while True:
                     # _parse_type_arg also takes consts: shapes `(2, 3)`.
                     self._parse_type_arg()
                     if not self.eat(","): break
-            self.expect(")"); return
+            self.expect(")"); return None
         if self.eat("&"):
-            self.eat("mut"); self.parse_type(); return
+            self.eat("mut"); return self.parse_type()
         if not self.at("IDENT"): self.error("expected a type")
-        self.pos += 1
-        while self.eat("."):
-            if not self.at("IDENT"): self.error("expected identifier after '.' in type")
+        if self.peek().text == "dyn":  # `dyn Trait`: parsed & dropped
             self.pos += 1
+            return self.parse_type()
+        head = self.expect("IDENT").text
+        while self.at(".") or self.at("::"):  # `Self::Item`, `mod::Type`
+            self.pos += 1
+            if not self.at("IDENT"): self.error("expected identifier after '.'/'::' in type")
+            head = self.expect("IDENT").text
         while True:  # angle generics (canonical) and square spellings (legacy fixtures)
             if self.eat("<"):
                 if not self._at_gt():
@@ -225,6 +348,7 @@ class Parser:
                         if not self.eat(","): break
                 self.expect("]"); continue
             break
+        return head
 
     def _parse_type_arg(self):
         """One type argument: a type, or a const expr (int literal / -int)."""

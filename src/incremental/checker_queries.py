@@ -31,7 +31,15 @@ Queries (all inputs canonicalized and SHA-256 fingerprinted):
   same fingerprint, which is what stops propagation downstream.
 * ``index()`` -- inputs: every file's interface fingerprint.  Value:
   the name->defining-files map and per-file reference lists.  Body-only
-  edits hit it by cutoff.
+  edits hit it by cutoff.  The index is built once per corpus
+  revision: its executor demands only the interfaces of files whose
+  source changed since the last indexed revision (tracked against a
+  snapshot of the sources) and reuses the cached interface results
+  for unchanged files, instead of re-demanding every interface.
+  A `check_all` round over unchanged sources serves the previous
+  revision's results without any engine demand at all (unless a
+  result was poisoned, in which case the round replays through the
+  engine so poison hits are recorded).
 * ``check(path)`` -- inputs: the file's source text, the interface
   fingerprints of its direct dependencies, and CHECKER_VERSION.
   Value: the diagnostics list.  A file that fails to parse (its own
@@ -290,9 +298,9 @@ _BUILTIN_REFS = frozenset(
 
 def _unresolved_refs(index: dict, path: str) -> list:
     """Referenced names no file defines and that are not builtins."""
-    defined = set(index["defined_by"])
+    defined_by = index["defined_by"]
     return sorted(n for n in index["refs"].get(path, [])
-                  if n not in defined and n not in _BUILTIN_REFS)
+                  if n not in defined_by and n not in _BUILTIN_REFS)
 
 
 def _check_value(source: str, dep_stubs: dict, own_error,
@@ -367,8 +375,44 @@ def clean_check(sources: dict) -> dict:
 
 
 # ---------------------------------------------------------------- engine path
+def _source_diff(current: dict, snapshot: dict | None) -> tuple:
+    """(changed-or-added, removed) paths of `current` vs `snapshot`.
+
+    Text comparison (identity first -- `set_source`/`set_sources`
+    share string objects for untouched files, so the common case is
+    a pointer compare).  ``snapshot=None`` means nothing was ever
+    indexed: every current path counts as changed.
+    """
+    if snapshot is None:
+        return set(current), set()
+    changed = {
+        p for p, text in current.items()
+        if p not in snapshot or (snapshot[p] is not text and snapshot[p] != text)
+    }
+    removed = set(snapshot) - set(current)
+    return changed, removed
+
+
 class IncrementalChecker:
-    """Persistent multi-file checker backed by a QueryEngine + CAS."""
+    """Persistent multi-file checker backed by a QueryEngine + CAS.
+
+    Revision state (the fix for the old O(N^2) demand shape, where
+    every `check` re-demanded `index`, whose executor re-demanded
+    every `interface`):
+
+    * ``_index_sources`` / ``_iface_cache`` -- snapshot of the sources
+      the cached index was built from, and the per-file interface
+      results for that snapshot.  Rebuilding the index for a new
+      revision demands only changed/added files' interfaces and
+      reuses the cached results for the rest.  A `check` executor
+      likewise reuses the cached own-interface result when it matches
+      the current source text, instead of re-demanding it (a resolve +
+      fingerprint per file per round, almost always a CAS hit).
+    * ``_rev_sources`` / ``_rev_results`` -- snapshot and results of
+      the last completed `check_all`.  An unchanged revision (and no
+      poisoned result -- poison replays must stay observable in the
+      engine stats) is served straight from this cache.
+    """
 
     def __init__(self, sources: dict, store: ContentAddressedStore | None = None):
         self.sources = dict(sources)
@@ -376,6 +420,11 @@ class IncrementalChecker:
         self.engine.register("interface", self._interface_executor)
         self.engine.register("index", self._index_executor)
         self.engine.register("check", self._check_executor)
+        self._index_sources: dict | None = None
+        self._iface_cache: dict = {}
+        self._index_result: QueryResult | None = None
+        self._rev_sources: dict | None = None
+        self._rev_results: dict | None = None
 
     def set_sources(self, sources: dict) -> None:
         self.sources = dict(sources)
@@ -394,21 +443,63 @@ class IncrementalChecker:
                               lambda: interface_value(source))
 
     def _index_executor(self, engine, key):
-        paths = sorted(self.sources)
-        results = {p: engine.get(QueryKey("interface", (p,))) for p in paths}
+        # Built once per corpus revision: demand only changed/added
+        # files' interfaces vs the last indexed snapshot; unchanged
+        # files contribute their cached interface result.  (The
+        # per-round engine memo additionally ensures this executor
+        # runs at most once per round however many checks demand it.)
+        changed, removed = _source_diff(self.sources, self._index_sources)
+        if (not changed and not removed and self._index_result is not None
+                and not self._index_result.poisoned):
+            engine.stats.hits += 1
+            result = self._index_result
+            return QueryResult(result.key, result.value, result.fingerprint,
+                               False, None, True)
+
+        results = {}
+        for path in sorted(self.sources):
+            if path in changed or path not in self._iface_cache:
+                results[path] = engine.get(QueryKey("interface", (path,)))
+            else:
+                results[path] = self._iface_cache[path]
 
         def compute():
             ifaces = {p: (None if r.poisoned else r.value)
                       for p, r in results.items()}
             return _index_value(ifaces)
 
-        inputs = {"interfaces": {p: results[p].fingerprint for p in paths}}
-        return engine.resolve(key, inputs, compute)
+        inputs = {"interfaces": {p: results[p].fingerprint
+                                  for p in sorted(results)}}
+        result = engine.resolve(key, inputs, compute)
+        if not result.poisoned:
+            self._iface_cache = dict(results)
+            self._index_sources = dict(self.sources)
+            self._index_result = result
+        return result
 
     def _check_executor(self, engine, key):
         path = key.args[0]
         index_result = engine.get(QueryKey("index"))
-        own = engine.get(QueryKey("interface", (path,)))
+        # Reuse the own-interface result the index build just resolved
+        # for this exact source text instead of re-demanding it through
+        # the engine for every file: that re-demand ran a resolve +
+        # fingerprint per file per round (99 of 100 were CAS hits on a
+        # 1-file-edit round) even though the index executor had already
+        # demanded only the changed files' interfaces.  `own` is only
+        # consulted for its poison error, and the cached result for the
+        # identical source text carries the identical value/error.
+        # Fall back to a demand when no cached result matches the
+        # current source (e.g. an index build that poisoned before
+        # caching).
+        source = self.sources[path]
+        indexed_text = (self._index_sources.get(path)
+                        if self._index_sources is not None else None)
+        cached_own = self._iface_cache.get(path)
+        if cached_own is not None and (indexed_text is source
+                                       or indexed_text == source):
+            own = cached_own
+        else:
+            own = engine.get(QueryKey("interface", (path,)))
         plan = _dep_plan(index_result.value, path)
         dep_results = {dep: engine.get(QueryKey("interface", (dep,)))
                        for dep in sorted(plan)}
@@ -436,10 +527,30 @@ class IncrementalChecker:
         return engine.resolve(key, inputs, compute)
 
     def check_all(self) -> dict:
-        """One rebuild round over the current sources: {path: FileResult}."""
+        """One rebuild round over the current sources: {path: FileResult}.
+
+        Unchanged revision (same sources as the last completed round,
+        no file poisoned): serve the cached results with zero engine
+        demands.  A poisoned result disables this shortcut so poison
+        replays remain visible in the engine stats.  Otherwise every
+        file's `check` is demanded through the engine (CAS hits for
+        the unchanged ones); the `index` those checks demand is
+        built once for this revision, demanding only the changed
+        files' interfaces.
+        """
         self.engine.new_round()
-        return {p: _result_from_query(p, self.engine.get(QueryKey("check", (p,))))
-                for p in sorted(self.sources)}
+        changed, removed = _source_diff(self.sources, self._rev_sources)
+        if (not changed and not removed and self._rev_results is not None
+                and set(self._rev_results) == set(self.sources)
+                and all(r.status != "poisoned"
+                        for r in self._rev_results.values())):
+            return dict(self._rev_results)
+        results = {p: _result_from_query(
+            p, self.engine.get(QueryKey("check", (p,))))
+            for p in sorted(self.sources)}
+        self._rev_sources = dict(self.sources)
+        self._rev_results = dict(results)
+        return results
 
 
 # ---------------------------------------------------------------- corpus

@@ -21,16 +21,20 @@ identical signatures (Ed25519 is deterministic).
 
 Keys (never commit the private key -- it does not belong in this repo):
 
-- signing key: ``--key-file PATH`` or the file named by the
-  ``NOVA_SIGN_KEY_FILE`` environment variable.  Accepted contents:
-  32-byte raw seed, 64-char hex seed, or PEM (PEM needs
-  ``cryptography``).  ``genkey`` below writes hex with mode 0600 and
-  refuses to write inside the repository tree.
+- signing key, in precedence order: ``--key-file PATH``, else the
+  file named by ``NOVA_SIGN_KEY_FILE``, else the seed *value* in
+  ``NOVA_CONFORMANCE_KEY`` (the Gate0 secret name used by
+  ``nova_conformance``/CI, mirroring its ``--ed25519`` sign path).
+  Accepted contents: 32-byte raw seed, 64-char hex seed, or PEM
+  (PEM needs ``cryptography``).  ``genkey`` below writes hex with
+  mode 0600 and refuses to write inside the repository tree; when a
+  private key *file* with group/other bits set is read, a warning
+  naming the file and 0600 is printed (signing still proceeds).
 - trusted public key for ``verify``: ``--pubkey-file PATH``, else the
-  file named by ``NOVA_SIGN_PUBKEY_FILE``, else derived from the
-  signing key file.  With none of those, the public key embedded in
-  the manifest is used and a warning is printed (an embedded key is
-  identification, not a trust anchor).
+  file named by ``NOVA_SIGN_PUBKEY_FILE``, else derived from any of
+  the signing-key sources above.  With none of those, the public key
+  embedded in the manifest is used and a warning is printed (an
+  embedded key is identification, not a trust anchor).
 
 Usage:
     python3 tools/sign_manifest.py genkey --out-priv /tmp/nova-sign.key

@@ -12,6 +12,7 @@ PYTHONPATH=src python3 -m oracle src/oracle/examples/hello.nova   # hello, exit 
 PYTHONPATH=src python3 -m oracle src/oracle/examples/fib.nova     # 55,    exit 0
 PYTHONPATH=src python3 -m oracle src/oracle/examples/div0.nova    # prints "before", trap: div0, exit 101
 PYTHONPATH=src python3 -m oracle src/oracle/examples/modelb.nova  # 42, 0 (scope/spawn/chan/shield/join)
+PYTHONPATH=src python3 -m oracle src/oracle/examples/traits.nova  # rect, 12 (Display-ish trait + inherent area())
 PYTHONPATH=src python3 -m oracle examples/first10/02-enum-match.nova        # 12, 75
 PYTHONPATH=src python3 -m oracle examples/first10/03-loop-mutation.nova     # 15
 PYTHONPATH=src python3 -m oracle examples/first10/04-text-len-chars.nova     # 6, 5
@@ -71,7 +72,10 @@ world already printed.
   confined to 17.0-new characters, none of which decomposes; see
   `lexer.py`).
 - Builtins: `print(x)` — Display with no quotes; bool prints `true`/`false`.
-  Aggregates (struct/enum/Array/Tensor/tuple/Vec) have no Display and trap.
+  Aggregates (struct/enum/Array/Tensor/tuple/Vec) have no builtin Display
+  and trap — unless the type has a user `to_display(self) -> Str` method
+  (see Traits/impls below), which `print`/`to_string`/interpolation
+  consult by name.
   `len(x)` (Str = UTF-8 bytes, Tensor = numel), `chars(s)`, `to_string(x)`.
 - Structs/enums/match (GRAMMAR.md §3.4/§5.1 subset): `struct S { f: T, .. }`
   decls (generic params/`where` parsed & dropped), struct literals
@@ -86,14 +90,39 @@ world already printed.
   Bare builtin `Ok`/`Err`/`Some`/`None` (the first10 spelling) construct
   `Result`/`Option` enum values alongside the dotted forms; postfix `?`
   unwraps `Ok` and unwinds `Err` to the fn/task boundary as `Err(e)`
-  (identity `From` conversion only). Minimal sequences so first10
-  02/07/08/09 run (01/06/10 too): list literals (flat → `Array`, uniform
+  (identity `From` conversion only). Minimal sequences so all of
+  first10 runs: list literals (flat → `Array`, uniform
   nested → row-major `Tensor`), index read/write (`t[1, 2]` per-dimension,
-  `t[4]` flat), `len(x)` (Str = UTF-8 bytes, Tensor = numel), oracle-host
+  `t[4]` flat), `len(x)` (Str = UTF-8 bytes, Tensor = numel), iteration
+  (`for` over Array/Tensor/Vec/tuple snapshots, `a..b`/`a..=b` ranges,
+  `chars(s)` scalars), oracle-host
   `Vec<T>(capacity: N)` with `push`/`pop`/`get`/`len`/`is_empty`, and
   `reshape`/`reshape_checked[Target]` for closed `Array`/`Tensor`/`Bytes`
   targets (generic call captures are mined for the length; binder targets
   trap).
+- Traits/impls (GRAMMAR §3.5 subset, generic-free): `trait T { fn m(&self)
+  -> R; type Item; const C: T = e; }` decls (supertrait `: Bound + ..`,
+  generic params, and `where` clauses parsed & dropped; associated-type
+  decls and trait consts recorded by name, values ignored);
+  `impl Trait for Type { .. }` and inherent `impl Type { .. }` (generic
+  params, trait-ref type args, and `where` parsed & dropped — `Self` is
+  keyed by its nominal head name only; `type Item = T;` bindings parsed
+  & ignored). Impl methods are `pub fn name([&[mut]]self, args) -> R
+  !{..} { body }`; the receiver binds as `self` (`&mut self` is the only
+  mutable form — field writes through `&self`/`self` trap `immutable`,
+  and an `&mut self` call on an immutable place traps before entry;
+  whole-`self` reassignment writes back on normal/return exit). Method
+  calls `p.m(args)` dispatch on the receiver's concrete/nominal type
+  after evaluating receiver then args left-to-right (arity traps after
+  the args, like free calls); explicit args and results clone as usual
+  (the receiver itself binds live so `&mut self` writes land). Duplicate
+  method, duplicate `(trait, type)` impl, and trait/type name collisions
+  trap at load. `Self`/`Self::Item`/`<T as Trait>::Item` parse as types
+  (dropped). No conformance checking: an impl registers its methods
+  whether or not the trait was declared or declares them, trait fn-heads
+  have no bodies to call, and builtin methods (`Vec.push`, String
+  mutators, `Handle.join`, `Chan.send/recv`, generic `.len()`/`.is_empty()`)
+  win name ties over user methods on the same receiver type.
 - Model B concurrency (GRAMMAR §6 subset, driven by
   `src/runtime/scheduler.py` through an adapter in `interpreter.py`;
   every task runs as one deterministic scheduler task):
@@ -107,9 +136,11 @@ world already printed.
   required), `send(ch, v)` / `ch.send(v)`, `recv(ch)` / `ch.recv()`,
   `sleep(n)` (virtual-time units), and `defer expr;` / `defer { ... }`.
   Effect sets `!{...}` (incl. `Suspend`/`ThreadSpawn`) are parsed and
-  dropped — the oracle enforces no effects. `pub` prefixes, `mut`
-  params, angle/square generic type args, and labelled call args
-  (`capacity:`) are likewise parsed (labels only honoured by `chan`/`Vec`).
+  dropped — the oracle enforces no effects. `pub` prefixes,
+  angle/square generic type args, and labelled call args
+  (`capacity:`) are likewise parsed (labels only honoured by `chan`/`Vec`);
+  `mut` params are honoured (the param binding is mutable, so e.g.
+  `push_str` on a `mut` String param works; other params trap on assign).
 
 ## Semantics pinned
 
@@ -168,17 +199,23 @@ world already printed.
 
 ## Non-goals / TODO
 
-Interpolation `{e}` in strings (first10/05 traps), `for` loops and
-iteration/`chars` (first10/03 and the second half of 04 trap), slices/
-ranges, compound assignment (`+=` ...), bitwise `| ^ &` as operators,
-closures/first-class fns, char/bytes/floats, `if` as an expression value,
+Slices `s[a..b]` (ranges outside `for` exist as values, open-ended
+ranges trap), compound assignment (`+=` ...), bitwise `| ^ &` as operators,
+closures/first-class fns, bytes/floats, `if` as an expression value,
 static checking, effects enforcement, timers/deadline surface syntax
 (`sleep(n)` host builtin only), actor ops, handle escape/move checking
 (spawn captures binding places; double-join / join-after-scope-exit /
-spawn-outside-scope trap). Decl-level non-goals: `trait`/`impl` (user
-methods trap — only builtin `Vec`/`len` method dispatch exists),
-`type` aliases, `const`, `use`/`mod`, `let` destructuring patterns, and
-tuple field access (`.0`) are parse errors. Honest leniencies of the
+spawn-outside-scope trap). Decl-level non-goals: top-level `type`
+aliases, top-level `const`, `use`/`mod`, `let` destructuring patterns,
+and tuple field access (`.0`) are parse errors. Trait/impl limits:
+generics are nominal-head-only (impl/trait/method type args, bounds,
+and `where` clauses parse & drop — no monomorphisation, no bound or
+conformance checking, `Fn(..)` trait-refs unsupported); `dyn Trait`
+parses as a dropped type annotation and calls dispatch on the concrete
+value, but there is no erasure/vtable and the cast forms (`as dyn`,
+`is`, `as?`) are parse errors; associated types/consts are name-only
+(no projection resolution, `Self::Item` is just a dropped type).
+Honest leniencies of the
 new subset: generic bounds/`where` clauses and value-pattern modes are
 parsed & dropped (a `where` bound containing `{` ends the clause early);
 `..` in struct patterns is parsed but not enforced; or-patterns are not
@@ -205,3 +242,4 @@ elaboration), and field writes through a temporary place
 | `tests/test_oracle.py` | unittest: hello/fib/div0, overflow, while, L-to-R, CLI |
 | `tests/test_modelb.py` | unittest: spawn order, join errors, select ABAB, chan capacity, shield-cancel LIFO defer, Suspend parse-drop |
 | `tests/test_struct_enum_match.py` | unittest: struct/enum/match semantics, first10 01/02/06/07/08/09/10 files, Vec/reshape_checked |
+| `tests/test_first10_loops_text.py` | unittest: `for`/ranges, `chars`, interpolation, String `push_str`/`push` (first10 03/04/05 semantics) |

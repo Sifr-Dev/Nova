@@ -19,11 +19,26 @@ Subset implementation of `spec/optimizer.md` §1 (`OP-M*`):
   arity. Violations raise `MirError` (`NOVA-O006`) naming fn/block.
 - `optimizer.py` — analysis-only cost/escape/SRA/vector predicates
   (OP-I/OP-E/OP-S/OP-V); rewrites no MIR.
+- `transforms.py` — actual rewriting passes (spec §2.2 steps 1-4):
+  constant folding under checked semantics (overflowing /
+  divide-by-zero constant ops are left unfolded so the runtime trap
+  fires exactly as at `-O0`; never wraps), copy propagation + phi
+  simplification, dominator-scoped CSE/GVN, and DCE of pure
+  non-trapping instructions only. Passes mutate in place;
+  `optimize_module(mod, level)` runs them to a fixpoint per
+  function, `optimize_copy` keeps the `-O0` module untouched.
+- `interp.py` — simple MIR interpreter (`run_module`/`run_function`)
+  returning return/fail/trap outcome plus printed output, for
+  differential O0-vs-optimized equivalence tests.
 
 ```python
 from mir import lower_source, verify_module
 mod = lower_source('fn main() !{IoWrite} { print("hi"); }')
 verify_module(mod)
+
+from mir import optimize_module
+stats = optimize_module(mod, level=1, verify=True)  # in place
+print(stats.to_dict())
 ```
 
 Tests (lowering + hand-corrupted verifier cases, T8):

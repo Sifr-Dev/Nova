@@ -4,7 +4,7 @@
 //   4
 //   7
 //   9
-fn head[T, N: Nat](a: &Array[T, Succ(N)]) -> T {
+fn head<T, N: Nat>(a: &Array[T, Succ(N)]) -> T {
  return a[0];
 }
 fn main() {

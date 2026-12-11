@@ -143,6 +143,7 @@ prints ``55``)::
 """
 from __future__ import annotations
 
+import copy
 import importlib
 import importlib.util
 import struct
@@ -396,9 +397,11 @@ def lower_source(source: str, *, opt_level: int = 0):
     try:
         decls = _parse(source)
     except ParseError as first_error:
-        # Array/for productions are outside the checker subset; retry
-        # through the codegen-local extended frontend (frontend.py)
-        # and surface the original error if that also fails.
+        # Range iterations (`for i in lo..hi`) are still outside the
+        # checker subset; retry through the codegen-local extended
+        # frontend (frontend.py) and surface the original error if
+        # that also fails. (Checker-parsed array/for forms are
+        # canonicalised in _validate_extended_program instead.)
         try:
             from .frontend import parse_extended
         except ImportError:  # direct-module load fallback
@@ -822,13 +825,35 @@ def _is_unit_node(ty) -> bool:
             or (isinstance(ty, _A.PathType) and ty.name == "Unit"))
 
 
+def _const_type_arg_value(arg):
+    """Integer value of a const type argument, else None. The checker
+    parser represents `Array[i64, 3]`'s `3` as a `ConstTypeArg` (a
+    const-binder spelling gives a str value, which is not a literal
+    length); the frontend/synthetic spellings may be an `IntLit`."""
+    if isinstance(arg, _A.ConstTypeArg):
+        return arg.value if type(arg.value) is int else None
+    if isinstance(arg, _A.IntLit):
+        return arg.value
+    return None
+
+
+def _path_type_arg_nodes(ty) -> list:
+    """All type arguments of a checker `PathType`: the angle form
+    (`Array<i64, 3>`, in ``args``) plus the indexed square form
+    (`Array[i64, 3]`, in ``square_args``)."""
+    return list(getattr(ty, "args", []) or []) \
+        + list(getattr(ty, "square_args", []) or [])
+
+
 def _type_key(ty) -> str:
     """Canonical structural key for a type node (Result naming)."""
     if isinstance(ty, _A.PathType):
         key = ty.name
-        for a in ty.args:
+        for a in _path_type_arg_nodes(ty):
             key += "_" + _type_key(a)
         return key
+    if isinstance(ty, _A.ConstTypeArg):
+        return f"Const_{ty.value}"
     if isinstance(ty, _A.TupleType):
         return "Unit" if not ty.elems else \
             "Tuple_" + "_".join(_type_key(e) for e in ty.elems)
@@ -837,6 +862,70 @@ def _type_key(ty) -> str:
     if isinstance(ty, _A.RefType):
         return "Ref_" + _type_key(ty.inner)
     return type(ty).__name__
+
+
+def _canonicalize_extended_node(node, _active=None):
+    """Rebuild `node` with checker-parser array/for nodes rewritten to
+    the codegen-frontend forms the general compiler understands.
+
+    The checker parser now accepts list literals, single indexing,
+    `for` over an array, and `Array[T, N]` (``square_args`` with a
+    `ConstTypeArg` length), so `lower_source` no longer falls back to
+    ``codegen.frontend`` for those programs. Canonicalise at the
+    validation boundary instead, without mutating the caller's AST:
+    ``ListLit`` -> `ArrayLit`, single-index checker `Index` ->
+    frontend `Index`, checker `For` with a binding/wildcard pattern
+    -> frontend `For`, and `Array[...]`/`Array<...>` with an integer
+    length -> frontend `ArrayType`. Everything else is rebuilt
+    unchanged (shallow-copied, children canonicalised); constructs
+    the subset rejects (multi-index, non-binding `for` patterns,
+    non-literal Array lengths) are left in checker form so the
+    compiler rejects them as before.
+    """
+    if isinstance(node, list):
+        return [_canonicalize_extended_node(v, _active) for v in node]
+    if isinstance(node, tuple):
+        return tuple(_canonicalize_extended_node(v, _active) for v in node)
+    if isinstance(node, _A.ListLit):
+        return ArrayLit(
+            [_canonicalize_extended_node(e, _active) for e in node.elems],
+            node.line, node.col)
+    if isinstance(node, _A.Index) and len(node.indices) == 1:
+        return Index(_canonicalize_extended_node(node.obj, _active),
+                     _canonicalize_extended_node(node.indices[0], _active),
+                     node.line, node.col)
+    if isinstance(node, _A.For) and isinstance(
+            node.pattern, (_A.BindingPat, _A.WildcardPat)):
+        var = node.pattern.name \
+            if isinstance(node.pattern, _A.BindingPat) else None
+        return For(var,
+                   _canonicalize_extended_node(node.iter, _active),
+                   _canonicalize_extended_node(node.body, _active),
+                   node.line, node.col)
+    if isinstance(node, _A.PathType) and node.name == "Array":
+        arg_nodes = _path_type_arg_nodes(node)
+        if len(arg_nodes) == 2:
+            length = _const_type_arg_value(arg_nodes[1])
+            if length is not None:
+                return ArrayType(
+                    _canonicalize_extended_node(arg_nodes[0], _active),
+                    length, node.line, node.col)
+    if hasattr(node, "__dict__"):
+        if _active is None:
+            _active = set()
+        node_id = id(node)
+        if node_id in _active:  # cyclic synthetic graph: leave as-is
+            return node
+        _active.add(node_id)
+        try:
+            cloned = copy.copy(node)
+            for key, value in list(vars(node).items()):
+                setattr(cloned, key,
+                        _canonicalize_extended_node(value, _active))
+        finally:
+            _active.discard(node_id)
+        return cloned
+    return node
 
 
 def _sanitize_key(key: str) -> str:
@@ -921,14 +1010,31 @@ def _resolve_type_node(ty, structs, enums, what: str):
                 f"{what}: Result<{_type_key(ty.args[0])}, "
                 f"{_type_key(ty.args[1])}> is outside the codegen "
                 "subset (unsupported Result instantiation)")
-        if (ty.name == "Array" and len(ty.args) == 2
-                and isinstance(ty.args[1], _A.IntLit)):
-            elem = _resolve_type_node(ty.args[0], structs, enums, what)
-            if elem != _SCALAR or ty.args[1].value < 0:
-                raise CodegenError(
-                    f"{what}: array element type must be i64 with a "
-                    "non-negative length in the codegen subset")
-            return ("array", elem, ty.args[1].value)
+        if ty.name == "Array":
+            # Checker square form `Array[i64, N]` arrives in
+            # `square_args` (length a ConstTypeArg); the angle form
+            # `Array<i64, N>` arrives in `args`. Accept both
+            # equivalently (canonicalised decls normally reach the
+            # ArrayType branch above before this point).
+            arg_nodes = _path_type_arg_nodes(ty)
+            if arg_nodes:
+                if len(arg_nodes) != 2:
+                    raise CodegenError(
+                        f"{what}: Array needs 2 type arguments "
+                        "(Array[i64, N]) in the codegen subset, got "
+                        f"{len(arg_nodes)}")
+                length = _const_type_arg_value(arg_nodes[1])
+                if length is None:
+                    raise CodegenError(
+                        f"{what}: Array length must be an integer "
+                        "literal in the codegen subset")
+                elem = _resolve_type_node(arg_nodes[0], structs, enums,
+                                          what)
+                if elem != _SCALAR or length < 0:
+                    raise CodegenError(
+                        f"{what}: array element type must be i64 with a "
+                        "non-negative length in the codegen subset")
+                return ("array", elem, length)
         if ty.name in structs:
             return ("struct", ty.name)
         if ty.name in enums:
@@ -985,11 +1091,14 @@ def _decl_type_size(t, structs, enums, seen=()) -> int:
 
 def _validate_extended_program(decls):
     """Program-level rules; returns (functions, structs, enums,
-    fn_types, result_info) where fn_types maps name -> (param type
-    tuples, return type tuple) and result_info maps a synthetic
-    Result enum name -> (ok, err, ok_payload, err_payload) types."""
+    fn_types, result_info, decls) where fn_types maps name -> (param
+    type tuples, return type tuple), result_info maps a synthetic
+    Result enum name -> (ok, err, ok_payload, err_payload) types, and
+    decls are the canonicalised declarations (see
+    ``_canonicalize_extended_node``) the generator walks."""
     if not decls:
         raise CodegenError("program has no fn main()")
+    decls = tuple(_canonicalize_extended_node(d) for d in decls)
     functions, structs, enums = {}, {}, {}
     for d in decls:
         if isinstance(d, _A.StructDecl):
@@ -1151,7 +1260,7 @@ def _validate_extended_program(decls):
         raise CodegenError(
             "fn Ok()/Err() are reserved by the Result constructors "
             "in the codegen subset")
-    return functions, structs, enums, fn_types, result_info
+    return functions, structs, enums, fn_types, result_info, decls
 
 
 def _validate_general_program(decls) -> dict:
@@ -1201,8 +1310,8 @@ class _GeneralCompiler:
         self._opt = self.opt_level >= 1
         self.decls = list(decls)
         (self.functions, self.structs, self.enums,
-         self.fn_types, self.result_info) = _validate_extended_program(
-             self.decls)
+         self.fn_types, self.result_info,
+         self.decls) = _validate_extended_program(self.decls)
         self.asm = asm
         self._counter = 0
         self._ctx = None

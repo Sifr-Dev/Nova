@@ -2,7 +2,9 @@
 
 Pure analysis/checkers only -- this module rewrites no MIR (no pass is
 applied by importing it; cf. ``mir/__init__``: lowering is the faithful
--O0 shape).  It provides:
+-O0 shape).  The actual rewriting passes (constant folding, copy
+propagation, CSE/GVN, pure DCE) live in ``mir/transforms.py``.  It
+provides:
 
 * the inline cost model (OP-I2 weights, §3.2) with the per-callsite
   thresholds pinned for this module at **25 (-O1) / 75 (-O2)**

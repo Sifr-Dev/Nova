@@ -1064,3 +1064,303 @@ fn unicode17_xid_table_shape_and_edges() {
     assert!(!is_xid_continue('\u{00B2}'));
     assert!(tokenize("a\u{00B2}").is_err());
 }
+
+// -- indexed types (GRAMMAR §3.3 indexed exception, spec/indexed.md) ----
+
+fn path_args(ty: &TypeExpr) -> (&[nova_parser::lexer::Token], &[TypeArg]) {
+    let TypeExpr::Path { segments, args, .. } = ty else {
+        panic!("expected path type, got {ty:?}")
+    };
+    (segments.as_slice(), args.as_slice())
+}
+
+fn index_term(arg: &TypeArg) -> &IndexTerm {
+    let TypeArg::Index(term) = arg else {
+        panic!("expected index term arg, got {arg:?}")
+    };
+    term
+}
+
+/// The callee path + square/angle target of a `name[Target](...)` call.
+fn generic_call_target(expr: &Expr) -> (&str, &TypeExpr) {
+    let Expr::Call { callee, .. } = expr else {
+        panic!("expected call, got {expr:?}")
+    };
+    let Expr::Path(path) = callee.as_ref() else {
+        panic!("expected path callee, got {callee:?}")
+    };
+    let TypeArg::Type(target) = &path.type_args[0] else {
+        panic!("expected a type target, got {:?}", path.type_args)
+    };
+    (path.segments[0].text.as_str(), target)
+}
+
+#[test]
+fn indexed_first10_06_07_08_parse() {
+    // examples/first10/06: `let mut a: Array[i64, 3] = [10, 20, 30];`
+    let src06 = include_str!("../../../examples/first10/06-array-fixed.nova");
+    let f = ok(src06);
+    assert_eq!(f.reconstruct(), src06);
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    let (ty, _) = let_parts(&func.body.stmts[0]);
+    let (segments, args) = path_args(ty.as_ref().unwrap());
+    assert_eq!(segments[0].text, "Array");
+    assert_eq!(ty.as_ref().unwrap().span().slice(src06), "Array[i64, 3]");
+    assert!(matches!(&args[0], TypeArg::Type(t) if path_type_name(t) == "i64"));
+    assert!(matches!(index_term(&args[1]), IndexTerm::Const { text, .. } if text == "3"));
+
+    // examples/first10/07: `Tensor[i64, (2, 3)]` + multi-index `t[1, 2]`.
+    let src07 = include_str!("../../../examples/first10/07-tensor-index.nova");
+    let f = ok(src07);
+    assert_eq!(f.reconstruct(), src07);
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    let (ty, _) = let_parts(&func.body.stmts[0]);
+    let (segments, args) = path_args(ty.as_ref().unwrap());
+    assert_eq!(segments[0].text, "Tensor");
+    assert_eq!(
+        ty.as_ref().unwrap().span().slice(src07),
+        "Tensor[i64, (2, 3)]"
+    );
+    let IndexTerm::Shape { elems, .. } = index_term(&args[1]) else {
+        panic!("expected shape, got {:?}", index_term(&args[1]))
+    };
+    assert_eq!(elems.len(), 2);
+    assert!(matches!(&elems[0], IndexTerm::Const { text, .. } if text == "2"));
+    assert!(matches!(&elems[1], IndexTerm::Const { text, .. } if text == "3"));
+    // print(t[1, 2]);
+    let Stmt::ExprStmt { expr, .. } = &func.body.stmts[1] else {
+        panic!("expected print stmt")
+    };
+    let Expr::Call {
+        args: call_args, ..
+    } = expr
+    else {
+        panic!("expected print call")
+    };
+    assert!(
+        matches!(&call_args[0].expr, Expr::MultiIndex { indices, .. } if indices.len() == 2),
+        "t[1, 2] must be a multi-index: {:?}",
+        call_args[0].expr
+    );
+
+    // examples/first10/08: `reshape_checked[Array[i64, 3]](v)` in a match.
+    let src08 = include_str!("../../../examples/first10/08-reshape-checked.nova");
+    let f = ok(src08);
+    assert_eq!(f.reconstruct(), src08);
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    let Stmt::BlockStmt(Expr::Match { scrutinee, .. }) = &func.body.stmts[4] else {
+        panic!("expected match stmt, got {:?}", func.body.stmts[4])
+    };
+    let (name, target) = generic_call_target(scrutinee);
+    assert_eq!(name, "reshape_checked");
+    assert_eq!(target.span().slice(src08), "Array[i64, 3]");
+    let (segments, _) = path_args(target);
+    assert_eq!(segments[0].text, "Array");
+}
+
+#[test]
+fn indexed_exercises_15_16_parse() {
+    // docs/exercises.md Exercise 15 snippet (verbatim).
+    let src15 = r#"fn main() -> Result<Unit, str> !{alloc, IoWrite} {
+    let mut v: Vec<i64> = Vec<i64>(capacity: 4);
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    v.push(40);
+    match reshape_checked[Array[i64, 2]](v) {
+        .Ok(a) => print(a[1]),
+        .Err(_) => print(-1),
+    }
+    Ok(())
+}
+"#;
+    let f = ok(src15);
+    assert_eq!(f.reconstruct(), src15);
+
+    // docs/exercises.md Exercise 16 snippet (verbatim; Tensor target and
+    // the `t[1, 1]` multi-index in the arm).
+    let src16 = r#"fn main() -> Result<Unit, str> !{alloc, IoWrite} {
+    let mut v: Vec<i64> = Vec<i64>(capacity: 4);
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    v.push(40);
+    match reshape_checked[Tensor[i64, (2, 2)]](v) {
+        .Ok(t) => print(t[1, 1]),
+        .Err(_) => print(-1),
+    }
+    Ok(())
+}
+"#;
+    let f = ok(src16);
+    assert_eq!(f.reconstruct(), src16);
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    let Stmt::BlockStmt(Expr::Match { scrutinee, .. }) = &func.body.stmts[5] else {
+        panic!("expected match stmt, got {:?}", func.body.stmts[5])
+    };
+    let (name, target) = generic_call_target(scrutinee);
+    assert_eq!(name, "reshape_checked");
+    assert_eq!(target.span().slice(src16), "Tensor[i64, (2, 2)]");
+}
+
+#[test]
+fn indexed_types_in_all_positions_and_index_terms() {
+    // Index terms: literal, binder, Succ(binder), shapes `(N)`, `()`,
+    // `(2, N)`, `[2, 3]`; nested indexed element type; dynamic `Bytes`
+    // unchanged with no brackets.
+    let src = r#"struct Holder<T, N: Nat> { a: Array[T, Succ(N)], t: Tensor[T, (2, N)], b: Bytes[N], d: Bytes }
+type Fixed = Bytes[4];
+fn f<T, N: Nat, S: Shape>(a: &Array[T, Succ(N)], t: Tensor[T, S], one: Tensor[T, (N)], zero: Tensor[T, ()], nest: Array[Tensor[i64, (2, 3)], 4], w: Vec<Array[i64, 3]>) -> Tensor[T, [2, 3]] { fail .Todo; }
+impl<T, N: Nat> Array[T, N] { fn get(&self) -> i64 { 0 } }
+"#;
+    let f = ok(src);
+    assert_eq!(f.reconstruct(), src);
+    // struct field `a: Array[T, Succ(N)]`
+    let Decl::Struct { fields, .. } = &f.items[0] else {
+        panic!("expected struct")
+    };
+    let (_, args) = path_args(&fields[0].ty);
+    assert!(matches!(index_term(&args[1]), IndexTerm::Succ { inner, .. }
+        if matches!(inner.as_ref(), IndexTerm::Binder { tok, .. } if tok.text == "N")));
+    // dynamic Bytes field: bare path, no args
+    let (segments, args) = path_args(&fields[3].ty);
+    assert_eq!(segments[0].text, "Bytes");
+    assert!(args.is_empty());
+    // fn params: shape binder `S`, 1-shape `(N)`, empty shape `()`
+    let Decl::Fn(func) = &f.items[2] else {
+        panic!("expected fn")
+    };
+    let param_ty = |i: usize| -> &TypeExpr {
+        let Param::Named { ty, .. } = &func.params[i] else {
+            panic!("param {i}")
+        };
+        ty
+    };
+    let (_, args) = path_args(param_ty(1));
+    assert!(matches!(index_term(&args[1]), IndexTerm::Binder { tok, .. } if tok.text == "S"));
+    let (_, args) = path_args(param_ty(2));
+    assert!(
+        matches!(index_term(&args[1]), IndexTerm::Shape { elems, .. }
+        if elems.len() == 1 && matches!(&elems[0], IndexTerm::Binder { tok, .. } if tok.text == "N"))
+    );
+    // `&Array[T, Succ(N)]` head param: Ref over an indexed path
+    let TypeExpr::Ref { inner, .. } = param_ty(0) else {
+        panic!("expected &Array param")
+    };
+    let (_, args) = path_args(inner);
+    assert!(matches!(index_term(&args[1]), IndexTerm::Succ { .. }));
+    // return type: bracket-list shape `[2, 3]`
+    let ret = func.ret.as_ref().unwrap();
+    let (_, args) = path_args(ret);
+    assert!(matches!(index_term(&args[1]), IndexTerm::Shape { elems, .. } if elems.len() == 2));
+    assert_eq!(index_term(&args[1]).span().slice(src), "[2, 3]");
+    // inherent impl head is an indexed type
+    let Decl::Impl { ty, .. } = &f.items[3] else {
+        panic!("expected impl")
+    };
+    let (segments, args) = path_args(ty);
+    assert_eq!(segments[0].text, "Array");
+    assert_eq!(args.len(), 2);
+    // type alias `Bytes[4]`
+    let Decl::TypeAlias { ty, .. } = &f.items[1] else {
+        panic!("expected alias")
+    };
+    let (_, args) = path_args(ty);
+    assert!(matches!(index_term(&args[0]), IndexTerm::Const { text, .. } if text == "4"));
+    // cast target in indexed spelling parses (eligibility is semantic)
+    ok("fn g(x: i64) -> i64 { let y = x as Array[i64, 3]; 0 }");
+}
+
+#[test]
+fn reshape_square_calls_and_angle_vec_unchanged() {
+    let src = r#"fn f(a: Array[i64, 6], v: Vec<i64>) -> Result<i64, str> {
+    let t = reshape[Tensor[i64, (2, 3)]](a);
+    let u = reshape_checked[Array[i64, 3]](v)?;
+    let w = reshape<Array[i64, 3]>(v);
+    Ok(t[1, 2] + u[0])
+}
+"#;
+    let f = ok(src);
+    assert_eq!(f.reconstruct(), src);
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    let (_, value) = let_parts(&func.body.stmts[0]);
+    let (name, target) = generic_call_target(value);
+    assert_eq!(name, "reshape");
+    assert_eq!(target.span().slice(src), "Tensor[i64, (2, 3)]");
+    let (_, value) = let_parts(&func.body.stmts[1]);
+    let Expr::Try { expr, .. } = value else {
+        panic!("expected postfix ? over reshape_checked: {value:?}")
+    };
+    let (name, target) = generic_call_target(expr);
+    assert_eq!(name, "reshape_checked");
+    assert_eq!(target.span().slice(src), "Array[i64, 3]");
+    // the angle spelling of a reshape target still parses (lenient)
+    let (_, value) = let_parts(&func.body.stmts[2]);
+    let (name, target) = generic_call_target(value);
+    assert_eq!(name, "reshape");
+    assert_eq!(target.span().slice(src), "Array[i64, 3]");
+
+    // Ordinary angle generics are unchanged, and nested `>>` still splits
+    // around/inside indexed arguments losslessly.
+    // `Vec<Vec<Array[i64, 3]>>`: the `]` closes Array, then `>>` splits
+    // into the two Vec closes.
+    let src2 = "fn g() -> Vec<Vec<Array[i64, 3]>> { fail .Todo; }\n";
+    let f2 = ok(src2);
+    assert_eq!(f2.reconstruct(), src2);
+    let Decl::Fn(g) = &f2.items[0] else {
+        panic!("expected fn")
+    };
+    let (segments, args) = path_args(g.ret.as_ref().unwrap());
+    assert_eq!(segments[0].text, "Vec");
+    assert!(matches!(&args[0], TypeArg::Type(t) if path_type_name(t) == "Vec"));
+    // A reshape target that itself ends in a split `>>`.
+    let src3 = "fn h(v: Vec<Vec<i64>>) -> i64 { let x = reshape_checked[Vec<Vec<i64>>](v); 0 }\n";
+    let f3 = ok(src3);
+    assert_eq!(f3.reconstruct(), src3);
+    // A variable named `reshape` still indexes normally (rollback path).
+    ok("fn k() -> i64 { let reshape = [7, 8]; reshape[0] }");
+    // Square brackets stay an error on non-indexed path types (GRAMMAR §9).
+    assert_eq!(err_code("fn f(x: Vec[i64]) { }"), "SV205");
+    assert_eq!(err_code("fn f(x: Result[i64, str]) { }"), "SV205");
+    // No arithmetic / runtime calls in index terms.
+    assert_eq!(err_code("fn f<T, N: Nat>(a: Array[T, N + 1]) { }"), "SV205");
+    assert_eq!(
+        err_code("fn f(v: Vec<i64>) { let a: Array[i64, len(v)] = [1]; }"),
+        "SV205"
+    );
+}
+
+#[test]
+fn multi_index_vs_single_index() {
+    let src = "fn f(t: Tensor[i64, (2, 3)]) -> i64 { let a = t[4]; let b = t[1, 2]; let c = t[1, 2][0]; b }\n";
+    let f = ok(src);
+    assert_eq!(f.reconstruct(), src);
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    let (_, value) = let_parts(&func.body.stmts[0]);
+    assert!(matches!(value, Expr::Index { .. }), "single: {value:?}");
+    let (_, value) = let_parts(&func.body.stmts[1]);
+    let Expr::MultiIndex { indices, .. } = value else {
+        panic!("expected multi-index, got {value:?}")
+    };
+    assert_eq!(indices.len(), 2);
+    assert_eq!(indices[0].span().slice(src), "1");
+    assert_eq!(indices[1].span().slice(src), "2");
+    // postfix chaining continues after a multi-index
+    let (_, value) = let_parts(&func.body.stmts[2]);
+    assert!(
+        matches!(value, Expr::Index { base, .. } if matches!(base.as_ref(), Expr::MultiIndex { .. })),
+        "chained: {value:?}"
+    );
+}

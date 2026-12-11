@@ -57,7 +57,10 @@ KEYWORDS = {"fn", "let", "mut", "if", "else", "while", "for", "in",
             # Model B (GRAMMAR.md section 6 reserved words) + module visibility.
             "scope", "spawn", "select", "shield", "defer", "pub",
             # Composite decls + match (GRAMMAR.md sections 3.4, 5.1).
-            "struct", "enum", "match", "when", "fail", "where"}
+            "struct", "enum", "match", "when", "fail", "where",
+            # Traits/impls (GRAMMAR.md section 3.5) + projection `as`.
+            # `self`/`Self`/`dyn` stay contextual IDENTs (GRAMMAR §2.2).
+            "trait", "impl", "type", "const", "as"}
 _SINGLE = set("+-*/%<>=!(){}[];,.:?&|@")
 # `<<` / `>>` are single tokens in expression position (GRAMMAR.md §2.4/§5).
 # The parser splits a `>>` token back into two `>` closers inside nested

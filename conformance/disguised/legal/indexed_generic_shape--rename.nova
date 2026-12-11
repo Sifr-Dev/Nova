@@ -1,7 +1,7 @@
 // CL-2 legal. Pins IX-CONV binder proof by definitional identity: numel((N)) == N, so (N) <-> N reshapes for every N.
 // expect-output:
 //   43
-fn flatten_row_disguised[T, N: Nat](t: Tensor[T, (N)]) -> Array[T, N] {
+fn flatten_row_disguised<T, N: Nat>(t: Tensor[T, (N)]) -> Array[T, N] {
     return reshape[Array[T, N]](t);
 }
 fn main() {

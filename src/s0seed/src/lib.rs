@@ -1,7 +1,9 @@
 //! S0 seed compiler (pre-freeze, narrowed subset).
 //!
 //! Rust std-only compiler for a deliberately small subset of Nova:
-//! `i64`/`Bool`/`str`/`Array[...]`/struct functions and records,
+//! `i64`/`Bool`/`str`/`Array[...]`/struct/enum functions and records,
+//! builtin `Result<T, E>`/`Option<T>` with `?`/`fail`,
+//! `match` (`.Ctor` patterns, `when` guards, exhaustive-checked),
 //! `if`/`else`, `while`/`break`/`continue`, `return`,
 //! `let`/`let mut`, assignment (incl. compound, field and index
 //! places), calls and recursion, checked arithmetic, `print` of an

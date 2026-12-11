@@ -203,8 +203,11 @@ class Return:
 class FnDecl:
     name: str
     params: list = field(default_factory=list)  # list[str]; types parsed & dropped
-    body: object = None  # Block
+    body: object = None  # Block (None for a trait fn-head declaration)
     param_mutable: list = field(default_factory=list)  # parallel `mut` flags
+    # Impl/trait methods: params[0] is then the `self` receiver (its mut
+    # flag is param_mutable[0]: true only for `&mut self`).
+    has_receiver: bool = False
 @dataclass
 class StructDecl:
     name: str
@@ -218,3 +221,16 @@ class EnumVariant:
 class EnumDecl:
     name: str
     variants: list = field(default_factory=list)  # list[EnumVariant]
+@dataclass
+class TraitDecl:
+    name: str
+    methods: list = field(default_factory=list)  # list[FnDecl] fn-heads (body None)
+    assoc_types: list = field(default_factory=list)  # list[str] (`type Item;`, values n/a)
+    consts: list = field(default_factory=list)  # list[str] (`const C: T = e;`, values ignored)
+    supertraits: list = field(default_factory=list)  # list[str] head names (parsed & dropped)
+@dataclass
+class ImplDecl:
+    trait_name: object = None  # str for `impl T for S`, None for inherent `impl S`
+    type_name: str = ""  # nominal head of the Self type (type args dropped)
+    methods: list = field(default_factory=list)  # list[FnDecl] with bodies
+    assoc_types: list = field(default_factory=list)  # list[str] (`type Item = T;`, values ignored)

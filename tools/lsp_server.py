@@ -24,6 +24,22 @@ Implements a deliberately small, stdlib-only subset of LSP 3.17:
     fails to load, a built-in line-based fallback formatter (the
     previous heuristic) is used so the server still formats.
 
+Protocol robustness is deliberately small-scale, not full LSP or
+JSON-RPC compliance: a body that is framed correctly but is not valid
+JSON/UTF-8 gets a ``-32700`` parse-error response (``id: null``) and
+the stream stays synchronized for the next message; structurally
+invalid messages (non-object, missing/non-string ``method``) get
+``-32600`` (``id: null`` when there is no usable id), and invalid
+request ``params`` get ``-32602``.  Requests before ``initialize``
+get ``-32002`` and requests after ``shutdown`` get ``-32600``, while
+out-of-lifecycle notifications are dropped (``exit`` always works).
+Unknown requests -- including ``$/...`` and ``workspace/...`` ones --
+get ``-32601``; unknown notifications are ignored, and notification
+methods sent as requests get ``-32600``.  No requests are ever sent
+to the client, ``$/cancelRequest`` is ignored (handlers are
+synchronous), and batch arrays are tolerated element-wise rather
+than relied upon.
+
 Diagnostics are a heuristic only: Nova requires ``;`` after simple
 statements and forbids it after block statements, with no ASI
 (SPEC-0001).  A line that looks like a simple statement and does not
@@ -729,20 +745,38 @@ def _whole_range(text: str) -> dict:
 
 
 def _apply_change(text: str, change: dict) -> str:
-    new = change.get("text", "")
+    """Apply one sync change; malformed changes leave `text` unchanged.
+
+    The server advertises Full sync, so a change without ``range``
+    replaces the whole document.  A change whose ``text`` is not a
+    string, whose ``range``/positions are not objects, whose range
+    is out of bounds, or whose start is after its end is ignored
+    rather than corrupting (or wiping) the stored document.
+    """
+    if not isinstance(text, str) or not isinstance(change, dict):
+        return text
+    new = change.get("text")
+    if not isinstance(new, str):
+        return text
     rng = change.get("range")
-    if not rng:
+    if rng is None:
         return new
+    if not isinstance(rng, dict) \
+            or not isinstance(rng.get("start"), dict) \
+            or not isinstance(rng.get("end"), dict):
+        return text
     lines = text.split("\n")
-    a = _position_to_cp(lines, rng.get("start", {}))
-    b = _position_to_cp(lines, rng.get("end", {}))
+    a = _position_to_cp(lines, rng["start"])
+    b = _position_to_cp(lines, rng["end"])
     if a is None or b is None:
-        return new
+        return text
 
     def offset(line_no: int, cp: int) -> int:
         return sum(len(lines[k]) + 1 for k in range(line_no)) + cp
 
     oa, ob = offset(*a), offset(*b)
+    if oa > ob:
+        return text
     return text[:oa] + new + text[ob:]
 
 
@@ -760,15 +794,31 @@ def _read_file_uri(uri: str) -> str | None:
 # server
 # ----------------------------------------------------------------------
 
+# Notification-only methods: receiving one with an `id` is a client
+# protocol error (answered -32600 after the notification is applied).
+_NOTIFICATION_METHODS = frozenset({
+    "textDocument/didOpen", "textDocument/didChange",
+    "textDocument/didClose", "textDocument/didSave",
+})
+
+
 class Server:
     def __init__(self, send):
         self.send = send
         self.docs: dict[str, dict] = {}
+        self.initialized = False
         self.shutdown_received = False
 
     # -- plumbing -------------------------------------------------------
     def _reply(self, req_id, result) -> None:
         self.send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    def _reply_if_request(self, is_request: bool, req_id, result) -> None:
+        # Notifications must never be answered (JSON-RPC); only the
+        # request forms of hover/definition/completion/formatting,
+        # initialize and shutdown get a response.
+        if is_request:
+            self._reply(req_id, result)
 
     def _reply_error(self, req_id, code: int, message: str) -> None:
         self.send({"jsonrpc": "2.0", "id": req_id,
@@ -776,38 +826,98 @@ class Server:
 
     def _publish(self, uri: str) -> None:
         doc = self.docs.get(uri)
-        diags = compute_diagnostics(doc["text"]) if doc else []
+        text = doc.get("text") if doc else None
+        diags = compute_diagnostics(text) if isinstance(text, str) else []
         self.send({"jsonrpc": "2.0",
                    "method": "textDocument/publishDiagnostics",
                    "params": {"uri": uri, "diagnostics": diags}})
 
+    @staticmethod
+    def _text_document(params) -> dict | None:
+        td = params.get("textDocument") if isinstance(params, dict) \
+            else None
+        return td if isinstance(td, dict) else None
+
     def _doc_for(self, params: dict) -> tuple[str, str] | None:
-        td = params.get("textDocument") or {}
-        uri = td.get("uri", "")
+        td = self._text_document(params)
+        if td is None:
+            return None
+        uri = td.get("uri")
+        if not isinstance(uri, str):
+            return None
         doc = self.docs.get(uri)
-        if doc is not None:
+        if doc is not None and isinstance(doc.get("text"), str):
             return uri, doc["text"]
         text = _read_file_uri(uri)
         return (uri, text) if text is not None else None
 
     # -- dispatch --------------------------------------------------------
-    def handle(self, msg: dict) -> bool:
-        """Handle one message; return True when the loop should exit."""
+    def handle(self, msg) -> bool:
+        """Handle one message; return True when the loop should exit.
+
+        Malformed messages never raise out of here: requests get a
+        JSON-RPC error response, malformed notifications are logged
+        and dropped, and document state is only ever mutated with
+        validated (string-uri / string-text) payloads.
+        """
         if not isinstance(msg, dict):
+            self._reply_error(None, -32600,
+                              "Invalid Request: message must be an object")
             return False
         method = msg.get("method")
         if method is None:
-            return False  # response from the client; nothing to do
+            # A well-formed client response (we never send requests,
+            # so any response is unsolicited) is ignored; anything
+            # else without a method is an invalid request.
+            if "id" in msg and ("result" in msg or "error" in msg):
+                return False
+            self._reply_error(None, -32600,
+                              "Invalid Request: missing method")
+            return False
+        if not isinstance(method, str):
+            if "id" in msg:
+                self._reply_error(msg.get("id"), -32600,
+                                  "Invalid Request: method must be a string")
+            else:
+                log("ignoring message with non-string method:",
+                    repr(method))
+            return False
         req_id = msg.get("id")
-        is_request = "id" in msg and method is not None
-        params = msg.get("params") or {}
-        if not isinstance(params, dict):
+        is_request = "id" in msg
+        if method == "exit":
+            # Checked before params/lifecycle validation: `exit`
+            # must work even with junk params or before initialize.
+            return True
+        raw_params = msg.get("params")
+        if raw_params is None:
             params = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            if is_request:
+                self._reply_error(req_id, -32602,
+                                  "Invalid params: params must be an object")
+            else:
+                log("ignoring", method, "with non-object params:",
+                    repr(raw_params))
+            return False
         try:
-            if method == "exit":
-                return True
+            if self.shutdown_received and method != "shutdown":
+                if is_request:
+                    self._reply_error(
+                        req_id, -32600,
+                        "Invalid Request: server has shut down")
+                return False
+            if not self.initialized and method != "initialize":
+                if is_request:
+                    self._reply_error(
+                        req_id, -32002,
+                        "ServerNotInitialized: send initialize first")
+                return False
             if method == "initialize":
-                self._reply(req_id, {
+                if is_request:
+                    self.initialized = True
+                self._reply_if_request(is_request, req_id, {
                     "capabilities": {
                         "textDocumentSync": 1,  # Full
                         "hoverProvider": True,
@@ -823,65 +933,108 @@ class Server:
                 })
             elif method == "shutdown":
                 self.shutdown_received = True
-                self._reply(req_id, None)
+                self._reply_if_request(is_request, req_id, None)
             elif method == "textDocument/didOpen":
-                td = params.get("textDocument") or {}
-                uri = td.get("uri", "")
-                self.docs[uri] = {"text": td.get("text", ""),
-                                  "version": td.get("version")}
-                self._publish(uri)
-            elif method == "textDocument/didChange":
-                td = params.get("textDocument") or {}
-                uri = td.get("uri", "")
-                text = self.docs.get(uri, {}).get("text", "")
-                for change in params.get("contentChanges") or []:
-                    if isinstance(change, dict):
-                        text = _apply_change(text, change)
-                self.docs[uri] = {"text": text,
-                                  "version": td.get("version")}
-                self._publish(uri)
-            elif method == "textDocument/didClose":
-                uri = (params.get("textDocument") or {}).get("uri", "")
-                self.docs.pop(uri, None)
-                self._publish(uri)
-            elif method == "textDocument/didSave":
-                if "text" in params:
-                    uri = (params.get("textDocument")
-                           or {}).get("uri", "")
-                    self.docs[uri] = {"text": params.get("text") or "",
-                                      "version": None}
+                td = self._text_document(params)
+                uri = td.get("uri") if td else None
+                text = td.get("text") if td else None
+                if td is None or not isinstance(uri, str) or not uri \
+                        or not isinstance(text, str):
+                    log("ignoring malformed textDocument/didOpen params")
+                else:
+                    self.docs[uri] = {"text": text,
+                                      "version": td.get("version")}
                     self._publish(uri)
+            elif method == "textDocument/didChange":
+                td = self._text_document(params)
+                uri = td.get("uri") if td else None
+                changes = params.get("contentChanges")
+                if td is None or not isinstance(uri, str) or not uri \
+                        or not isinstance(changes, list):
+                    log("ignoring malformed textDocument/didChange params")
+                else:
+                    text = self.docs.get(uri, {}).get("text", "")
+                    if not isinstance(text, str):
+                        text = ""
+                    for change in changes:
+                        if isinstance(change, dict) \
+                                and isinstance(change.get("text"), str):
+                            text = _apply_change(text, change)
+                        else:
+                            log("skipping malformed contentChange:",
+                                repr(change))
+                    self.docs[uri] = {"text": text,
+                                      "version": td.get("version")}
+                    self._publish(uri)
+            elif method == "textDocument/didClose":
+                td = self._text_document(params)
+                uri = td.get("uri") if td else None
+                if isinstance(uri, str) and uri:
+                    self.docs.pop(uri, None)
+                    self._publish(uri)
+                else:
+                    log("ignoring malformed textDocument/didClose params")
+            elif method == "textDocument/didSave":
+                td = self._text_document(params)
+                uri = td.get("uri") if td else None
+                if not isinstance(uri, str) or not uri:
+                    log("ignoring malformed textDocument/didSave params")
+                elif "text" in params:
+                    text = params.get("text")
+                    if isinstance(text, str):
+                        self.docs[uri] = {"text": text, "version": None}
+                        self._publish(uri)
+                    else:
+                        log("ignoring textDocument/didSave with "
+                            "non-string text")
             elif method == "textDocument/hover":
                 got = self._doc_for(params)
-                self._reply(req_id, hover_result(got[1],
-                                                 params.get("position") or {})
-                            if got else None)
+                self._reply_if_request(is_request, req_id,
+                                       hover_result(got[1], params.get("position") or {})
+                                       if got else None)
             elif method == "textDocument/definition":
                 got = self._doc_for(params)
-                self._reply(req_id, definition_result(
-                    got[0], got[1], params.get("position") or {})
-                    if got else None)
+                self._reply_if_request(is_request, req_id,
+                                       definition_result(
+                                           got[0], got[1],
+                                           params.get("position") or {})
+                                       if got else None)
             elif method == "textDocument/completion":
                 got = self._doc_for(params)
-                self._reply(req_id, completion_result(
-                    got[1], params.get("position") or {}) if got
-                    else {"isIncomplete": False, "items": []})
+                self._reply_if_request(is_request, req_id,
+                                       completion_result(
+                                           got[1],
+                                           params.get("position") or {})
+                                       if got else
+                                       {"isIncomplete": False, "items": []})
             elif method == "textDocument/formatting":
                 got = self._doc_for(params)
                 if got is None:
-                    self._reply(req_id, None)
+                    self._reply_if_request(is_request, req_id, None)
                 else:
                     formatted = format_text(got[1])
-                    self._reply(req_id, [] if formatted == got[1] else [{
-                        "range": _whole_range(got[1]),
-                        "newText": formatted}])
+                    self._reply_if_request(
+                        is_request, req_id,
+                        [] if formatted == got[1] else [{
+                            "range": _whole_range(got[1]),
+                            "newText": formatted}])
             elif method.startswith(("$/", "workspace/")) or \
                     method in ("initialized",):
-                pass  # known no-op notifications
+                # Known no-op *notifications* ($/cancelRequest,
+                # initialized, ...); as requests they must still
+                # be answered or the client hangs waiting.
+                if is_request:
+                    self._reply_error(req_id, -32601,
+                                      f"Method not found: {method}")
             elif is_request:
                 self._reply_error(req_id, -32601,
                                   f"Method not found: {method}")
             # unknown notifications are ignored
+            if is_request and method in _NOTIFICATION_METHODS:
+                self._reply_error(
+                    req_id, -32600,
+                    f"Invalid Request: {method} is a notification, "
+                    "not a request")
         except Exception as exc:  # never die on one bad message
             log("error handling", method, ":", repr(exc))
             if is_request:

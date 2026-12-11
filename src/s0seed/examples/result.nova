@@ -1,0 +1,13 @@
+// Concept: Result propagation with ? and fail.
+fn checked_add_one(x: i64) -> Result<i64, str> !{} {
+    if x < 0 {
+        fail "negative";
+    }
+    Ok(x + 1)
+}
+
+fn main() -> Result<Unit, str> !{IoWrite} {
+    let y = checked_add_one(41)?;
+    print(y);
+    Ok(())
+}

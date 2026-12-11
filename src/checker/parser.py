@@ -396,6 +396,12 @@ class Parser:
                 if self.at(")"):
                     break
             self.expect(")")
+            if len(elems) == 1 and not had_comma \
+                    and isinstance(elems[0], (A.ConstTypeArg, A.PathType)):
+                # `(3)` / `(N)` in type-arg position is a 1-D shape, not
+                # grouping (Tensor[T, (N)]); a parenthesised type with a
+                # comma still follows the tuple branch below.
+                return A.TupleType(elems, t.line, t.col)
             if len(elems) == 1 and not had_comma:
                 return elems[0]  # grouping, not a 1-tuple
             return A.TupleType(elems, t.line, t.col)

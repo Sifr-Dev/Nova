@@ -139,42 +139,46 @@ def probe_oracle(src: str) -> dict:
 # --------------------------------------------------------------------------
 
 # In the supported subset: checker accepts iff oracle parses, both hold.
-# (No corpus fixture currently qualifies -- every legal conformance
-# fixture exercises at least one construct outside at least one engine's
-# documented subset; the synthetic probes in SUPPORTED_PROBES below keep
-# the supported-subset assertion itself non-vacuous.)
-LEGAL_SUPPORTED: frozenset[str] = frozenset()
+# Probed both-accept on the current engines: `alloc[Domain] T(...)`
+# heap-domain syntax, labelled call args (`capacity:`/`on:`/`budget:`/
+# `init:`), square-bracket indexed types/indexing and generic fn params
+# (`fn flatten_row<T, N: Nat>(...)`, `reshape[Array[T, N]](t)`), and Option
+# refinement methods (.isSome/.isNone/.unwrap...) are all now accepted by
+# the checker and parsed by the oracle.
+LEGAL_SUPPORTED: frozenset[str] = frozenset({
+    "ALLOC-legal-03-explicit-heap",
+    "ALLOC-legal-05-shared-handles",
+    "ALLOC-legal-06-runtime-sites",
+    "ALLOC-legal-07-quiescent-prereserve",
+    "flow_option_refinement",
+    "indexed_array_literal",
+    "indexed_bytes_fixed",
+    "indexed_generic_shape",
+    "indexed_oob_panics",
+    "indexed_reshape",
+    "indexed_reshape_checked",
+    "indexed_tensor_shape",
+})
 
 # Checker rejects, oracle parses (checker-subset gaps), grouped by the
-# construct that blocks the checker parser/checker:
+# actual diagnostic/parse error that blocks the checker (probed; where
+# removing the cited construct makes check_source return [], it is the
+# sole blocker):
 LEGAL_KNOWN_MISMATCHES: dict[str, str] = {
-    # checker call parser has no labelled args (`capacity:`/`budget:`/`on:`)
-    "ALLOC-legal-03-explicit-heap": "checker-labelled-call-args",
-    "ALLOC-legal-06-runtime-sites": "checker-labelled-call-args",
-    "indexed_reshape_checked": "checker-labelled-call-args",
-    "par-reduce-canonical-tree": "checker-labelled-call-args",
-    "par-reduce-init-empty": "checker-labelled-call-args",
-    # `alloc[Domain] T(...)` heap-domain surface: checker `let` hits SV201
-    "ALLOC-legal-04-sealed-publish": "checker-alloc-domain-syntax",
-    "ALLOC-legal-05-shared-handles": "checker-alloc-domain-syntax",
-    "ALLOC-legal-07-quiescent-prereserve": "checker-alloc-domain-syntax",
-    # `as!` cast: checker `let` hits SV201 at the cast
-    "dynamic_as_bang_panics": "checker-cast-as-bang",
-    # square-bracket indexed types `Array[T, N]` / `Bytes[N]` + indexing
-    "indexed_array_literal": "checker-square-generics-and-index",
-    "indexed_bytes_fixed": "checker-square-generics-and-index",
-    "indexed_oob_panics": "checker-square-generics-and-index",
-    "indexed_reshape": "checker-square-generics-and-index",
-    "indexed_tensor_shape": "checker-square-generics-and-index",
-    # list literals `[1, 2, ...]`: checker primary has no `[` form
-    "par-map-budget-order": "checker-list-literal",
-    "par-map-lowest-index-error": "checker-list-literal",
-    "par-reduce-lowest-index-error": "checker-list-literal",
-    # Option refinement methods (.isSome/.unwrap/...): checker diagnostics
-    "flow_option_refinement": "checker-option-refinement-methods",
-    # char literal + interpolation holes: checker parse rejects (SV205);
-    # the oracle parses and executes both since first10/05 support landed
-    "text_interpolation_display": "checker-char-literal-interpolation",
+    # sole diagnostic RETURN_MISMATCH: `main -> Result<Unit, str>` with
+    # no tail value / return / fail. List literals and labelled
+    # `on:`/`budget:`/`init:` args now parse (appending
+    # `return Ok(());` makes the checker accept all five fixtures).
+    "par-map-budget-order": "checker-result-unit-return-mismatch",
+    "par-map-lowest-index-error": "checker-result-unit-return-mismatch",
+    "par-reduce-canonical-tree": "checker-result-unit-return-mismatch",
+    "par-reduce-init-empty": "checker-result-unit-return-mismatch",
+    "par-reduce-lowest-index-error": "checker-result-unit-return-mismatch",
+    # char literal: lexer SV205 unexpected character "'" at 10:19
+    # (`'é'`); behind that parse error the checker also rejects the
+    # `String` type name (UNKNOWN_TYPE at 8:15 once the literal is
+    # removed). The oracle parses the fixture.
+    "text_interpolation_display": "checker-char-literal-parse",
 }
 
 # Both engines reject (checker also rejects, so this is not a
@@ -185,6 +189,9 @@ LEGAL_ORACLE_GAPS: dict[str, str] = {
     # `as` casts (oracle parser has no cast form)
     "ALLOC-legal-01-scope-arena": "oracle-cast-as",
     "ALLOC-legal-02-task-promote-join": "oracle-cast-as",
+    # plain `as` cast at `sealed.len() as i64` (8:26): oracle "expected
+    # expression, got 'as'", checker SV201 at the same site
+    "ALLOC-legal-04-sealed-publish": "oracle-cast-as",
     # path expressions `Ns::f(..)` / timer surface syntax
     "TIMER-legal-01-min-inheritance": "oracle-path-::",
     "TIMER-legal-03-timeout-retry-budget": "oracle-path-::",
@@ -208,10 +215,13 @@ LEGAL_ORACLE_GAPS: dict[str, str] = {
     "dynamic_comptime_reflect": "oracle-comptime-type-trait-decl",
     "dynamic_typeid": "oracle-comptime-type-trait-decl",
     "dynamic_dyn_trait": "oracle-comptime-type-trait-decl",
-    # dynamic cast/test surface (`is`, `as?`, `as!`, `.erased()`)
+    # dynamic cast/test surface (`is`, `as?`, `as!`, `.erased()`):
+    # `e as! Rect` (7:15) -- oracle "expected expression, got 'as'",
+    # checker SV201 at the same site; neither engine handles `as!`
+    "dynamic_as_bang_panics": "oracle-is-as-cast-dynamic",
     "dynamic_erased_roundtrip": "oracle-is-as-cast-dynamic",
     # square-bracket generic parameter lists on fn declarations
-    "indexed_generic_shape": "oracle-square-generic-fn-params",
+    # (indexed_generic_shape now both-accepts -- see LEGAL_SUPPORTED)
     "indexed_successor": "oracle-square-generic-fn-params",
     # `impl` declarations (checker also rejects the `Ns::m(..)` calls)
     "linear_token_commit": "oracle-impl-decl-and-qualified-call",
@@ -229,12 +239,15 @@ LEGAL_ORACLE_GAPS: dict[str, str] = {
 # Illegal fixtures that currently are NOT cleanly rejected (accepted, or
 # checker crash instead of a diagnostic/parse error).  Empty today: every
 # illegal .nova fixture is rejected by parse error or >=1 diagnostic.
+# Verified by probe: the former pins landed -- dynamic_redeclare_erased
+# is rejected E-DYN002 and text_bytes_not_display is rejected TX-DISP
+# (`print("b={b}")` interpolating Bytes, which has no Display).
 ILLEGAL_KNOWN_FAILURES: dict[str, str] = {}
 
 # Synthetic supported-subset probes: small programs using only constructs
 # in the documented intersection (both READMEs/docstrings claim them).
 # These keep `checker accepts iff oracle parses` exercised with real
-# passes while the corpus supported set above is empty; each must be
+# passes alongside the corpus LEGAL_SUPPORTED set above; each must be
 # accepted by the checker and parse in the oracle.
 SUPPORTED_PROBES: dict[str, str] = {
     "arith-fn": "fn add(a: i64, b: i64) -> i64 !{} { return a + b; }\n"
@@ -304,7 +317,9 @@ def _grouped_report() -> tuple[str, dict]:
         if c["crashed"]:
             bucket(f"illegal/crash {c['codes']}", e["id"])
         elif c["accepted"]:
-            bucket("illegal/ACCEPTED (must reject)", e["id"])
+            bucket(f"illegal/ACCEPTED (must reject) "
+                   f"{ILLEGAL_KNOWN_FAILURES.get(e['id'], 'UNPINNED')}",
+                   e["id"])
         elif c["kind"] == "parse":
             bucket(f"illegal/rejected-parse {c['codes'][0]}", e["id"])
         else:
@@ -394,10 +409,16 @@ class LegalConsistencyTests(unittest.TestCase):
     def test_00_mismatch_report_grouped(self):
         report, groups = _grouped_report()
         print(report)  # visible with unittest -v / pytest -s; see also below
-        accepted_illegal = groups.get("illegal/ACCEPTED (must reject)", [])
-        self.assertEqual([], accepted_illegal,
-                         f"illegal fixtures accepted by checker: "
-                         f"{accepted_illegal}\n{report}")
+        accepted_illegal = sorted(
+            fid for key, ids in groups.items()
+            if key.startswith("illegal/ACCEPTED") for fid in ids)
+        # An accepted illegal fixture must be pinned (strict xfail on
+        # its per-fixture must-reject test); unpinned acceptances fail.
+        self.assertEqual(
+            [], [f for f in accepted_illegal
+                 if f not in ILLEGAL_KNOWN_FAILURES],
+            f"unpinned illegal fixtures accepted by checker: "
+            f"{accepted_illegal}\n{report}")
         # Illegal crashes must be pinned; legal crashes are annotated on
         # their pinned buckets above (and xfail per-fixture), so they are
         # reported here rather than failing this guard.

@@ -1268,6 +1268,21 @@ impl Parser {
     /// (GRAMMAR §3.3); assumes the current token is an identifier. The
     /// shorthand `T::Assoc` parses here as a two-segment path — legality
     /// when unambiguous is semantic (§3.3), not syntactic.
+    ///
+    /// Indexed exception (GRAMMAR §3.3, spec/indexed.md IX-TYPE): when the
+    /// final segment is one of the closed indexed builtins `Array`,
+    /// `Tensor`, `Bytes`, a square-bracket argument list is accepted
+    /// instead of the angle list — `Array[T, N]`, `Tensor[T, S]`,
+    /// `Bytes[N]`. The element argument (first, for `Array`/`Tensor`) is
+    /// an ordinary type argument; the remaining arguments (the only one,
+    /// for `Bytes`) are index terms ([`Self::parse_index_term`]). Square
+    /// brackets on any other path type remain an error (`[ ... ]` in
+    /// type position is indexing/list syntax only, GRAMMAR §9), and the
+    /// angle spelling of the indexed names is still accepted here
+    /// (kind/arity checking is semantic). Bare `Bytes` (no brackets)
+    /// keeps its dynamic meaning unchanged. The square list shares the
+    /// `TypeExpr::Path` CST node, so `>>` splitting of nested angle
+    /// arguments around an indexed argument is unaffected.
     fn parse_path_type(&mut self) -> Result<TypeExpr> {
         let mut segments = vec![self.expect_ident("a type path segment")?];
         while self.eat(TokenKind::DoubleColon) {
@@ -1275,7 +1290,31 @@ impl Parser {
         }
         let mut args = Vec::new();
         let mut end = segments.last().unwrap().span.end;
-        if self.eat(TokenKind::Lt) {
+        let head = segments.last().unwrap().text.clone();
+        let indexed = matches!(head.as_str(), "Array" | "Tensor" | "Bytes");
+        if indexed && self.at(TokenKind::LBracket) {
+            self.bump(); // [
+            let mut pos = 0usize;
+            loop {
+                if pos == 0 && head != "Bytes" {
+                    args.push(self.parse_type_arg()?);
+                } else {
+                    args.push(TypeArg::Index(Box::new(self.parse_index_term()?)));
+                }
+                pos += 1;
+                if !self.eat(TokenKind::Comma) {
+                    break;
+                }
+                if self.at(TokenKind::RBracket) {
+                    break;
+                }
+            }
+            let rb = self.expect_kind(
+                TokenKind::RBracket,
+                "`]` to close the indexed type arguments",
+            )?;
+            end = rb.span.end;
+        } else if self.eat(TokenKind::Lt) {
             loop {
                 args.push(self.parse_type_arg()?);
                 if !self.eat(TokenKind::Comma) {
@@ -1299,6 +1338,110 @@ impl Parser {
         })
     }
 
+    /// One index term (spec/indexed.md IX-IDX) in `Array[T, <here>]` /
+    /// `Tensor[T, <here>]` / `Bytes[<here>]`: an integer literal (incl.
+    /// the `-1` const-expr spelling), `true`/`false`, a `.Ctor`, a binder
+    /// identifier, `Succ(term)`, or a Shape — a `(...)` tuple (`()`,
+    /// `(N)`, `(2, 3)`) or a `[...]` list (`[2, 3]`). No infix operators:
+    /// `N + 1` stops at `N` and the caller then fails on `+`. Kind
+    /// checking (`Tensor[T, 3]`, negative/float/runtime terms) is
+    /// semantic (NOVA-I001/I002/I005), not done here beyond what
+    /// tokenizes as a term.
+    fn parse_index_term(&mut self) -> Result<IndexTerm> {
+        match self.peek_kind() {
+            TokenKind::Int => {
+                let t = self.bump();
+                Ok(IndexTerm::Const {
+                    span: t.span,
+                    text: t.text.clone(),
+                })
+            }
+            TokenKind::Minus if self.peek_at(1).kind == TokenKind::Int => {
+                let m = self.bump();
+                let n = self.bump();
+                Ok(IndexTerm::Const {
+                    span: m.span.join(n.span),
+                    text: format!("{}{}", m.text, n.text),
+                })
+            }
+            TokenKind::True | TokenKind::False => {
+                let t = self.bump();
+                Ok(IndexTerm::Const {
+                    span: t.span,
+                    text: t.text.clone(),
+                })
+            }
+            TokenKind::Dot => {
+                let dot = self.bump();
+                let name = self.expect_ident("an enum index name after `.`")?;
+                Ok(IndexTerm::Const {
+                    span: dot.span.join(name.span),
+                    text: format!(".{}", name.text),
+                })
+            }
+            TokenKind::LParen | TokenKind::LBracket => {
+                let open = self.bump();
+                let bracketed = open.kind == TokenKind::LBracket;
+                let close = if bracketed {
+                    TokenKind::RBracket
+                } else {
+                    TokenKind::RParen
+                };
+                let mut elems = Vec::new();
+                if !self.at(close) {
+                    loop {
+                        elems.push(self.parse_index_term()?);
+                        if !self.eat(TokenKind::Comma) {
+                            break;
+                        }
+                        if self.at(close) {
+                            break;
+                        }
+                    }
+                }
+                let close_tok = self.expect_kind(
+                    close,
+                    if bracketed {
+                        "`]` to close the shape"
+                    } else {
+                        "`)` to close the shape"
+                    },
+                )?;
+                Ok(IndexTerm::Shape {
+                    span: open.span.join(close_tok.span),
+                    elems,
+                })
+            }
+            TokenKind::Ident
+                if self.at_ident("Succ") && self.peek_at(1).kind == TokenKind::LParen =>
+            {
+                let kw = self.bump();
+                self.bump(); // (
+                let inner = self.parse_index_term()?;
+                let rp = self.expect_kind(TokenKind::RParen, "`)` after `Succ(..)`")?;
+                Ok(IndexTerm::Succ {
+                    span: kw.span.join(rp.span),
+                    kw,
+                    inner: Box::new(inner),
+                })
+            }
+            TokenKind::Ident => {
+                let tok = self.bump();
+                Ok(IndexTerm::Binder {
+                    span: tok.span,
+                    tok,
+                })
+            }
+            _ => Err(self.err(
+                "SV205",
+                format!(
+                    "expected an index term (literal, binder, `Succ(..)`, or shape), got {:?}",
+                    self.peek().text
+                ),
+            )),
+        }
+    }
+
     fn parse_type_arg(&mut self) -> Result<TypeArg> {
         if self.at(TokenKind::Int) {
             let t = self.bump();
@@ -1316,6 +1459,48 @@ impl Parser {
             });
         }
         Ok(TypeArg::Type(Box::new(self.parse_type()?)))
+    }
+
+    /// Speculatively parse `[ type {',' type} [','] ]` at the current `[`
+    /// for a square-bracket generic *call* (`reshape[Target](x)`,
+    /// `reshape_checked[Target](x)`; GRAMMAR §3.3 indexed exception,
+    /// spec/indexed.md IX-CONV). Kept only when a genuine type argument
+    /// was parsed and a call `(` follows the `]`; otherwise the token
+    /// stream (including any `>>` splits made while parsing the target)
+    /// and the position are restored and `None` returned, so `[` keeps
+    /// its indexing meaning (`reshape[0](x)` stays index-then-call).
+    fn try_square_type_args(&mut self) -> Option<Vec<TypeArg>> {
+        let save_toks = self.toks.clone();
+        let save = self.pos;
+        let restore = |p: &mut Self| {
+            p.toks = save_toks.clone();
+            p.pos = save;
+        };
+        self.bump(); // [
+        let mut args = Vec::new();
+        loop {
+            match self.parse_type_arg() {
+                Ok(a) => args.push(a),
+                Err(_) => {
+                    restore(self);
+                    return None;
+                }
+            }
+            if !self.eat(TokenKind::Comma) {
+                break;
+            }
+            if self.at(TokenKind::RBracket) {
+                break;
+            }
+        }
+        if self.expect_kind(TokenKind::RBracket, "`]`").is_err()
+            || !self.at(TokenKind::LParen)
+            || !args.iter().any(|a| matches!(a, TypeArg::Type(_)))
+        {
+            restore(self);
+            return None;
+        }
+        Some(args)
     }
 
     /// Speculatively parse `< type-arg {',' type-arg} [','] >` at the current
@@ -2059,6 +2244,24 @@ impl Parser {
                                 end,
                                 inclusive,
                             };
+                        } else if self.at(TokenKind::Comma) {
+                            // Multi-dimensional index `t[i, j, ...]`
+                            // (spec/indexed.md IX-OPS; needed by
+                            // first10/07 and exercises 15-16).
+                            let mut indices = vec![first];
+                            while self.eat(TokenKind::Comma) {
+                                if self.at(TokenKind::RBracket) {
+                                    break;
+                                }
+                                indices.push(self.parse_logic_or()?);
+                            }
+                            let rb = self.expect_kind(TokenKind::RBracket, "`]` after index")?;
+                            let span = expr.span().join(rb.span);
+                            expr = Expr::MultiIndex {
+                                span,
+                                base: Box::new(expr),
+                                indices,
+                            };
                         } else {
                             let rb = self.expect_kind(TokenKind::RBracket, "`]` after index")?;
                             let span = expr.span().join(rb.span);
@@ -2331,6 +2534,21 @@ impl Parser {
                 } else {
                     self.pos = save;
                 }
+            }
+        }
+        if type_args.is_empty()
+            && leading_dot.is_none()
+            && segments.len() == 1
+            && matches!(segments[0].text.as_str(), "reshape" | "reshape_checked")
+            && self.at(TokenKind::LBracket)
+        {
+            // `reshape[Target](...)` / `reshape_checked[Target](...)`
+            // (GRAMMAR §3.3 indexed exception, IX-CONV): square-bracket
+            // generic call on the bare builtin names only, speculatively,
+            // so ordinary indexing on any other base is untouched.
+            if let Some(args) = self.try_square_type_args() {
+                end = self.toks[self.pos - 1].span.end;
+                type_args = args;
             }
         }
         let span = Span { start, end };

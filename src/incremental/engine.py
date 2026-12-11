@@ -8,11 +8,18 @@ Model (a small salsa-style skeleton, single-threaded):
   every sub-query they need (recording those as dependencies), then
   declare their canonical inputs and call ``engine.resolve``.
 * ``resolve`` computes ``input_fingerprint = sha256(canonical({kind,
-  args, inputs}))`` and consults, in order: the CAS poison map (same
+  args, inputs}))`` (memoized per distinct value in `cas`, so equal
+  inputs are hashed once, not once per demand) and consults, in
+  order: the CAS poison map (same
   inputs failed before -> replay the failure, counted as a poison
   hit), then the CAS index (same inputs computed before -> serve the
   stored content-addressed result, counted as a hit), else it executes
   the compute thunk and stores result/poison under the fingerprint.
+* Within one round a key is resolved only once: `get` serves repeat
+  demands of the same key from a per-round memo (counted as hits /
+  poison hits) without re-running the executor.  External inputs an
+  executor reads are therefore assumed stable within a round;
+  `new_round()` starts the next revision and drops the memo.
 * Early cutoff: because a query's inputs are built from its
   dependencies' *output fingerprints* (not their source inputs), a
   dependency that recomputes to the same output fingerprint leaves
@@ -139,6 +146,7 @@ class QueryEngine:
         self._frames: list[list[QueryKey]] = []   # dep-recording stack
         self._visiting: set[QueryKey] = set()
         self._computed_this_round: set[QueryKey] = set()
+        self._round_results: dict[QueryKey, QueryResult] = {}
 
     # -- registration / round bookkeeping --
     def register(self, kind: str, executor) -> None:
@@ -148,6 +156,7 @@ class QueryEngine:
     def new_round(self) -> None:
         """Reset per-round state. Call once at the start of a rebuild."""
         self._computed_this_round = set()
+        self._round_results = {}
 
     def clear_memo(self) -> None:
         """Drop per-key memos; the CAS (index/blobs/poison) survives.
@@ -157,6 +166,7 @@ class QueryEngine:
         hit, not a cutoff.
         """
         self._memo.clear()
+        self._round_results = {}
 
     @property
     def computed_this_round(self) -> frozenset:
@@ -169,16 +179,32 @@ class QueryEngine:
             raise QueryCycleError(f"query cycle through {key}")
         if self._frames:
             self._frames[-1].append(key)
+        # Per-round memo: a key demanded again in the same round is
+        # served without re-running its executor (this is what stops
+        # a shared sub-query -- e.g. the corpus index, demanded by
+        # every check -- from re-demanding all of *its* sub-queries
+        # per demand, the old O(N^2) shape).  Counted like the CAS
+        # hit it replaces.
+        cached = self._round_results.get(key)
+        if cached is not None:
+            if cached.poisoned:
+                self.stats.poison_hits += 1
+            else:
+                self.stats.hits += 1
+            return QueryResult(cached.key, cached.value, cached.fingerprint,
+                               cached.poisoned, cached.error, True)
         executor = self._executors.get(key.kind)
         if executor is None:
             raise KeyError(f"no executor registered for query kind {key.kind!r}")
         self._visiting.add(key)
         self._frames.append([])
         try:
-            return executor(self, key)
+            result = executor(self, key)
         finally:
             self._frames.pop()
             self._visiting.discard(key)
+        self._round_results[key] = result
+        return result
 
     def resolve(self, key: QueryKey, inputs, compute) -> QueryResult:
         """Serve `key` from cache if `inputs` are unchanged, else compute.

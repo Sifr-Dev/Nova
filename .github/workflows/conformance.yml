@@ -10,6 +10,7 @@ name: nova-conformance
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   test-and-corpus:
@@ -37,6 +38,28 @@ jobs:
           else
             PYTHONPATH=src python3 -m nova_conformance gate --gate gate0 || true
           fi
+
+  python-full:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Full Python test suite
+        run: PYTHONPATH=src python3 -m unittest discover -s tests
+
+  rust-crates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Lexer crate tests
+        run: cargo test --manifest-path src/lexer/Cargo.toml
+      - name: Parser crate tests
+        run: cargo test --manifest-path src/parser/Cargo.toml
+      - name: S0 seed skeleton tests
+        run: cargo test --manifest-path src/s0seed/Cargo.toml
 
   candidate:
     # Runs only when a candidate command is configured in repo vars,

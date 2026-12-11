@@ -3,16 +3,21 @@
 > **No file indexed here supports a claim that Nova is faster than
 > Python, Rust, or anything else.** There is no production Nova
 > compiler in this repo (see "Status (honest)" in `../README.md`).
-> The three result files measure three different, narrower things:
+> The five result files measure five different, narrower things:
 > a Python tree-walk oracle, a naive subset codegen against
-> `rustc -O2`, and the compile-time cost of ~10-line programs where
-> startup dominates. Read the per-file caveats before quoting any
-> number; the short version is in [Caveats](#caveats) below.
+> `rustc -O2`, the compile-time cost of ~10-line programs where
+> startup dominates, parse/check/codegen scaling with program size
+> (100 / 1k / 10k lines), and a no-cache checker vs an incremental
+> cache over a 100-file corpus. Read the per-file caveats before
+> quoting any number; the short version is in
+> [Caveats](#caveats) below.
 
 All runs: single machine (`mobilis`, AMD Ryzen 7 7435HS, x86_64,
 Linux 7.3.6-zen1-1-zen; details per file), `n=25` samples per
-benchmark, 3 warmups excluded, nearest-rank percentiles, no CPU
-pinning / governor control. p50 = median (`p50_ms` column).
+benchmark with 3 warmups excluded in all files except
+`SCALING-RESULTS.md` (`n=7`, warmup excluded: 2, per its header),
+nearest-rank percentiles, no CPU pinning / governor control.
+p50 = median (`p50_ms` column).
 
 ## Files
 
@@ -21,6 +26,8 @@ pinning / governor control. p50 = median (`p50_ms` column).
 | [`RESULTS.md`](RESULTS.md) | `python3 bench/compare.py` | Nova **oracle** (`src/oracle`, Python tree-walk interpreter) vs CPython vs Rust (compiled, batch-timed internally). Plus hand-assembled ELF hello startup. | 2026-12-11T01:15:34Z |
 | [`CODEGEN-RESULTS.md`](CODEGEN-RESULTS.md) | `python3 bench/compare_codegen.py` | Naive subset **codegen** (`src/codegen`, real x86-64 ELF) vs Rust `-O2`, batched compute rows (primary). Single-shot rows are startup-dominated (secondary). | 2026-12-11T02:33:58Z |
 | [`COMPILE-RESULTS.md`](COMPILE-RESULTS.md) | `python3 bench/compare_compile.py` | Compile time: Nova checker parse / parse+check / codegen (in-process, startup excluded) and subprocess walls (`python3 -m checker` / `-m codegen` / `rustc -O2`), vs startup floors. | 2026-12-11T03:48:19Z |
+| [`SCALING-RESULTS.md`](SCALING-RESULTS.md) | `python3 bench/scaling.py` | Parse / check / codegen vs program size (100 / 1k / 10k lines; in-process and subprocess-wall tables kept separate). | 2026-12-11T06:48:13Z |
+| [`INCREMENTAL-RESULTS.md`](INCREMENTAL-RESULTS.md) | `python3 bench/compare_incremental.py` | No-cache checker vs incremental cache (warm, and 1-file edit) over a 100-file corpus, in-process. | 2026-12-11T07:01:54Z |
 
 Reproduce:
 
@@ -28,11 +35,15 @@ Reproduce:
 python3 bench/compare.py            # writes bench/RESULTS.md
 python3 bench/compare_codegen.py    # writes bench/CODEGEN-RESULTS.md
 python3 bench/compare_compile.py    # writes bench/COMPILE-RESULTS.md
+python3 bench/scaling.py            # writes bench/SCALING-RESULTS.md
+python3 bench/compare_incremental.py # writes bench/INCREMENTAL-RESULTS.md
 ```
 
-Each script's defaults are `n=25, warmup=3`; see the "Reproduce"
-section of each result file for options. Rust rows need `rustc` /
-`cargo` on PATH as noted per file.
+The defaults are `n=25, warmup=3` except for `scaling.py`
+(`n=7, warmup=2, sizes 100/1000/10000` -- see its "Reproduce"
+section); see the "Reproduce" section of each result file for
+options. Rust rows need `rustc` / `cargo` on PATH as noted per
+file.
 
 **Cross-file warning:** do not compare p50s across files as if they
 shared one methodology. E.g. `RESULTS.md` Rust compute rows exclude
@@ -40,6 +51,9 @@ process startup (internal `Instant` batch timing, batch/reps),
 while `CODEGEN-RESULTS.md` rows are harness-side subprocess wall
 divided by reps (startup amortised, not excluded). The tables below
 keep each file's rows under its own heading for that reason.
+`SCALING-RESULTS.md` also uses a different sample count (`n=7`,
+warmup excluded: 2) from the other four files (`n=25`, warmup
+excluded: 3).
 
 ## p50 numbers (exact, transcribed from the result files)
 
@@ -153,6 +167,101 @@ in-process counterparts (checker / codegen): Python
 startup/imports dominate. Per-line or per-function scaling
 cannot be inferred from these programs.
 
+### 4. `SCALING-RESULTS.md` -- parse / check / codegen vs program size
+
+Programs are many independent, identical-shape i64 functions (no
+cross-function calls except `main` -> `f0000`), at nominal sizes
+100 / 1k / 10k lines. The four stages do different amounts of work
+(oracle parse-only discards types/effects; checker parse+check
+produces diagnostics only; codegen re-parses and lowers an i64-only
+subset to ELF bytes; the Rust row's subprocess wall includes the
+`nova-parser` binary printing the entire CST in pretty `Debug`
+format, with stdout sent to `/dev/null` during timing -- not pure
+parse time). In-process and subprocess-wall rows are separate
+tables in the file, and no startup floor is subtracted anywhere.
+
+In-process (PERF-COMP, startup excluded):
+
+| benchmark | p50_ms |
+|---|---:|
+| 100 (100 lines) - oracle parse-only (in-process) | 2.1782 |
+| 100 (100 lines) - Python checker parse+check (in-process) | 3.0842 |
+| 100 (100 lines) - codegen compile to ELF bytes (src/codegen -O0, in-process) | 9.0982 |
+| 1k (1000 lines) - oracle parse-only (in-process) | 22.7378 |
+| 1k (1000 lines) - Python checker parse+check (in-process) | 31.7957 |
+| 1k (1000 lines) - codegen compile to ELF bytes (src/codegen -O0, in-process) | 97.4500 |
+| 10k (10000 lines) - oracle parse-only (in-process) | 242.9633 |
+| 10k (10000 lines) - Python checker parse+check (in-process) | 357.3657 |
+| 10k (10000 lines) - codegen compile to ELF bytes (src/codegen -O0, in-process) | 1152.3135 |
+
+Subprocess wall (PERF-COMP; startup + work):
+
+| benchmark | p50_ms |
+|---|---:|
+| 100 (100 lines) - Rust parser binary wall (stdout=/dev/null) | 14.0207 |
+| 100 (100 lines) - oracle parse-only wall (python3 -c snippet) | 54.2552 |
+| 100 (100 lines) - Python checker CLI wall (python3 -m checker) | 51.5874 |
+| 100 (100 lines) - codegen CLI wall (python3 -m codegen, incl. file write) | 78.7440 |
+| 1k (1000 lines) - Rust parser binary wall (stdout=/dev/null) | 127.5341 |
+| 1k (1000 lines) - oracle parse-only wall (python3 -c snippet) | 76.6602 |
+| 1k (1000 lines) - Python checker CLI wall (python3 -m checker) | 82.7129 |
+| 1k (1000 lines) - codegen CLI wall (python3 -m codegen, incl. file write) | 166.9602 |
+| 10k (10000 lines) - Rust parser binary wall (stdout=/dev/null) | 1261.1660 |
+| 10k (10000 lines) - oracle parse-only wall (python3 -c snippet) | 298.4335 |
+| 10k (10000 lines) - Python checker CLI wall (python3 -m checker) | 384.1918 |
+| 10k (10000 lines) - codegen CLI wall (python3 -m codegen, incl. file write) | 1167.4501 |
+
+File-quoted in-process p50 scaling ratios (descriptive medians of
+this run only): oracle parse-only 100->1k: 10.44x, 1k->10k: 10.69x;
+Python checker parse+check 100->1k: 10.31x, 1k->10k: 11.24x;
+codegen compile to ELF bytes 100->1k: 10.71x, 1k->10k: 11.82x.
+Scaling here is scaling in declaration count/lines for this
+workload shape only.
+
+### 5. `INCREMENTAL-RESULTS.md` -- no-cache checker vs incremental cache
+
+In-process over a 100-file corpus, with no daemon, watcher or
+subprocess in the harness. "Cold" in the file means no-cache (a
+warm process), not cold-process. The incremental rows are the
+`src/incremental` skeleton measured in the file (PERF-INC); the
+checker rows are PERF-COLD class in the no-cache sense.
+
+| benchmark | p50_ms |
+|---|---:|
+| checker check all, cold/no-cache | 32.7666 |
+| incremental cache warm, unchanged | 0.0340 |
+| 1-file edit, naive recheck all | 32.7736 |
+| 1-file edit, incremental recheck all (supplementary) | 3.6683 |
+
+File-quoted descriptive median ratios: warm-cache p50 /
+no-cache p50 = 0.0010x on this corpus/machine; 1-file-edit naive
+p50 / no-cache p50 = 1.00x; 1-file-edit incremental p50 /
+1-file-edit naive p50 = 0.11x (supplementary row).
+
+Engine stats in the file: demands are linear, not O(N^2) -- 0
+demands on the warm round (`computed` = 0) and 301 on the
+1-file-edit round (`computed` = 2, supplementary) at N=100. The
+file documents the previous design as the O(N^2) bug: every
+`check` re-demanded `index`, which re-demanded every `interface`
+(O(N^2) demands, 10,300 at N=100, plus a SHA-256 fingerprint and
+JSON decode per demand), and that shape measured ~15x slower
+than the naive recheck on this corpus. In the current design
+the `index` is built once per corpus revision (demanding only
+changed files' `interface` queries, reusing cached results for
+unchanged files), repeat demands within a round hit a per-round
+memo, and an unchanged, unpoisoned revision is served with zero
+engine demands, as the file's caveat describes.
+
+**Check current status by running the tests.** The table above
+transcribes `INCREMENTAL-RESULTS.md` as generated
+(2026-12-11T07:01:54Z); check `src/incremental`'s current status
+by running its tests from the repo root (command per
+`../src/incremental/README.md`):
+
+```sh
+PYTHONPATH=src python3 -m unittest discover -s src/incremental/tests -v
+```
+
 ## Caveats
 
 Consolidated from the "Caveats" section of each file -- those
@@ -180,6 +289,21 @@ sections are authoritative; this is a summary.
   full LLVM+link; warm caches (PERF-COMP is warm-start wall, not
   cold-cache); Rust has no in-process row. Startup floors are
   references only -- never subtracted.
+- **Scaling covers one workload shape** (`SCALING-RESULTS.md`):
+  many independent, identical-shape i64 functions; in-process and
+  subprocess-wall rows are kept separate; the Rust row's wall
+  includes printing the entire CST (stdout to `/dev/null` during
+  timing), so it is not pure parse time. Its ratios are
+  descriptive medians of that run only.
+- **Incremental file documents a previous O(N^2) demand shape**
+  (`INCREMENTAL-RESULTS.md`): in-process only (no daemon, watcher
+  or subprocess), "cold" means no-cache in a warm process. The
+  previous design (every `check` re-demanding `index`, which
+  re-demanded every `interface`) measured ~15x slower than the
+  naive recheck on this corpus; the file's current engine stats
+  are linear (0 demands warm, 301 on the supplementary 1-file
+  edit). Check `src/incremental`'s current status by running its
+  tests (see section 5).
 - **Single-machine microbenchmarks**: no pinning/governor/
   isolation; treat small differences as noise. All ratios are
   descriptive ratios of this run's medians on this machine.
@@ -228,4 +352,10 @@ Until then the honest summary of this directory is: the oracle
 is ~100-160x slower than CPython (it is an interpreter), the
 naive codegen is 2.56x (fib) and 8.66x (loopsum) slower than
 Rust -O2 per batched workload, and compile walls on trivial
-programs are dominated by toolchain startup on both sides.
+programs are dominated by toolchain startup on both sides. The
+scaling file's ratios (section 4) are descriptive medians for its
+independent-function workload only, and the incremental file
+(section 5) documents a previous O(N^2) demand shape that
+measured ~15x slower than the naive recheck, with linear demands
+in its current engine stats -- check `src/incremental`'s current
+status by running its tests.

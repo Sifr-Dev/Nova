@@ -967,6 +967,12 @@ impl<'a> Lexer<'a> {
         it.next()?;
         it.next()
     }
+    /// Char immediately before `pos`, if any. Used only for hole
+    /// brace-matching: a `b` that continues an identifier is not the
+    /// start of a byte-string token.
+    fn prev_char(&self) -> Option<char> {
+        self.src[..self.pos].chars().next_back()
+    }
     fn bump(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.pos += c.len_utf8();

@@ -39,11 +39,11 @@ from .checker_queries import IncrementalChecker, clean_check, make_corpus
 
 def _phase(engine, sources, label):
     engine.set_sources(sources)
-    before = engine.stats.snapshot()
+    before = engine.engine.stats.snapshot()
     t0 = time.perf_counter()
     results = engine.check_all()
     wall = time.perf_counter() - t0
-    delta = engine.stats.delta(before)
+    delta = engine.engine.stats.delta(before)
     equivalent = results == clean_check(sources)
     return {
         "label": label, "results": results, "delta": delta,
@@ -118,7 +118,10 @@ def run_demo() -> tuple:
     lines.append("")
     lines.append("Reading the counts: `computed` counts query-thunk executions "
                  "(interface/index/check). Cache hits include cheap prologue "
-                 "demands re-resolved inside each check, so hit totals are "
+                 "demands (index, dependency interfaces) re-resolved inside "
+                 "each check; the own interface is reused from the index "
+                 "build when its source text is unchanged since indexing, "
+                 "so it no longer contributes a hit per file. Hit totals are "
                  "demand-shaped, not file-shaped; the computed set is the "
                  "selectivity evidence. Cutoffs count cache hits whose input "
                  "fingerprint held although a dependency recomputed this "
@@ -130,7 +133,7 @@ def run_demo() -> tuple:
             "samples=1 status=UNVERIFIED (single run, uncontrolled machine; "
             "SPEC-0001 publishes no numeric ceiling for PERF-INC)")
     lines.append("")
-    cas = engine.store
+    cas = engine.engine.store
     lines.append(f"CAS at end: blobs={cas.blob_count} index_entries={cas.index_count} "
                  f"poison_entries={cas.poison_count}.")
     lines.append("")

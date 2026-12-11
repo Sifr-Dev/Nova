@@ -35,7 +35,48 @@ fn sp(t: &Token) -> Span {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeArg {
     Type(Box<TypeExpr>),
+    Const {
+        span: Span,
+        text: String,
+    },
+    /// An index term in an indexed square-bracket argument
+    /// (`Array[T, N]`, `Tensor[T, S]`, `Bytes[N]`; GRAMMAR §3.3 indexed
+    /// exception, spec/indexed.md IX-IDX): a Nat literal/binder/`Succ(..)`,
+    /// a Shape (tuple `(2, 3)` / `(N)` / `()`, or bracket list `[2, 3]`),
+    /// or a Bool/enum const (kind checking is semantic, not syntactic).
+    Index(Box<IndexTerm>),
+}
+
+/// One index term (spec/indexed.md IX-IDX). No arithmetic exists in an
+/// index term: `N + 1` does not parse here (write `Succ(N)`); kind
+/// mismatches (`Tensor[T, 3]`, `Array[T, (2, 3)]`) parse and are
+/// diagnosed semantically (NOVA-I001), as are non-const terms.
+#[derive(Debug, Clone, PartialEq)]
+pub enum IndexTerm {
+    /// Integer literal (incl. `-1` spelling), `true`/`false`, or `.Ctor`.
     Const { span: Span, text: String },
+    /// A binder name (`N`, `S`, `B`, ...).
+    Binder { span: Span, tok: Token },
+    /// `Succ(inner)` — the sole Nat successor constructor.
+    Succ {
+        span: Span,
+        kw: Token,
+        inner: Box<IndexTerm>,
+    },
+    /// A Shape: `(...)` tuple (`()`, `(N)`, `(2, 3)`) or `[...]` list
+    /// (`[2, 3]`); the span text preserves which spelling was written.
+    Shape { span: Span, elems: Vec<IndexTerm> },
+}
+
+impl IndexTerm {
+    pub fn span(&self) -> Span {
+        match self {
+            IndexTerm::Const { span, .. }
+            | IndexTerm::Binder { span, .. }
+            | IndexTerm::Succ { span, .. }
+            | IndexTerm::Shape { span, .. } => *span,
+        }
+    }
 }
 
 /// A trait reference (GRAMMAR §3.3): a path type (`Clone`, `Trait<Args>`)
@@ -407,6 +448,14 @@ pub enum Expr {
         base: Box<Expr>,
         index: Box<Expr>,
     },
+    /// Multi-dimensional index `t[i, j, ...]` (spec/indexed.md IX-OPS):
+    /// one bracket pair with more than one index expression. The
+    /// single-index form stays [`Expr::Index`].
+    MultiIndex {
+        span: Span,
+        base: Box<Expr>,
+        indices: Vec<Expr>,
+    },
     Slice {
         span: Span,
         base: Box<Expr>,
@@ -456,6 +505,7 @@ impl Expr {
             | Expr::Call { span, .. }
             | Expr::Field { span, .. }
             | Expr::Index { span, .. }
+            | Expr::MultiIndex { span, .. }
             | Expr::Slice { span, .. }
             | Expr::Cast { span, .. }
             | Expr::Try { span, .. }

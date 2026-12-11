@@ -1,8 +1,11 @@
 //! Lexer for the narrowed S0 subset (see `README.md`).
 //!
 //! Integer literals: decimal / `0x` / `0o` / `0b`, `_` between digits
-//! only, no suffixes; magnitude must fit `<= 2^63` (the `2^63` case is
-//! only meaningful after unary `-`, handled by the parser). String
+//! only, no suffixes; magnitude must fit `<= u64::MAX` (the bare
+//! `2^63` case is only meaningful after unary `-` or in a `u64`
+//! position, and values in `(i64::MAX, u64::MAX]` lex as `u64`
+//! magnitudes that only `u64`-typed positions accept; range checks
+//! happen at the parser/typing sites). String
 //! literals support `\n \r \t \\ \" \0` and `\u{...}` escapes; there
 //! are no interpolation holes in this subset (a `{` in a string is a
 //! literal character). Byte-string literals (`b"..."`, GRAMMAR SS2.3)
@@ -136,7 +139,7 @@ impl Kind {
     }
 }
 
-const MAX_MAGNITUDE: u64 = 9_223_372_036_854_775_808; // 2^63
+const MAX_MAGNITUDE: u64 = u64::MAX;
 
 struct Lexer {
     chars: Vec<char>,
@@ -581,7 +584,7 @@ mod tests {
     fn int_rejections() {
         // `_1` is an identifier, not an int literal; it is rejected
         // downstream as an undeclared variable unless declared.
-        for src in ["1__0", "1_", "123abc", "1.5", "0x", "9223372036854775809"] {
+        for src in ["1__0", "1_", "123abc", "1.5", "0x", "18446744073709551616"] {
             assert!(
                 lex(&format!("fn main() {{ print({src}); }}")).is_err(),
                 "{src}"

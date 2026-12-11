@@ -261,6 +261,119 @@ class TestTypes(unittest.TestCase):
         self.assertIn("ARITY", codes(src))
 
 
+class TestRedeclaredBuiltinErasureNames(unittest.TestCase):
+    """spec/dynamic.md DY-BAN: Any/dynamic/Erased/TypeId are reserved
+    builtin erasure names. Redeclaring one as a user struct/enum/trait
+    is E-DYN002; using dynamic/Any/any as a *type* is E-DYN001. The
+    words as ordinary identifiers (variables) are unaffected."""
+
+    def test_struct_erased_redeclared_is_e_dyn002(self):
+        src = """
+        struct Erased { x: i64 }
+        fn main() {
+            print(1);
+        }
+        """
+        ds = diags(src)
+        self.assertIn("E-DYN002", [d.code for d in ds], ds)
+
+    def test_all_reserved_names_all_decl_kinds(self):
+        for name in ("Any", "dynamic", "Erased", "TypeId"):
+            decls = (
+                f"struct {name} {{ x: i64 }}",
+                f"enum {name} {{ .A }}",
+                f"trait {name} {{ }}",
+            )
+            for decl in decls:
+                src = decl + " fn main() { print(1); }"
+                ds = diags(src)
+                self.assertIn("E-DYN002", [d.code for d in ds], (decl, ds))
+
+    def test_banned_type_position_is_e_dyn001(self):
+        for ty in ("Any", "dynamic", "any"):
+            src = f"fn main() {{ let x: {ty} = 1; }}"
+            ds = diags(src)
+            self.assertEqual([d.code for d in ds], ["E-DYN001"], (ty, ds))
+
+    def test_banned_type_nested_in_generic_is_e_dyn001(self):
+        src = "fn main() { let x: Option<Any> = None; }"
+        self.assertIn("E-DYN001", codes(src))
+
+    def test_builtin_erased_type_position_is_fine(self):
+        src = "fn f(e: Erased) -> i64 !{} { 0 } fn main() -> i64 !{} { 0 }"
+        self.assertEqual(diags(src), [])
+
+    def test_words_as_variable_names_are_fine(self):
+        src = """
+        fn main() {
+            let Any: i64 = 1;
+            let dynamic: i64 = 2;
+            let Erased: i64 = 3;
+            print(Any + dynamic + Erased);
+        }
+        """
+        self.assertEqual(diags(src), [])
+
+
+class TestBytesNotDisplay(unittest.TestCase):
+    """spec/text.md TX-DISP: Bytes (and &Bytes) have no Display, so a
+    Bytes value in an interpolation hole or as a direct print argument
+    is TX-DISP. Bytes-derived scalars (len, elements) are fine."""
+
+    def test_interpolated_bytes_rejected(self):
+        src = """
+        fn main() {
+            let b: Bytes = b"hi";
+            print("b={b}");
+        }
+        """
+        ds = diags(src)
+        self.assertIn("TX-DISP", [d.code for d in ds], ds)
+        self.assertTrue(any("Bytes has no Display" in d.message for d in ds), ds)
+
+    def test_printed_bytes_rejected(self):
+        src = 'fn main() { let b: Bytes = b"hi"; print(b); }'
+        self.assertIn("TX-DISP", codes(src))
+
+    def test_printed_ref_bytes_rejected(self):
+        src = 'fn main() { let b: Bytes = b"hi"; print(&b); }'
+        self.assertIn("TX-DISP", codes(src))
+
+    def test_interpolated_ref_bytes_rejected(self):
+        src = 'fn main() { let b: Bytes = b"hi"; print("{&b}"); }'
+        self.assertIn("TX-DISP", codes(src))
+
+    def test_interpolated_bytes_field_rejected(self):
+        src = """
+        struct S { b: Bytes }
+        fn main() {
+            let s = S { b: b"hi" };
+            print("b={s.b}");
+        }
+        """
+        self.assertIn("TX-DISP", codes(src))
+
+    def test_len_of_bytes_interpolated_is_fine(self):
+        src = 'fn main() { let b: Bytes = b"hi"; print("{len(b)}"); }'
+        self.assertEqual(diags(src), [])
+
+    def test_bytes_element_interpolated_is_fine(self):
+        src = 'fn main() { let b: Bytes = b"hi"; print("{b[0]}"); }'
+        self.assertEqual(diags(src), [])
+
+    def test_str_and_int_holes_are_fine(self):
+        src = 'fn main() { let s: Str = "x"; print("{s} {42}"); }'
+        self.assertEqual(diags(src), [])
+
+    def test_doubled_braces_are_literal_not_a_hole(self):
+        src = 'fn main() { let b: Bytes = b"hi"; print("{{b}}"); }'
+        self.assertEqual(diags(src), [])
+
+    def test_unbound_hole_name_is_rejected(self):
+        src = 'fn main() { print("{nope}"); }'
+        self.assertIn("UNKNOWN_NAME", codes(src))
+
+
 class TestShifts(unittest.TestCase):
     """`<<` / `>>`: i64 operands -> i64 (GRAMMAR.md §5); a literal-constant
     bad amount is BAD_SHIFT (skeleton alias for spec NOVA-OP004,
@@ -412,6 +525,18 @@ class TestCli(unittest.TestCase):
         r = self.run_cli(src)
         self.assertEqual(r.returncode, 1)
         self.assertIn("BORROW_CONFLICT", r.stderr)
+
+    def test_cli_redeclared_erased_exit_1(self):
+        src = "struct Erased { x: i64 } fn main() { print(1); }"
+        r = self.run_cli(src)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("E-DYN002", r.stderr)
+
+    def test_cli_bytes_not_display_exit_1(self):
+        src = 'fn main() { let b: Bytes = b"hi"; print("b={b}"); }'
+        r = self.run_cli(src)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("TX-DISP", r.stderr)
 
     def test_cli_missing_semi_exit_2_parse_error(self):
         r = self.run_cli("fn main() -> i64 !{} { let x: i64 = 1 0 }")

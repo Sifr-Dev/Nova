@@ -54,11 +54,20 @@ printed in INCREMENTAL-RESULTS.md. The edit target is ``file050``
 
 What the incremental wall time includes: the ``src/incremental``
 skeleton is a single-threaded, in-memory-CAS query-graph engine.
-Its ``check`` executor re-demands the ``index`` query for every
-file, and the ``index`` executor re-demands every ``interface``
-query, so one ``check_all`` round over N files issues O(N^2) demands
-(10,300 observed for N=100) plus a canonical-input SHA-256
-fingerprint per demand -- all inside the timed ``check_all`` call.
+The ``index`` query is built once per corpus revision -- its
+executor demands only the interfaces of files changed since the
+last indexed revision and reuses cached interface results for the
+rest, and a ``check`` executor likewise reuses the index-cached
+own-interface result for the identical source text instead of
+re-demanding it per file -- repeat demands within a round are
+served from a per-round memo instead of re-running executors, and
+canonical-input SHA-256 fingerprints / decoded CAS values are
+memoized per distinct value (hash/decode once). An unchanged revision is served from the
+checker's revision cache with no engine demands. (This replaced an
+earlier design in which every ``check`` re-demanded ``index``,
+whose executor re-demanded every ``interface``: O(N^2) demands --
+10,300 at N=100 -- plus a fingerprint and a JSON decode per
+demand, ~15x slower than the naive recheck; see git history.)
 ASTs are re-parsed inside compute thunks on cache misses (only
 interfaces/diagnostics are cached). The cache is *not* persisted to
 disk and does not survive the process. Whether that overhead beats
@@ -109,9 +118,7 @@ except Exception as exc:  # recorded in results; checker-again fallback used
     INCREMENTAL_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
 DEFAULT_FILES = 100
-EDIT_TARGET_INDEX_FRACTION = 0.5  # middle file (file050 of 100)
-TIMED_EDIT_CONSTANTS = range(1000, 1000 + 10_000)  # per-sample, offset by s
-WARMUP_EDIT_CONSTANTS = range(9000, 9000 + 100)    # disjoint from timed set
+EDIT_TARGET_INDEX_FRACTION = 0.5  # middle file (file050 of the default 100)
 
 
 # --------------------------------------------------------------------------
@@ -486,13 +493,22 @@ CAVEATS = """\
   the process. On a cache miss the file is re-parsed and re-checked
   inside the compute thunk (only interface descriptors and
   diagnostic lists are cached). Interface granularity is per-file.
-  Timed `check_all` rounds include all engine overhead: every
-  `check` query re-demands the `index` query, whose executor
-  re-demands every `interface` query, so a round over N files
-  issues O(N^2) demands (10,300 observed at N=100) and fingerprints
-  canonical inputs with SHA-256 per demand. For 100 tiny files
-  that fixed overhead can exceed the naive recheck cost even when
-  the cache executes zero checker queries -- see Engine stats.
+  Timed `check_all` rounds include all engine overhead: the
+  `index` query is built once per corpus revision (its executor
+  demands only changed files' `interface` queries and reuses the
+  cached results for unchanged files, and a `check` executor
+  likewise reuses the index-cached own-interface result for the
+  identical source text instead of re-demanding it per file),
+  repeat demands within a round hit a per-round memo, and input
+  fingerprints / decoded CAS values are memoized per distinct
+  value (hash/decode once).
+  An unchanged, unpoisoned revision is served from the checker's
+  revision cache with zero engine demands. (The previous design
+  re-demanded the index -- and through it every interface -- from
+  every `check`: O(N^2) demands, 10,300 at N=100, plus a SHA-256
+  fingerprint and JSON decode per demand; that shape measured
+  ~15x slower than the naive recheck on this corpus. The exact
+  observed counts are in Engine stats.)
 - **Supplementary row disclosure.** The brief asked for three
   scenarios (checker cold; incremental warm; 1-file edit with
   naive recheck-all). The fourth row (1-file edit, incremental
@@ -548,6 +564,10 @@ def rows_table(data: dict) -> list[str]:
     return lines
 
 
+def _fmt_ratio(r: float) -> str:
+    return f"{r:.2f}" if r >= 0.01 else f"{r:.4f}"
+
+
 def ratio_sentence(data: dict) -> list[str]:
     rows = data["rows"]
     lines = []
@@ -555,7 +575,7 @@ def ratio_sentence(data: dict) -> list[str]:
     warm = rows["inc_warm"]["p50_ns"]
     r = warm / cold
     lines.append("")
-    lines.append(f"- Warm-cache p50 / no-cache p50 = {r:.2f}x on this corpus/machine "
+    lines.append(f"- Warm-cache p50 / no-cache p50 = {_fmt_ratio(r)}x on this corpus/machine "
                  "(descriptive median ratio).")
     if data["incremental_available"]:
         if r > 1.02:
@@ -576,13 +596,13 @@ def ratio_sentence(data: dict) -> list[str]:
                          "the difference as noise (see Engine stats for the "
                          "query counts).")
     r2 = rows["naive_edited"]["p50_ns"] / cold
-    lines.append(f"- 1-file-edit naive p50 / no-cache p50 = {r2:.2f}x "
+    lines.append(f"- 1-file-edit naive p50 / no-cache p50 = {_fmt_ratio(r2)}x "
                  "(same total work; one body constant differs -- a ratio near "
                  "1.0 is expected and confirms the edit itself is not timed).")
     if rows["inc_edited"] is not None:
         r3 = rows["inc_edited"]["p50_ns"] / rows["naive_edited"]["p50_ns"]
         lines.append(f"- 1-file-edit incremental p50 / 1-file-edit naive p50 = "
-                     f"{r3:.2f}x (supplementary row; descriptive median ratio).")
+                     f"{_fmt_ratio(r3)}x (supplementary row; descriptive median ratio).")
         if r3 > 1.02:
             lines.append("- After a 1-file edit the incremental `check_all` was "
                          "still slower than the naive recheck-all on this "
@@ -713,16 +733,23 @@ def render_results(data: dict) -> str:
                          f"{p['computed']} | {p['hits']} | {p['poison_hits']} | "
                          f"{p['cutoffs']} |")
         lines.append("")
-        lines.append("- Demands are O(N^2) by construction in this skeleton: "
-                     "each of the N `check` queries demands `index`, whose "
-                     "executor demands all N `interface` queries "
-                     f"({data['warm_delta']['demands'] if data['warm_delta'] else '?'} "
-                     "demands/round observed at N="
-                     f"{data['nfiles']}). `computed` counts only queries whose "
+        lines.append("- Demands are linear, not O(N^2): the `index` is built "
+                     "once per corpus revision, demanding only changed "
+                     "files' `interface` queries (unchanged files reuse "
+                     "cached interface results, and a `check` executor "
+                     "likewise reuses the index-cached own-interface "
+                     "result for the identical source text instead of "
+                     "re-demanding it per file), repeat demands within "
+                     "a round are served from a per-round memo without "
+                     "re-running executors, and input fingerprints / "
+                     "decoded CAS values are memoized per distinct value. "
+                     f"Observed: {data['warm_delta']['demands'] if data['warm_delta'] else '?'} "
+                     "demands on the warm round and "
+                     f"{data['edit_delta']['demands'] if data['edit_delta'] else '?'} "
+                     "on the 1-file-edit round at N="
+                     f"{data['nfiles']}. `computed` counts only queries whose "
                      "compute thunk actually executed -- 0 warm and 2 after a "
-                     "body-only edit -- which is the cache working as designed; "
-                     "the wall time above shows what the surrounding demand/"
-                     "fingerprint machinery costs at this scale.")
+                     "body-only edit -- which is the cache working as designed.")
     else:
         lines.append("Not applicable: `src/incremental` was not importable "
                      f"(`{data['incremental_import_error']}`); the fallback "

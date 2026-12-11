@@ -73,14 +73,14 @@ _ASCII_TOKENS = tuple("abcwxyzABCWXYZ019 \t")
 _LATIN_TOKENS = ("é", "è", "ê", "à", "ü", "ß", "ñ", "λ", "Ω")
 _EMOJI_TOKENS = ("😀", "😂", "🚀", "🎉", "👍", "❤", "❤️")
 _COMBINING_TOKENS = (
-    "́", "̀", "̧", "️",
-    "é", "ä", "ô",
+    "\u0301", "\u0300", "\u0327", "\ufe0f",
+    "e\u0301", "a\u0308", "o\u0302",
 )
 _ZWJ_TOKENS = (
-    "‍",  # ZWJ U+200D alone
-    "👨‍👩‍👧",
-    "🧑‍💻",
-    "🏳️‍🌈",
+    "\u200d",  # ZWJ U+200D alone
+    "👨\u200d👩\u200d👧",
+    "🧑\u200d💻",
+    "🏳\ufe0f\u200d🌈",
 )
 _CJK_TOKENS = ("中", "文", "汉", "字", "日", "本", "語", "あ", "い")
 _MIXED_TOKENS = ("héllo", "café", "中文", "🇺🇸", "日本語")
@@ -96,7 +96,7 @@ _TOKEN_POOL = (
 )
 
 # seed % 6 selects the forced category: ascii, é, emoji, combining, ZWJ, CJK.
-_FORCED_TOKENS = ("a", "é", "😀", "é", "👨‍👩‍👧", "中")
+_FORCED_TOKENS = ("a", "é", "😀", "e\u0301", "👨\u200d👩\u200d👧", "中")
 
 
 def generate_case(seed: int) -> str:
@@ -193,7 +193,7 @@ def _check_string(tc: unittest.TestCase, s: str, label: str) -> Counter:
     probes += [(None, b) for b in indices]
     probes += [(None, None)]
     for a, b in probes:
-        expected = _expected_slice(s, a, b)
+        expected = _expected_slice(s, a, b, encoded, boundaries)
         try:
             got = _call_slice(s, a, b)
         except Exception as exc:  # noqa: BLE001 - any non-Trap escape is a bug
@@ -255,7 +255,7 @@ def _categories(s: str) -> set[str]:
         cats.add("emoji")
     if _has_combining(s):
         cats.add("combining")
-    if "‍" in s:  # ZWJ U+200D
+    if "\u200d" in s:  # ZWJ U+200D
         cats.add("zwj")
     if _has_cjk(s):
         cats.add("cjk")
@@ -269,7 +269,8 @@ class TestTextBoundariesFuzz(unittest.TestCase):
         second_pass = [generate_case(SEED_BASE + i) for i in range(NUM_CASES)]
         self.assertEqual(first_pass, second_pass)
         self.assertEqual(len(first_pass), NUM_CASES)
-        # Genuinely varied (empty forced cases collapse, hence < NUM_CASES).
+        # Genuinely varied (30 empty forced cases collapse to one string,
+        # so the maximum possible distinct count here is 571).
         self.assertGreater(len(set(first_pass)), 500, len(set(first_pass)))
 
     def test_seeded_fuzz_byte_len_scalars_slice_iff(self):
@@ -286,8 +287,11 @@ class TestTextBoundariesFuzz(unittest.TestCase):
             with self.subTest(seed=seed):
                 counts = _check_string(self, s, label=f"seed={seed}")
                 outcomes.update(counts)
-                slice_probes += sum(
-                    v for k, v in counts.items() if k != "open_ended")
+                # Every probe lands in exactly one of these three buckets
+                # (ok_empty/open_ended are overlapping sub-counts).
+                slice_probes += (
+                    counts["ok"] + counts["trap:slice-boundary"]
+                    + counts["trap:index-out-of-bounds"])
                 for cat in _categories(s):
                     categories[cat] += 1
         elapsed = time.monotonic() - start
@@ -317,11 +321,11 @@ class TestTextBoundariesFuzz(unittest.TestCase):
             "a",
             "héllo😀",
             "é",
-            "é",
+            "e\u0301",
             "中文a😀",
-            "👨‍👩‍👧",
+            "👨\u200d👩\u200d👧",
             "🇺🇸",
-            "áb",
+            "a\u0301b",
         ]
         for s in fixed:
             with self.subTest(s=ascii(s)):
@@ -335,14 +339,13 @@ class TestGraphemeNotCore(unittest.TestCase):
     form a single grapheme cluster still count as many scalars/bytes.
     """
 
-    # (string, scalar count, byte count) -- one grapheme cluster each,
-    # except precomposed é which is one scalar and one grapheme.
+    # (string, scalar count, byte count) -- each forms one grapheme cluster.
     _CLUSTERS = (
-        ("é", 2, 3),          # e + combining acute U+0301
-        ("ä́", 3, 5),          # a + two combining marks
-        ("👨‍👩‍👧", 5, 18),                # ZWJ emoji sequence
-        ("🧑‍💻", 3, 11),                # ZWJ emoji sequence
-        ("🏳️‍🌈", 4, 14),                # flag + VS16 + ZWJ + rainbow
+        ("e\u0301", 2, 3),          # e + combining acute U+0301
+        ("a\u0308\u0301", 3, 5),          # a + two combining marks
+        ("👨\u200d👩\u200d👧", 5, 18),                # ZWJ emoji sequence
+        ("🧑\u200d💻", 3, 11),                # ZWJ emoji sequence
+        ("🏳\ufe0f\u200d🌈", 4, 14),                # flag + VS16 + ZWJ + rainbow
         ("🇺🇸", 2, 8),                 # regional-indicator pair
         ("👍🏽", 2, 8),                 # emoji + skin-tone modifier
     )
@@ -363,11 +366,11 @@ class TestGraphemeNotCore(unittest.TestCase):
 
     def test_precomposed_vs_combining_no_normalization_in_core(self):
         precomposed = "é"          # U+00E9: 1 scalar, 2 bytes
-        combining = "é"          # e + U+0301: 2 scalars, 3 bytes
+        combining = "e\u0301"          # e + U+0301: 2 scalars, 3 bytes
         self.assertEqual((char_len(precomposed), byte_len(precomposed)), (1, 2))
         self.assertEqual((char_len(combining), byte_len(combining)), (2, 3))
         self.assertNotEqual(chars(precomposed), chars(combining))
-        self.assertEqual(chars(combining), ["e", "́"])
+        self.assertEqual(chars(combining), ["e", "\u0301"])
 
     def test_grapheme_absent_from_core_surface(self):
         # Core = oracle package exports + interpreter builtins. Grapheme

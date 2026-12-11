@@ -33,6 +33,10 @@ use crate::{parse_error, CompileError, Result};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     I64,
+    /// Integer widths other than `i64`: `i8`/`i16`/`i32` (signed)
+    /// and `u8`/`u16`/`u32`/`u64` (unsigned). Width 64 signed is
+    /// represented by `Ty::I64`, not by `Int { signed: true, .. }`.
+    Int { signed: bool, width: u8 },
     Bool,
     Unit,
     /// `str` (also spelled `String` in this narrowed subset; both
@@ -55,6 +59,9 @@ impl Ty {
     pub fn name(&self) -> String {
         match self {
             Ty::I64 => "i64".to_string(),
+            Ty::Int { signed, width } => {
+                format!("{}{width}", if *signed { "i" } else { "u" })
+            }
             Ty::Bool => "Bool".to_string(),
             Ty::Unit => "()".to_string(),
             Ty::Str => "str".to_string(),
@@ -222,6 +229,10 @@ pub enum Else {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Int(i64),
+    /// Integer literal in `(i64::MAX, u64::MAX]`; only valid where
+    /// the expected/result type is `u64` (typing sites reject it
+    /// elsewhere).
+    UInt(u64),
     Bool(bool),
     Unit,
     /// `fail e`
@@ -606,6 +617,13 @@ impl Parser {
         }
         Ok(match name.as_str() {
             "i64" => Ty::I64,
+            "i8" => Ty::Int { signed: true, width: 8 },
+            "i16" => Ty::Int { signed: true, width: 16 },
+            "i32" => Ty::Int { signed: true, width: 32 },
+            "u8" => Ty::Int { signed: false, width: 8 },
+            "u16" => Ty::Int { signed: false, width: 16 },
+            "u32" => Ty::Int { signed: false, width: 32 },
+            "u64" => Ty::Int { signed: false, width: 64 },
             "Bool" | "bool" => Ty::Bool,
             "Unit" => Ty::Unit,
             "str" | "String" => Ty::Str,
@@ -859,6 +877,16 @@ impl Parser {
             // the bare magnitude 2^63 is rejected in primary.
             if let Kind::Int(mag) = self.peek().clone() {
                 self.pos += 1;
+                if mag > 9_223_372_036_854_775_808 {
+                    // Magnitude fits `u64` but not `-i64::MIN..=0`:
+                    // keep it a runtime unary negation of a `u64`
+                    // literal (traps for unsigned operands unless
+                    // the operand is 0).
+                    return Ok(Expr::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(Expr::UInt(mag)),
+                    });
+                }
                 let v = -(mag as i128);
                 if v < i64::MIN as i128 {
                     return Err(self.err("integer literal out of range"));
@@ -943,10 +971,12 @@ impl Parser {
         match self.peek().clone() {
             Kind::Int(mag) => {
                 self.pos += 1;
-                if mag > i64::MAX as u64 {
+                if mag == 9_223_372_036_854_775_808 {
                     Err(self.err(
                         "integer literal out of range (9223372036854775808 is only allowed as `-9223372036854775808`)",
                     ))
+                } else if mag > i64::MAX as u64 {
+                    Ok(Expr::UInt(mag))
                 } else {
                     Ok(Expr::Int(mag as i64))
                 }

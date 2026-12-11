@@ -12,7 +12,6 @@ Run from <Nova>/:
     python3 -m unittest discover -s src/mir/tests -v
     python3 -m unittest tests.test_mir -v      (shim, same tests)
 """
-import copy
 import sys
 import unittest
 from pathlib import Path
@@ -508,8 +507,10 @@ class TestEquivalence(unittest.TestCase):
 
 class TestInterpreter(unittest.TestCase):
     def test_phi_assignment_is_simultaneous(self):
-        # Loop swapping x/y twice returns x to its start (1) only if
-        # phis read the pre-phi frame; sequential assignment gives 2.
+        # Loop swapping x/y (%3/%4) twice returns x to its start (1)
+        # only if phis read the pre-phi frame; sequential assignment
+        # in phi order would give 2.  %5/%6/%8 are the i-counter
+        # (i+1 reuses the const %0 == 1 defined in bb0).
         fn = M.Function(
             name="swap", param_names=[], params=[], ret="i64",
             effects=frozenset(),
@@ -521,11 +522,11 @@ class TestInterpreter(unittest.TestCase):
                     M.Const(result="%7", value=2),
                 ], terminator=M.Br(target=1)),
                 M.Block(id=1, instrs=[
-                    M.Phi(result="%3", inputs=[(0, "%0"), (2, "%5")]),
+                    M.Phi(result="%3", inputs=[(0, "%0"), (2, "%4")]),
                     M.Phi(result="%4", inputs=[(0, "%1"), (2, "%3")]),
                     M.Phi(result="%5", inputs=[(0, "%2"), (2, "%6")]),
                     M.BinOp(result="%8", op="<", lhs="%5", rhs="%7"),
-                    M.BinOp(result="%6", op="+", lhs="%5", rhs="%7",
+                    M.BinOp(result="%6", op="+", lhs="%5", rhs="%0",
                             checked=True),
                 ], terminator=M.CondBr(cond="%8", then_bb=2, else_bb=3)),
                 M.Block(id=2, instrs=[], terminator=M.Br(target=1)),
@@ -533,15 +534,7 @@ class TestInterpreter(unittest.TestCase):
             ], entry=0)
         mod = M.Module(name="t", functions=[fn])
         verify_module(mod)
-        # NOTE: %6 = i + 2 would step by 2; use latch value directly
-        # in a fresh build instead (see below) to keep the intent.
-        fn2 = copy.deepcopy(fn)
-        # latch computes i+1: reuse %0 (=1) as the increment const.
-        fn2.blocks[1].instrs[4] = M.BinOp(result="%6", op="+", lhs="%5",
-                                          rhs="%0", checked=True)
-        mod2 = M.Module(name="t", functions=[fn2])
-        verify_module(mod2)
-        self.assertEqual(run_function(mod2, "swap").value, 1)
+        self.assertEqual(run_function(mod, "swap").value, 1)
 
     def test_step_limit_traps_instead_of_hanging(self):
         mod = lower("fn f() -> i64 !{} { while true { } 1 }")

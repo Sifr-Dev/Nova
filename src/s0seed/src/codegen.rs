@@ -93,6 +93,13 @@ const ALLOWED_EFFECTS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TyKind {
     I64,
+    /// Integer widths other than `i64` (`i8`/`i16`/`i32` signed,
+    /// `u8`/`u16`/`u32`/`u64` unsigned). Invariant: such a value in
+    /// any 8-byte slot/register/element/field is stored
+    /// canonicalised — sign-extended from bit `width-1` (signed) or
+    /// zero-extended from bit `width-1` (unsigned) — so the slot
+    /// ABI and Array/struct/enum layouts are width-independent.
+    Int { signed: bool, width: u8 },
     Bool,
     Unit,
     Str,
@@ -252,7 +259,7 @@ fn build_enum_registry(
                             t,
                             struct_names,
                             enum_names,
-                            &format!("payload of variant `.{} ` of enum `{}`", v.name, e.name),
+                            &format!("payload of variant `.{}` of enum `{}`", v.name, e.name),
                         )?);
                     }
                     PayloadKind::Tuple(out_tys)
@@ -262,7 +269,7 @@ fn build_enum_registry(
                     for (fname, fty) in fields {
                         if out_fields.iter().any(|(n, _)| n == fname) {
                             return Err(codegen_error(format!(
-                                "duplicate field `{fname}` in struct variant `.{} ` of enum `{}`",
+                                "duplicate field `{fname}` in struct variant `.{}` of enum `{}`",
                                 v.name, e.name
                             )));
                         }
@@ -273,7 +280,7 @@ fn build_enum_registry(
                                 struct_names,
                                 enum_names,
                                 &format!(
-                                    "field `{fname}` of struct variant `.{} ` of enum `{}`",
+                                    "field `{fname}` of struct variant `.{}` of enum `{}`",
                                     v.name, e.name
                                 ),
                             )?,
@@ -354,6 +361,15 @@ fn ret_ty_kind(
             &format!("return type of fn `{fn_name}`()"),
         ),
     }
+}
+
+/// A pattern-test value source: a local slot, or a payload/field
+/// slot of a record value loaded from another source. Pure loads
+/// (no side effects), so re-evaluating a source is safe.
+#[derive(Debug, Clone)]
+enum PatSrc {
+    Slot(i32),
+    Field(Box<PatSrc>, i32),
 }
 
 #[derive(Debug, Clone)]
@@ -1130,8 +1146,8 @@ impl<'a> Compiler<'a> {
                     Some(exp) => {
                         let mut a = exp.clone();
                         let mut b = binds.clone();
-                        a.sort();
-                        b.sort();
+                        a.sort_by(|x, y| x.0.cmp(&y.0));
+                        b.sort_by(|x, y| x.0.cmp(&y.0));
                         if a != b {
                             return Err(codegen_error(
                                 "match arm alternatives must bind the same names with the same types in the S0 subset",
@@ -2086,6 +2102,278 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    fn gen_ctor(&mut self, ctx: &mut FnCtx, name: &str, args: &CtorArgs) -> Result<()> {
+        // `infer` validates payload types/shapes for user variants.
+        let _ = self.infer(ctx, &Expr::Ctor {
+            name: name.to_string(),
+            args: args.clone(),
+        })?;
+        let (_, variant, max_payload, _) = self.resolve_ctor(name, args)?;
+        let exprs: Vec<&Expr> = match args {
+            CtorArgs::Unit => Vec::new(),
+            CtorArgs::Tuple(a) => a.iter().collect(),
+            CtorArgs::Struct(fields) => fields.iter().map(|(_, e)| e).collect(),
+        };
+        for e in &exprs {
+            self.gen_expr(ctx, e)?;
+            self.asm.push_r64(RAX);
+        }
+        let offsets: Vec<i32> = match args {
+            CtorArgs::Unit => Vec::new(),
+            CtorArgs::Tuple(_) => (0..exprs.len()).map(|i| 8 + 8 * i as i32).collect(),
+            CtorArgs::Struct(fields) => {
+                let mut offs = Vec::new();
+                for (fname, _) in fields {
+                    let idx = variant
+                        .fields
+                        .iter()
+                        .position(|(n, _)| n.as_deref() == Some(fname.as_str()))
+                        .ok_or_else(|| {
+                            codegen_error(format!(
+                                "constructor `.{name}` has no field `{fname}`"
+                            ))
+                        })?;
+                    offs.push(8 + 8 * idx as i32);
+                }
+                offs
+            }
+        };
+        self.emit_enum_record(variant.tag, max_payload, &offsets);
+        Ok(())
+    }
+
+    fn gen_fail(&mut self, ctx: &mut FnCtx, inner: &Expr) -> Result<()> {
+        // Validate via infer (Result-returning fn, err type match).
+        let _ = self.infer(ctx, &Expr::Fail(Box::new(inner.clone())))?;
+        self.gen_expr(ctx, inner)?;
+        self.asm.push_r64(RAX); // error value
+        self.emit_enum_record(1, 1, &[8]); // Err(e)
+        let ret = ctx.ret_label.clone();
+        self.asm.jmp(&ret);
+        Ok(())
+    }
+
+    fn gen_try(&mut self, ctx: &mut FnCtx, inner: &Expr) -> Result<()> {
+        let _ = self.infer(ctx, &Expr::Try(Box::new(inner.clone())))?;
+        self.gen_expr(ctx, inner)?;
+        self.asm.mov_r64_load(RCX, RAX, 0); // tag
+        self.asm.cmp_r64_imm(RCX, 1);
+        let ret = ctx.ret_label.clone();
+        // Err: RAX still points at the (identical-layout) Err record;
+        // returning it directly implements identity-From propagation.
+        // Unbalanced expression temporaries are discarded by `leave`.
+        self.asm.jcc(CC_E, &ret);
+        self.asm.cmp_r64_imm(RCX, 0);
+        self.asm.jcc(CC_NE, TRAP_LABEL);
+        self.asm.mov_r64_load(RAX, RAX, 8); // Ok payload
+        Ok(())
+    }
+
+    fn gen_match(
+        &mut self,
+        ctx: &mut FnCtx,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+    ) -> Result<()> {
+        let sty = self.infer(ctx, scrutinee)?;
+        self.validate_match(&sty, arms)?;
+        let _ = self.infer_match(ctx, &sty, arms)?;
+        // Scrutinee evaluated once into a dedicated temp slot.
+        ctx.next_slot += 8;
+        let scr_slot = ctx.next_slot;
+        self.gen_expr(ctx, scrutinee)?;
+        self.asm.mov_r64_store(RBP, -scr_slot, RAX);
+        let l_end = self.new_label("__s0_L");
+        for arm in arms {
+            let mut binds: Vec<(String, TyKind)> = Vec::new();
+            self.collect_pattern_bindings(&sty, &arm.alternatives[0], &mut binds)?;
+            let mut slot_map: Vec<(String, i32, TyKind)> = Vec::new();
+            for (bname, bty) in &binds {
+                ctx.next_slot += 8;
+                slot_map.push((bname.clone(), ctx.next_slot, bty.clone()));
+            }
+            let l_next = self.new_label("__s0_L");
+            let l_win = self.new_label("__s0_L");
+            for alt in &arm.alternatives {
+                let l_fail = self.new_label("__s0_L");
+                self.gen_pat_test(ctx, &PatSrc::Slot(scr_slot), &sty, alt, &slot_map, &l_fail)?;
+                self.asm.jmp(&l_win);
+                self.asm.label(&l_fail);
+            }
+            self.asm.jmp(&l_next);
+            self.asm.label(&l_win);
+            let saved = ctx.vars.len();
+            for (bname, bslot, bty) in &slot_map {
+                ctx.vars.push((
+                    bname.clone(),
+                    VarInfo {
+                        slot: *bslot,
+                        ty: bty.clone(),
+                        mutable: false,
+                    },
+                ));
+            }
+            let mut gen_result = || -> Result<()> {
+                if let Some(guard) = &arm.guard {
+                    let gt = self.infer(ctx, guard)?;
+                    if gt != TyKind::Bool {
+                        return Err(codegen_error(format!(
+                            "match guard must be Bool in the S0 subset, got `{}`",
+                            vty_name(&gt)
+                        )));
+                    }
+                    self.gen_expr(ctx, guard)?;
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_E, &l_next);
+                }
+                if let Expr::Call { name, args } = arm.result.as_ref() {
+                    if name == "print" {
+                        self.gen_print(ctx, args)?;
+                        self.asm.mov_r64_imm(RAX, 0);
+                        return Ok(());
+                    }
+                }
+                self.gen_expr(ctx, &arm.result)
+            };
+            let r = gen_result();
+            ctx.vars.truncate(saved);
+            r?;
+            self.asm.jmp(&l_end);
+            self.asm.label(&l_next);
+        }
+        // Statically exhaustive (validated above); defensive trap.
+        self.asm.jmp(TRAP_LABEL);
+        self.asm.label(&l_end);
+        Ok(())
+    }
+
+    fn load_pat_src(&mut self, src: &PatSrc, dst: u8) {
+        match src {
+            PatSrc::Slot(slot) => {
+                self.asm.mov_r64_load(dst, RBP, -*slot);
+            }
+            PatSrc::Field(base, off) => {
+                self.load_pat_src(base, dst);
+                self.asm.mov_r64_load(dst, dst, *off);
+            }
+        }
+    }
+
+    fn gen_pat_test(
+        &mut self,
+        ctx: &mut FnCtx,
+        src: &PatSrc,
+        ty: &TyKind,
+        pat: &Pattern,
+        slots: &[(String, i32, TyKind)],
+        fail: &str,
+    ) -> Result<()> {
+        match pat {
+            Pattern::Wildcard | Pattern::Unit => Ok(()),
+            Pattern::Bind(name) => {
+                let slot = slots
+                    .iter()
+                    .find(|(n, _, _)| n == name)
+                    .map(|(_, s, _)| *s)
+                    .ok_or_else(|| {
+                        codegen_error(format!("internal: pattern binding `{name}` has no slot"))
+                    })?;
+                self.load_pat_src(src, RAX);
+                self.asm.mov_r64_store(RBP, -slot, RAX);
+                Ok(())
+            }
+            Pattern::At { name, sub } => {
+                self.gen_pat_test(
+                    ctx,
+                    src,
+                    ty,
+                    &Pattern::Bind(name.clone()),
+                    slots,
+                    fail,
+                )?;
+                self.gen_pat_test(ctx, src, ty, sub, slots, fail)
+            }
+            Pattern::Int(v) => {
+                self.load_pat_src(src, RAX);
+                self.asm.cmp_r64_imm(RAX, *v);
+                self.asm.jcc(CC_NE, fail);
+                Ok(())
+            }
+            Pattern::Bool(b) => {
+                self.load_pat_src(src, RAX);
+                self.asm.cmp_r64_imm(RAX, if *b { 1 } else { 0 });
+                self.asm.jcc(CC_NE, fail);
+                Ok(())
+            }
+            Pattern::Str(s) => {
+                self.load_pat_src(src, RAX);
+                self.asm.push_r64(RAX);
+                self.gen_expr(ctx, &Expr::Str(s.clone()))?;
+                self.asm.push_r64(RAX);
+                self.emit_str_eq_on_stack(true);
+                self.asm.test_r64_r64(RAX, RAX);
+                self.asm.jcc(CC_E, fail);
+                Ok(())
+            }
+            Pattern::Or(_) => Err(codegen_error(
+                "nested pattern alternatives (`|` inside a pattern) are outside the S0 subset (arm-level `|` only)",
+            )),
+            Pattern::Ctor { name, args } => {
+                let info = self.enum_info_for_type(ty)?;
+                let v = info.variant(name).cloned().ok_or_else(|| {
+                    codegen_error(format!(
+                        "pattern `.{name}` is not a variant of type `{}`",
+                        info.display
+                    ))
+                })?;
+                self.load_pat_src(src, RAX);
+                self.asm.mov_r64_load(RCX, RAX, 0);
+                self.asm.cmp_r64_imm(RCX, v.tag);
+                self.asm.jcc(CC_NE, fail);
+                match args {
+                    PatternCtorArgs::Unit => Ok(()),
+                    PatternCtorArgs::Tuple(subs) => {
+                        for (i, sub) in subs.iter().enumerate() {
+                            let pty = v.fields[i].1.clone();
+                            let fsrc = PatSrc::Field(Box::new(src.clone()), 8 + 8 * i as i32);
+                            self.gen_pat_test(ctx, &fsrc, &pty, sub, slots, fail)?;
+                        }
+                        Ok(())
+                    }
+                    PatternCtorArgs::Struct { fields, .. } => {
+                        for (idx, (fname, fty)) in v.fields.iter().enumerate() {
+                            let fname = fname.as_ref().unwrap();
+                            if let Some((_, sub)) =
+                                fields.iter().find(|(n, _)| n == fname)
+                            {
+                                let fsrc =
+                                    PatSrc::Field(Box::new(src.clone()), 8 + 8 * idx as i32);
+                                self.gen_pat_test(ctx, &fsrc, fty, sub, slots, fail)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            Pattern::Struct { name, fields, .. } => {
+                let declared = self
+                    .structs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, f)| f.clone())
+                    .ok_or_else(|| codegen_error(format!("unknown struct `{name}`")))?;
+                for (idx, (fname, fty)) in declared.iter().enumerate() {
+                    if let Some((_, sub)) = fields.iter().find(|(n, _)| n == fname) {
+                        let fsrc =
+                            PatSrc::Field(Box::new(src.clone()), 8 * idx as i32);
+                        self.gen_pat_test(ctx, &fsrc, fty, sub, slots, fail)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn gen_binary(&mut self, ctx: &mut FnCtx, op: BinOp, left: &Expr, right: &Expr) -> Result<()> {
         if matches!(op, BinOp::And | BinOp::Or) {
             let l_short = self.new_label("__s0_L");
@@ -2127,11 +2415,11 @@ impl<'a> Compiler<'a> {
                 )),
             };
         }
-        if matches!(lt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)))
-            || matches!(rt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)))
+        if matches!(lt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)))
+            || matches!(rt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)))
         {
             return Err(codegen_error(
-                "binary operator on Array/struct value in the S0 subset (aggregates support only field/index/len and passing)",
+                "binary operator on Array/struct/enum value in the S0 subset (aggregates support only field/index/len and passing; enum equality is outside the subset)",
             ));
         }
         self.gen_expr(ctx, left)?;
@@ -2272,6 +2560,13 @@ impl<'a> Compiler<'a> {
         self.asm.push_r64(RAX);
         self.gen_expr(ctx, right)?;
         self.asm.push_r64(RAX);
+        self.emit_str_eq_on_stack(want_eq);
+        Ok(())
+    }
+
+    /// Stack on entry: [rsp]=right ptr, [+8]=left ptr. Computes the
+    /// equality bool in RAX and pops both operands.
+    fn emit_str_eq_on_stack(&mut self, want_eq: bool) {
         let l_eq = self.new_label("__s0_L");
         let l_mismatch = self.new_label("__s0_L");
         let l_end = self.new_label("__s0_L");
@@ -2305,7 +2600,6 @@ impl<'a> Compiler<'a> {
         self.asm.mov_r64_imm(RAX, if want_eq { 0 } else { 1 });
         self.asm.label(&l_end);
         self.asm.add_r64_imm(RSP, 16);
-        Ok(())
     }
 
     fn gen_call(&mut self, ctx: &mut FnCtx, name: &str, args: &[Expr]) -> Result<()> {
@@ -2386,6 +2680,25 @@ impl<'a> Compiler<'a> {
                 }
                 return self.gen_write_file(ctx, &args[0], &args[1]);
             }
+            "Ok" | "Err" | "Some" => {
+                if args.len() != 1 {
+                    return Err(codegen_error(format!(
+                        "{name} takes 1 argument, got {}",
+                        args.len()
+                    )));
+                }
+                let form = CtorArgs::Tuple(args.to_vec());
+                return self.gen_ctor(ctx, name, &form);
+            }
+            "None" => {
+                if !args.is_empty() {
+                    return Err(codegen_error(format!(
+                        "None takes 0 arguments, got {}",
+                        args.len()
+                    )));
+                }
+                return self.gen_ctor(ctx, "None", &CtorArgs::Unit);
+            }
             _ => {}
         }
         let callee = self
@@ -2407,7 +2720,7 @@ impl<'a> Compiler<'a> {
             }
             if let Ok(at) = self.infer(ctx, arg) {
                 let pt = resolve_ty(&p.ty, &self.struct_names, &self.enum_names, "parameter")?;
-                if at != pt {
+                if !self.type_compatible(&at, &pt, arg) {
                     return Err(codegen_error(format!(
                         "argument to `{}`() parameter `{}` has type `{}` (expected `{}`)",
                         name,
@@ -2557,7 +2870,7 @@ impl<'a> Compiler<'a> {
                 "print argument has unit type in the S0 subset (expected i64/Bool/str)",
             ));
         }
-        if matches!(ty, TyKind::Array(_) | TyKind::Struct(_)) {
+        if matches!(ty, TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)) {
             return Err(codegen_error(format!(
                 "print argument has aggregate type `{}` in the S0 subset (expected i64/Bool/str; print a field/element/len instead)",
                 vty_name(&ty)
@@ -2647,7 +2960,16 @@ impl<'a> Compiler<'a> {
             Expr::Int(_) => Ok(TyKind::I64),
             Expr::Bool(_) => Ok(TyKind::Bool),
             Expr::Str(_) => Ok(TyKind::Str),
-            Expr::Var(name) => Ok(lookup(ctx, name)?.ty.clone()),
+            Expr::Var(name) => match lookup(ctx, name) {
+                Ok(info) => Ok(info.ty.clone()),
+                Err(e) => {
+                    if name == "None" {
+                        Ok(TyKind::Option(Box::new(TyKind::I64)))
+                    } else {
+                        Err(e)
+                    }
+                }
+            },
             Expr::Field { base, name } => {
                 let bt = self.infer(ctx, base)?;
                 let sname = match &bt {
@@ -2713,7 +3035,7 @@ impl<'a> Compiler<'a> {
                         Ok(TyKind::I64)
                     }
                     UnaryOp::Not => {
-                        if matches!(t, TyKind::Str | TyKind::Array(_) | TyKind::Struct(_)) {
+                        if matches!(t, TyKind::Str | TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)) {
                             return Err(codegen_error(format!(
                                 "unary `!` requires an i64/Bool operand in the S0 subset, got `{}`",
                                 vty_name(&t)
@@ -2740,11 +3062,11 @@ impl<'a> Compiler<'a> {
                         )),
                     };
                 }
-                if matches!(lt, TyKind::Array(_) | TyKind::Struct(_))
-                    || matches!(rt, TyKind::Array(_) | TyKind::Struct(_))
+                if matches!(lt, TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _))
+                    || matches!(rt, TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _))
                 {
                     return Err(codegen_error(
-                        "binary operator on Array/struct value in the S0 subset",
+                        "binary operator on Array/struct/enum value in the S0 subset",
                     ));
                 }
                 match op {
@@ -2813,6 +3135,30 @@ impl<'a> Compiler<'a> {
                     }
                     Ok(TyKind::I64)
                 }
+                "Some" => {
+                    if args.len() != 1 {
+                        return Err(codegen_error(format!("Some takes 1 argument, got {}", args.len())));
+                    }
+                    Ok(TyKind::Option(Box::new(self.infer(ctx, &args[0])?)))
+                }
+                "Ok" => {
+                    if args.len() != 1 {
+                        return Err(codegen_error(format!("Ok takes 1 argument, got {}", args.len())));
+                    }
+                    Ok(TyKind::Result(Box::new(self.infer(ctx, &args[0])?), Box::new(TyKind::I64)))
+                }
+                "Err" => {
+                    if args.len() != 1 {
+                        return Err(codegen_error(format!("Err takes 1 argument, got {}", args.len())));
+                    }
+                    Ok(TyKind::Result(Box::new(TyKind::I64), Box::new(self.infer(ctx, &args[0])?)))
+                }
+                "None" => {
+                    if !args.is_empty() {
+                        return Err(codegen_error(format!("None takes 0 arguments, got {}", args.len())));
+                    }
+                    Ok(TyKind::Option(Box::new(TyKind::I64)))
+                }
                 _ => {
                     let callee = self.find_fn(name).ok_or_else(|| {
                         codegen_error(format!("call to undefined fn `{name}`()"))
@@ -2842,7 +3188,199 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expr::Block(b) => self.block_tail_ty(ctx, b),
+            Expr::Unit => Ok(TyKind::Unit),
+            Expr::Fail(inner) => {
+                let (_, err) = match &ctx.ret_ty {
+                    TyKind::Result(ok, err) => ((**ok).clone(), (**err).clone()),
+                    other => {
+                        return Err(codegen_error(format!(
+                            "`fail` outside a Result-returning fn in the S0 subset (fn `{}`() returns `{}`)",
+                            ctx.name,
+                            vty_name(other)
+                        )))
+                    }
+                };
+                let it = self.infer(ctx, inner)?;
+                if !self.type_compatible(&it, &err, inner) {
+                    return Err(codegen_error(format!(
+                        "`fail` value type `{}` does not match fn `{}`() error type `{}`",
+                        vty_name(&it),
+                        ctx.name,
+                        vty_name(&err)
+                    )));
+                }
+                Ok(TyKind::Unit)
+            }
+            Expr::Try(inner) => {
+                let t = self.infer(ctx, inner)?;
+                let (ok, err) = match &t {
+                    TyKind::Result(ok, err) => ((**ok).clone(), (**err).clone()),
+                    TyKind::Option(_) => {
+                        return Err(codegen_error(
+                            "`?` does not apply to Option in the S0 subset (`?` requires a Result value)",
+                        ))
+                    }
+                    other => {
+                        return Err(codegen_error(format!(
+                            "`?` requires a Result value in the S0 subset, got `{}`",
+                            vty_name(other)
+                        )))
+                    }
+                };
+                match &ctx.ret_ty {
+                    TyKind::Result(_, ferr) => {
+                        if (**ferr).clone() != err {
+                            return Err(codegen_error(format!(
+                                "`?` error type `{}` does not match enclosing fn `{}`() error type `{}` (identity From only in the S0 subset)",
+                                vty_name(&err),
+                                ctx.name,
+                                vty_name(ferr)
+                            )));
+                        }
+                    }
+                    other => {
+                        return Err(codegen_error(format!(
+                            "`?` outside a Result-returning fn in the S0 subset (fn `{}`() returns `{}`)",
+                            ctx.name,
+                            vty_name(other)
+                        )))
+                    }
+                }
+                Ok(ok)
+            }
+            Expr::Ctor { name, args } => {
+                let (disp, variant, _, builtin) = self.resolve_ctor(name, args)?;
+                if builtin.is_none() {
+                    match args {
+                        CtorArgs::Tuple(a) => {
+                            for (arg, (_, pty)) in a.iter().zip(variant.fields.iter()) {
+                                let at = self.infer(ctx, arg)?;
+                                if !self.type_compatible(&at, pty, arg) {
+                                    return Err(codegen_error(format!(
+                                        "constructor `.{name}` payload argument has type `{}` (expected `{}`)",
+                                        vty_name(&at),
+                                        vty_name(pty)
+                                    )));
+                                }
+                            }
+                        }
+                        CtorArgs::Struct(fields) => {
+                            for (fname, fexpr) in fields {
+                                let pty = variant
+                                    .fields
+                                    .iter()
+                                    .find(|(n, _)| n.as_deref() == Some(fname.as_str()))
+                                    .map(|(_, t)| t.clone())
+                                    .ok_or_else(|| {
+                                        codegen_error(format!(
+                                            "constructor `.{name}` has no field `{fname}`"
+                                        ))
+                                    })?;
+                                let at = self.infer(ctx, fexpr)?;
+                                if !self.type_compatible(&at, &pty, fexpr) {
+                                    return Err(codegen_error(format!(
+                                        "constructor `.{name}` field `{fname}` has type `{}` (expected `{}`)",
+                                        vty_name(&at),
+                                        vty_name(&pty)
+                                    )));
+                                }
+                            }
+                        }
+                        CtorArgs::Unit => {}
+                    }
+                    Ok(TyKind::Enum(disp))
+                } else {
+                    let arg0 = match args {
+                        CtorArgs::Tuple(a) if a.len() == 1 => &a[0],
+                        _ => {
+                            return Err(codegen_error(format!(
+                                "builtin constructor `.{name}` takes exactly 1 payload argument in the S0 subset"
+                            )))
+                        }
+                    };
+                    match builtin.as_deref() {
+                        Some("Some") => {
+                            let a = self.infer(ctx, arg0)?;
+                            Ok(TyKind::Option(Box::new(a)))
+                        }
+                        Some("Ok") => {
+                            let a = self.infer(ctx, arg0)?;
+                            Ok(TyKind::Result(Box::new(a), Box::new(TyKind::I64)))
+                        }
+                        Some("Err") => {
+                            let a = self.infer(ctx, arg0)?;
+                            Ok(TyKind::Result(Box::new(TyKind::I64), Box::new(a)))
+                        }
+                        _ => Ok(TyKind::Option(Box::new(TyKind::I64))),
+                    }
+                }
+            }
+            Expr::Match { scrutinee, arms } => {
+                let sty = self.infer(ctx, scrutinee)?;
+                self.infer_match(ctx, &sty, arms)
+            }
         }
+    }
+
+    fn infer_match(&self, ctx: &FnCtx, sty: &TyKind, arms: &[MatchArm]) -> Result<TyKind> {
+        self.validate_match(sty, arms)?;
+        let mut result_ty: Option<TyKind> = None;
+        for arm in arms {
+            let mut binds: Vec<(String, TyKind)> = Vec::new();
+            self.collect_pattern_bindings(sty, &arm.alternatives[0], &mut binds)?;
+            let mut sim = FnCtx {
+                name: ctx.name.clone(),
+                vars: ctx.vars.clone(),
+                next_slot: 0,
+                scratch_end: 0,
+                ret_label: ctx.ret_label.clone(),
+                ret_ty: ctx.ret_ty.clone(),
+                loops: Vec::new(),
+            };
+            for (n, t) in binds {
+                sim.vars.push((
+                    n,
+                    VarInfo {
+                        slot: 0,
+                        ty: t,
+                        mutable: false,
+                    },
+                ));
+            }
+            if let Some(guard) = &arm.guard {
+                let gt = self.infer(&sim, guard)?;
+                if gt != TyKind::Bool {
+                    return Err(codegen_error(format!(
+                        "match guard must be Bool in the S0 subset, got `{}`",
+                        vty_name(&gt)
+                    )));
+                }
+            }
+            if self.expr_is_never(&arm.result) {
+                continue;
+            }
+            let rt = if let Expr::Call { name, .. } = arm.result.as_ref() {
+                if name == "print" {
+                    TyKind::Unit
+                } else {
+                    self.infer(&sim, &arm.result)?
+                }
+            } else {
+                self.infer(&sim, &arm.result)?
+            };
+            match &result_ty {
+                None => result_ty = Some(rt),
+                Some(prev) if *prev != rt => {
+                    return Err(codegen_error(format!(
+                        "match arm result types differ in the S0 subset: `{}` vs `{}`",
+                        vty_name(prev),
+                        vty_name(&rt)
+                    )))
+                }
+                _ => {}
+            }
+        }
+        Ok(result_ty.unwrap_or(TyKind::Unit))
     }
 
     fn block_tail_ty(&self, ctx: &FnCtx, block: &Block) -> Result<TyKind> {
@@ -2896,6 +3434,9 @@ fn vty_name(t: &TyKind) -> String {
         TyKind::Str => "str".to_string(),
         TyKind::Array(e) => format!("Array[{}]", vty_name(e)),
         TyKind::Struct(n) => n.clone(),
+        TyKind::Enum(n) => n.clone(),
+        TyKind::Option(e) => format!("Option<{}>", vty_name(e)),
+        TyKind::Result(ok, err) => format!("Result<{}, {}>", vty_name(ok), vty_name(err)),
     }
 }
 

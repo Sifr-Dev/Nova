@@ -18,8 +18,12 @@ Gates:
      /bin/true`` with an *inverted* expectation: ``/bin/true`` is a
      dynamically linked ET_DYN binary, so the Nova direct-ELF profile
      checker must reject it.  The gate passes iff elf_check exits 1
-     (profile violation).  Exit 0 (unexpectedly accepted) or exit 2
-     (I/O error, e.g. /bin/true missing) fails the gate.
+     (profile violation) *and* its output carries the checker's
+     ``FAIL /bin/true`` verdict line with no traceback: exit 1 alone
+     is not evidence of rejection (a crashing checker also exits 1).
+     Exit 0 (unexpectedly accepted), exit 2 (I/O error, e.g.
+     /bin/true missing), and exit 1 without a FAIL verdict all fail
+     the gate.
   4. ``fmt_examples`` -- ``python3 tools/nova_fmt.py --check examples``
      (check only; nothing is rewritten).
   5. ``migrate_lint_conformance`` -- ``python3 tools/migrate_lint.py
@@ -70,13 +74,16 @@ Usage:
                               [--only NAME[,NAME...]]
 
 Exit status: 0 = every selected gate passed or was skipped,
-1 = at least one failed.
+1 = at least one failed, 2 = usage error (e.g. an empty ``--only``
+selection, which must never masquerade as a vacuous pass, or a
+non-positive / non-finite ``--timeout``).
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -227,6 +234,17 @@ def _cargo_precheck(gate: Gate, root: Path) -> GateResult | None:
     """
     assert gate.manifest is not None
     crate_dir = gate.manifest.parent
+    if not crate_dir.is_dir() and os.path.lexists(crate_dir):
+        # Something is there (a regular file, a dangling symlink, ...)
+        # but it is not a crate directory: a broken tree, not an
+        # absent crate, so it must FAIL rather than masquerade as SKIP.
+        detail = (f"crate path {_rel_to_root(crate_dir, root)} exists "
+                  f"but is not a directory")
+        return GateResult(
+            name=gate.name, passed=False, returncode=None,
+            output=f"ci_gates: {gate.name}: FAIL: {detail}\n",
+            duration=0.0, detail=detail, expect_fail=gate.expect_fail,
+        )
     if not crate_dir.is_dir():
         detail = f"skipped: {_rel_to_root(crate_dir, root)} not present"
         return GateResult(
@@ -397,11 +415,21 @@ def run_gate(gate: Gate, root: Path, timeout: float | None) -> GateResult:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         )
         output, rc = proc.stdout or "", proc.returncode
     except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        raw = exc.stdout
+        if isinstance(raw, bytes):
+            out = raw.decode("utf-8", errors="replace")
+        elif isinstance(raw, str):
+            out = raw
+        elif raw is None:
+            out = ""
+        else:
+            out = str(raw)
         return GateResult(
             name=gate.name, passed=False, returncode=None, output=out,
             duration=time.monotonic() - start, expect_fail=gate.expect_fail,
@@ -414,12 +442,39 @@ def run_gate(gate: Gate, root: Path, timeout: float | None) -> GateResult:
             duration=time.monotonic() - start, expect_fail=gate.expect_fail,
             detail=f"could not run: {exc}",
         )
+    except Exception as exc:
+        # Any other runner-side failure (decode error, invalid timeout
+        # value, embedded NUL in an argument, ...) fails this gate
+        # loudly in the table instead of aborting the whole run; the
+        # remaining gates still run and the run still exits nonzero.
+        return GateResult(
+            name=gate.name, passed=False, returncode=None,
+            output=(f"ci_gates: failed to run "
+                    f"{_display_cmd(gate.cmd, root)}: "
+                    f"{type(exc).__name__}: {exc}\n"),
+            duration=time.monotonic() - start, expect_fail=gate.expect_fail,
+            detail=f"could not run: {type(exc).__name__}: {exc}",
+        )
     duration = time.monotonic() - start
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    elif not isinstance(output, str):
+        output = str(output)
     if gate.expect_fail:
-        passed = rc == 1
-        detail = (f"expected exit 1 (rejected {BIN_TRUE}), got {rc}"
-                  if not passed else
-                  f"exit 1 as expected (rejected {BIN_TRUE})")
+        # Exit 1 alone does not prove the checker rejected the binary:
+        # a crashing checker (traceback, exit 1) or a silent exit 1
+        # would otherwise masquerade as a true negative.  Require the
+        # checker's own FAIL verdict line for the target binary.
+        if rc != 1:
+            passed = False
+            detail = f"expected exit 1 (rejected {BIN_TRUE}), got {rc}"
+        elif f"FAIL {BIN_TRUE}" in output and "Traceback" not in output:
+            passed = True
+            detail = f"exit 1 as expected (rejected {BIN_TRUE})"
+        else:
+            passed = False
+            detail = (f"exit 1 but no FAIL verdict for {BIN_TRUE} in "
+                      f"output (checker crash or silent failure)")
     else:
         passed = rc == 0
         detail = f"exit {rc}"

@@ -5,17 +5,21 @@ Structs, enums, leading-dot constructors and `match` are parsed by
 the checker parser itself (``checker.parser`` / ``checker.ast_nodes``:
 ``StructDecl``, ``EnumDecl``, ``StructLit``, ``CtorExpr``,
 ``MatchExpr``, patterns) and reach codegen through the normal
-checker-first route in ``compiler.lower_source``. Only the array /
-for productions above are still outside the checker subset; programs
-using them fail checker parsing and are retried here. This parser
-subclasses the checker parser (inheriting fn/block/statement parsing
-and SV201/SV203 termination) and overrides only ``parse_type``,
-``_parse_block_item``, ``_postfix_tail`` and ``_primary``.
+checker-first route in ``compiler.lower_source``. The checker parser
+now also accepts list literals, single indexing, `for` over an array
+and `Array[T, N]`; ``compiler`` canonicalises those checker nodes to
+the forms below at its validation boundary. Range iterations
+(``for i in lo..hi``) are still outside the checker subset, so
+programs using them fail checker parsing and are retried here. This
+parser subclasses the checker parser (inheriting fn/block/statement
+parsing and SV201/SV203 termination) and overrides only
+``parse_type``, ``_parse_block_item``, ``_postfix_tail`` and
+``_primary``.
 
-New nodes live here (not in ``checker.ast_nodes``) so the checker and
-MIR keep rejecting these programs exactly as before. A range node is
-only meaningful as a `for` iterable; codegen rejects it elsewhere.
-Slices (`xs[1..2]`) are a parse error in this subset.
+The range/`For` nodes below live here (not in
+``checker.ast_nodes``); a range node is only meaningful as a `for`
+iterable, and codegen rejects it elsewhere. Slices (`xs[1..2]`) are
+a parse error in this subset.
 """
 from __future__ import annotations
 

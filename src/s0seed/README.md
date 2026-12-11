@@ -10,7 +10,8 @@ stage; ELF layout and assembler encodings ported from
 frozen subset F0 (structs, enums, `match`, `Result`/`?`, strings,
 collections surface, effects, comptime, …). This crate implements
 the narrowed core below — `i64`/`Bool` functions plus **structs,
-arrays, string values, file write/read intrinsics, and a bump
+enums/`match`, builtin `Result`/`Option` with `?`/`fail`, arrays,
+string values, file write/read intrinsics, and a bump
 allocator** — chosen stepwise so each added feature is exercised
 end-to-end against oracle-pinned or spec-pinned expected output
 (see `tests/e2e.rs` header for which expectations the O0 oracle
@@ -23,19 +24,25 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
 
 ## Included (the whole language of this seed)
 
-- Declarations: `fn name(p: T, ...) [-> T] [!{atoms}] { body }` and
+- Declarations: `fn name(p: T, ...) [-> T] [!{atoms}] { body }`,
   `struct Name { f: T, ... }` (named fields, at least one, no
-  generics). Types `i64`, `Bool` (`bool` also accepted), `()`/unit,
+  generics), and `enum Name { .Ctor[(T, ...)], .Ctor { f: T, ... },
+  .Unit }` (leading-dot variants: tuple payloads, struct payloads,
+  and unit variants; no generic user enums).
+  Types `i64`, `Bool` (`bool` also accepted), `()`/unit (`Unit`
+  also accepted as a type name; `()` literal expression),
   `str` (spelled `str` or `String` — one type in this subset),
   `Array[T]` / `Array[T, N]` (indexed square spelling per GRAMMAR
   §3.3 exception; `N` length is enforced for `let`-bound array
-  literals), and declared struct names. At most 6 parameters (SysV
+  literals), declared struct/enum names, and the builtin angle
+  generics `Result<T, E>` / `Option<T>`. At most 6 parameters (SysV
   registers); recursion and forward references work. Effect atoms
   are parsed and checked against the BOOTSTRAP §3.1 list (`alloc
   panic sync log Suspend IoRead IoWrite FsRead FsWrite FsMetadata`)
   but **not enforced** (no checker yet): declaring `FsWrite` is
   permitted, omitting it does not stop `write_file`.
-- Statements: `let [mut] x [: T] = e;`, assignment and compound
+- Statements: `let [mut] x [: T] = e;`, `fail e;` (only inside a
+  `Result`-returning fn, see below), assignment and compound
   assignment to variables, struct fields (`p.x = e;`, `p.x += e;`)
   and array indices (`a[i] = e;`); `if`/`else` (statement,
   expression, `else if`); `while` with `break`/`continue`;
@@ -62,6 +69,28 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   `str == str` / `str != str` compare contents; other string
   operators are rejected. Indexing a `str` yields its byte value
   (i64 0..=255); strings are immutable (index assignment rejected).
+  Enum values: dotted constructors `.Ctor(args)`, `.Ctor { f: e }`,
+  `.Ctor`, plus the bare builtin spellings `Ok(e)`/`Err(e)`/
+  `Some(e)`/`None`. Postfix `e?` unwraps a `Result<T, E>` value
+  (variable types included): on `Err` it unwinds to the enclosing
+  fn boundary returning that same `Err` record (identity `From`
+  only — the error type must match the enclosing fn's exactly);
+  on `Option`/non-`Result` it is a compile error. `fail e;` /
+  `fail e` arm results likewise build `Err(e)` in a
+  `Result`-returning fn (compile error otherwise).
+  `match scrut { pat [| pat]* [when guard] => result, ... }` as a
+  statement or expression: scrutinee evaluated once; patterns are
+  `_`, bindings, `i64`/`Bool`/`str`/`()` literals, `.Ctor` /
+  `.Ctor(pats)` / `.Ctor { field: pat, .. }` constructor patterns
+  (nested allowed), struct patterns `Name { f: pat, .. }`, and
+  `name @ pat`. Arm-level `|` alternatives only (nested `|` is
+  rejected); all alternatives of an arm must bind the same names
+  with the same types; `when` guards must be `Bool` and a false
+  guard falls through to the next arm. Arm results are
+  expressions, blocks, `print(..)` statements, or `fail e`.
+  **Exhaustiveness is checked statically and non-exhaustive
+  matches are compile errors** (guarded arms never count toward
+  coverage; `i64`/`str` scrutinees need a catch-all).
 - `print(e);` as a statement only: `i64` (decimal + `\n` via a
   runtime itoa), `Bool` (`true`/`false` + `\n`, oracle Display),
   or a `str` value (bytes + `\n`). Printing an `Array`/struct is
@@ -87,6 +116,9 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   the block tail.
 - `fn main()` (no parameters) is the entry point; its return value
   becomes the process exit code (low 8 bits by OS convention).
+  `main` may instead return `Result<i64/Bool/Unit, E>`: `Ok(v)`
+  exits with `v` (unit → 0), `Err(..)` exits 101 (narrowed: the
+  oracle discards main's value, so this is not oracle-pinned).
 
 ## Runtime representation (narrowed — read this before relying on it)
 
@@ -98,8 +130,14 @@ string literals, which point into read-only data:
 - `str`: `[+0]=byte_len, [+8..]=bytes, NUL after` (NUL not counted).
 - `Array[T]`: `[+0]=elem_count, [+8+8*i]=element slot`.
 - `struct`: field `i` at `[+8*i]`, no header.
+- `enum`/`Result`/`Option`: `[+0]=tag (variant index in
+  declaration order), [+8+8*i]=payload slot i` (tuple payloads in
+  order; struct-payload fields in declaration order). Records are
+  sized to the largest variant (minimum one tag slot). Builtin
+  tags: `Result`: `Ok=0`, `Err=1`; `Option`: `Some=0`, `None=1`.
+  Same pointer-aliasing rules as structs.
 
-Assignment/passing of structs, arrays and strings copies the
+Assignment/passing of structs, enums, arrays and strings copies the
 pointer (**aliasing**, not deep value copy); mutation through one
 binding is visible through others. There is no move/drop/`defer`
 discipline and no freeing: the arena only grows, so long-running
@@ -114,14 +152,19 @@ Emitted programs use only BOOT-tier syscalls (BOOTSTRAP §8.1):
 
 Everything in BOOTSTRAP §3.3 plus, within §3.1, everything not
 listed above, e.g.: `use`/`pub`/modules, multiple files,
-`enum`/`match`, `type` aliases, `const` declarations, comptime,
-generics, traits/impls, closures, `Result`/`Ok`/`Err`/`?`/`fail`,
+`type` aliases, `const` declarations, comptime,
+generic user structs/enums/fns (`enum E<T>`, `Wrap<i64>`
+user types), traits/impls, closures,
 `for ... in`, `scope`/`spawn`/`select`/`chan`, `defer`, references
 (`&T`), tuples beyond `()`, integer widths other than `i64`,
 `char` literals, a distinct `Bytes` type, floats, bitwise/shift
 operators, string ordering comparisons, string interpolation
 execution, method calls (`x.len()` — use `len(x)`), labelled
-arguments, `mut` parameters, destructuring `let` patterns.
+arguments, `mut` parameters, destructuring `let` patterns,
+enum/`Result`/`Option` equality or ordering, nested `|`
+alternatives inside patterns, pattern modes (`&`/`move`/`inout`),
+tuple patterns/expressions beyond `()`, redundant-arm analysis,
+and `From` conversions for `?` beyond identity.
 Type checking is minimal (subset validation plus the light
 inference documented in `src/codegen.rs`): conditions are tested
 for non-zero rather than proven `Bool`, effects are
@@ -138,13 +181,13 @@ instead of typed.
 | `pub`/`use`/multi-file, `type` alias, `const`, comptime | Rejected |
 | Non-generic `fn` | Implemented (no `mut`/receiver params, no `comptime`) |
 | `struct` named fields | Implemented (no generics; aliasing records) |
-| `enum` leading-dot variants | Rejected |
+| `enum` leading-dot variants | Implemented narrowed (tuple/struct/unit payloads; no generic user enums; variant names unique at each use site; `Ok`/`Err`/`Some`/`None` reserved for builtins) |
 | Integer widths beyond `i64`; `char` | Rejected |
 | `Bool`, `Unit`, tuples beyond `()` | Bool/Unit implemented; tuples rejected |
 | `str` borrowed view / owned `String`/`Bytes` | One narrowed `str` type (header buffer) |
 | `&T`/`&mut T` references | Rejected |
-| `Result`/`Ok`/`Err`/`?`/`fail` | Rejected |
-| `let` patterns beyond plain identifiers | Rejected (plain idents only) |
+| `Result`/`Ok`/`Err`/`?`/`fail` | Implemented narrowed (identity `From` only; `fail`/`?` rejected outside `Result`-returning fns; builtin `Option`/`Some`/`None` likewise) |
+| `let` patterns beyond plain identifiers | Rejected for `let` (plain idents only); richer patterns exist inside `match` only |
 | Assignment/compound, field/index assignment | Implemented |
 | `if`/`else`, `while`, `return`, `break`, `continue` | Implemented |
 | `for ... in`, `defer` | Rejected |
@@ -152,7 +195,7 @@ instead of typed.
 | Calls, field access, struct literals | Implemented |
 | Index/slice with checked bounds (trap 101) | Implemented (incl. str scalar-boundary check; `..=` rejected) |
 | List literals (u8 byte buffers) | Implemented for homogeneous slots; no distinct `Bytes` |
-| `match` (alternatives/guards/@/fail arms) | Rejected |
+| `match` (alternatives/guards/@/fail arms) | Implemented narrowed (`.Ctor`/literal/bind/`_`/`@`/struct patterns, arm-level `\|` only, `when` guards, `fail` arms; **static exhaustiveness required**, guarded arms do not count) |
 | Effects `!{...}` ⊆ declared | Parsed/validated, **not enforced** |
 | Checked numerics, literal range errors, default `i64` | Implemented (`i64` only) |
 | Concurrency spellings rejected | Implemented (rejected as outside subset) |
@@ -169,7 +212,7 @@ instead of typed.
 | `src/codegen.rs` | naive stack-machine codegen over `[rbp-slot]` locals + arena intrinsics |
 | `src/lib.rs` | `compile_source(&str) -> Result<Vec<u8>, CompileError>` |
 | `src/main.rs` | CLI `s0seed [INPUT.nova\|-] [-o OUTPUT]` (exit 0/2) |
-| `examples/*.nova` | oracle fixtures (`hello`, `fib`) + `structs`/`arrays`/`strings` |
+| `examples/*.nova` | oracle fixtures (`hello`, `fib`) + `structs`/`arrays`/`strings` + `enum_match`/`option_match`/`result` (mirrors of first10 02/09/01) |
 | `tests/e2e.rs` | ELF-header, run-vs-oracle/expected, trap-101, file-IO, rejection tests |
 
 ## Build, test, run
@@ -181,11 +224,16 @@ cargo run -- examples/fib.nova   -o /tmp/fib      # prints "55"
 cargo run -- examples/structs.nova -o /tmp/structs # 3 7 8 34
 cargo run -- examples/arrays.nova  -o /tmp/arrays  # 3 60 139 2 99
 cargo run -- examples/strings.nova -o /tmp/strings # hi hiab 2 true 105 h
+cargo run -- examples/enum_match.nova -o /tmp/enum_match # 12 75 (first10/02)
+cargo run -- examples/result.nova -o /tmp/result # 42 (first10/01)
+cargo run -- examples/option_match.nova -o /tmp/option_match # 42 -1 (first10/09)
 python3 ../../tools/elf_check.py --strict /tmp/fib
 ```
 
 Milestone status: `hello` and `fib` (oracle-pinned), the
-struct/array/string examples, and the checked-arithmetic, bounds,
+struct/array/string examples, the first10 enum/`Option`/`Result`
+programs (oracle-pinned via `examples/first10` 02/09/01 and their
+`.out` files), and the checked-arithmetic, bounds,
 bump-allocation and file-IO cases in `tests/e2e.rs` compile and
 run with matching stdout/exit codes. Differential testing over
 the F0 corpus (BS-G1), effect enforcement, and any fixpoint

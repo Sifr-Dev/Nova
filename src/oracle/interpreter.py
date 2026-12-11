@@ -29,9 +29,12 @@ dropped -- there is no borrow/move checker). Aggregate values are trees:
 they are cloned on binding/assignment/call/return (SM-V2 host pinning),
 equality is structural and type-strict (bool is not int), and there is
 no Display for aggregates (IX-TYPE: Array/Tensor have none either).
-Minimal indexed/sequence support so examples/first10 02/07/08/09 run:
+Minimal indexed/sequence support so examples/first10 runs:
 list literals (flat -> Array, uniform nested -> Tensor), index reads and
-writes, `len`, an oracle-host `Vec` (push/pop/get/len), and
+writes, `len`, `for` over collections/`a..b`/`a..=b` ranges/`chars(s)`
+scalar iteration, string interpolation holes with Display, mutable
+String `push_str`/`push`/`to_owned` place write-back, an oracle-host
+`Vec` (push/pop/get/len), and
 `reshape`/`reshape_checked[Target]` (closed targets only). `fail e;` /
 `fail e` arms and postfix `?` convert at the fn/task boundary to a
 `Result.Err` (identity `From` only -- see README "Non-goals").
@@ -583,6 +586,10 @@ class Interpreter:
     structs: dict = field(default_factory=dict)       # name -> StructDecl
     enums: dict = field(default_factory=dict)         # name -> EnumDecl
     enum_variants: dict = field(default_factory=dict) # variant -> [(enum, EnumVariant)]
+    traits: dict = field(default_factory=dict)        # name -> TraitDecl
+    methods: dict = field(default_factory=dict)       # (type_name, method) -> FnDecl (impls)
+    trait_impls: dict = field(default_factory=dict)   # (trait, type_name) -> ImplDecl
+    assoc_types: dict = field(default_factory=dict)   # type_name -> {assoc names bound}
     world: FakeWorld = field(default_factory=FakeWorld)
     max_steps: int = 1_000_000
     steps: int = 0
@@ -617,6 +624,31 @@ class Interpreter:
                 self.enums[d.name] = d
                 for v in d.variants:
                     self.enum_variants.setdefault(v.name, []).append((d, v))
+            elif isinstance(d, A.TraitDecl):
+                if d.name in self.structs or d.name in self.enums or d.name in self.traits:
+                    raise Trap("duplicate-type", f"type {d.name!r} defined twice")
+                if len({m.name for m in d.methods}) != len(d.methods):
+                    raise Trap("duplicate-method",
+                               f"trait {d.name!r} declares a method twice")
+                self.traits[d.name] = d
+            elif isinstance(d, A.ImplDecl):
+                if d.trait_name is not None:
+                    key = (d.trait_name, d.type_name)
+                    if key in self.trait_impls:
+                        raise Trap("duplicate-impl",
+                                   f"impl {d.trait_name} for {d.type_name} defined twice")
+                    self.trait_impls[key] = d
+                self.assoc_types.setdefault(d.type_name, set()).update(d.assoc_types)
+                # Str/String alias: a string value carries no spelling.
+                type_names = ((d.type_name, "String") if d.type_name == "Str"
+                              else (d.type_name, "Str") if d.type_name == "String"
+                              else (d.type_name,))
+                for m in d.methods:
+                    for tn in type_names:
+                        if (tn, m.name) in self.methods:
+                            raise Trap("duplicate-method",
+                                       f"method {tn}.{m.name} defined twice")
+                        self.methods[(tn, m.name)] = m
             else:
                 raise Trap("internal", f"unknown declaration {type(d).__name__}")
 
@@ -833,6 +865,81 @@ class Interpreter:
             return EnumValue("Result", "Err", (_clone(f.value),))
         finally:
             env.scopes.pop()
+
+    @staticmethod
+    def _method_type_name(v):
+        """Nominal type name keying user-method dispatch (the receiver's
+        concrete type; EnumValue without an inferred enum name has none)."""
+        if isinstance(v, StructValue): return v.type_name
+        if isinstance(v, EnumValue): return v.enum_name
+        if _is_vec_like(v): return "Vec"
+        if _enum_view(v) is not None: return "Option"
+        if isinstance(v, ArrayValue): return "Array"
+        if isinstance(v, TensorValue): return "Tensor"
+        if isinstance(v, TupleValue): return "tuple"
+        if isinstance(v, RangeValue): return "Range"
+        if isinstance(v, HandleValue): return "Handle"
+        if isinstance(v, ChanValue): return "Chan"
+        if _is_bool(v): return "bool"
+        if _is_int(v): return "i64"
+        if type(v) is str: return "String"
+        if v is None: return "Unit"
+        return None
+
+    def _call_method_gen(self, decl: A.FnDecl, receiver, arg_values: list,
+                         env: _Env, setter=None):
+        """Call an impl method. The receiver binds `self` live (not
+        cloned): `&mut self` field writes must land on the caller's place,
+        are gated by the `self` binding's mutability, and every other
+        boundary (args, result) clones as usual. `setter`, for `&mut
+        self` receivers on a place, flushes a whole-`self` reassignment
+        back on normal/return exit (field writes already landed live)."""
+        if decl.body is None:
+            raise Trap("type", f"method {decl.name!r} has no body "
+                               "(trait declaration only)")
+        muts = decl.param_mutable
+        if len(muts) != len(decl.params):
+            muts = [False] * len(decl.params)
+        scope = {}
+        if decl.has_receiver:
+            scope[decl.params[0]] = _Binding(receiver, muts[0])
+            pairs = list(zip(decl.params[1:], arg_values, muts[1:]))
+        else:  # associated fn without a receiver, called on an instance
+            pairs = list(zip(decl.params, arg_values, muts))
+        for p, v, m in pairs:
+            scope[p] = _Binding(_clone(v), m)
+        env.scopes.append(scope)
+        try:
+            try:
+                result = yield from self._exec_block(decl.body, env)
+            except _Return as r:
+                result = r.value
+            except _Fail as f:
+                return EnumValue("Result", "Err", (_clone(f.value),))
+            if setter is not None:
+                setter(scope[decl.params[0]].value)
+            return _clone(result)
+        finally:
+            env.scopes.pop()
+
+    def _display_of(self, v, env: _Env):
+        """Display formatting as used by print/to_string/interpolation:
+        a user `to_display(self) -> Str` method (any trait/inherent impl)
+        wins by name; otherwise the builtin Display (aggregates trap)."""
+        tname = self._method_type_name(v)
+        decl = self.methods.get((tname, "to_display")) if tname else None
+        if decl is not None and decl.has_receiver:
+            muts = decl.param_mutable
+            more = len(decl.params) - 1
+            if more:
+                raise Trap("arity", f"{tname}.to_display takes 0 argument(s), "
+                                    f"declares {more} more")
+            text = yield from self._call_method_gen(decl, v, [], env)
+            if type(text) is not str:
+                raise Trap("type", f"{tname}.to_display must return Str, "
+                                   f"got {_typename(text)}")
+            return text
+        return display(v)
 
     # -- block frames + defers --
     def _exec_block(self, block: A.BlockStmt, env: _Env):
@@ -1248,7 +1355,8 @@ class Interpreter:
                 if isinstance(part, A.StrLit):
                     out.append(part.value)
                 else:
-                    out.append(display((yield from self._eval(part, env))))
+                    out.append((yield from self._display_of(
+                        (yield from self._eval(part, env)), env)))
             return "".join(out)
         if isinstance(expr, A.Range):
             if expr.start is None or expr.end is None:
@@ -1666,7 +1774,7 @@ class Interpreter:
             self._reject_labels(labelled_args, "to_string()")
             if len(args) != 1:
                 raise Trap("arity", f"to_string takes 1 argument, got {len(args)}")
-            return display(args[0])
+            return (yield from self._display_of(args[0], env))
         if name in ("reshape", "reshape_checked"):
             self._reject_labels(labelled_args, f"{name}()")
             if len(args) != 1:
@@ -1676,7 +1784,7 @@ class Interpreter:
         if name == "print":
             if len(args) != 1:
                 raise Trap("arity", f"print takes 1 argument, got {len(args)}")
-            self.world.print(args[0])
+            self.world.print((yield from self._display_of(args[0], env)))
             return None
         if name == "send":
             if len(args) != 2:
@@ -1966,6 +2074,24 @@ class Interpreter:
         if type(obj) is str and expr.name == "chars":
             if args: raise Trap("arity", f"chars takes 0 arguments, got {len(args)}")
             return self._chars_of(obj)
+        # User trait/inherent impl methods, dispatched by the receiver's
+        # nominal type (generic-free: type args/bounds were dropped at
+        # parse time). Type-specific builtins above win on name ties.
+        tname = self._method_type_name(obj)
+        decl = self.methods.get((tname, expr.name)) if tname else None
+        if decl is not None:
+            muts = decl.param_mutable
+            if len(muts) != len(decl.params):
+                muts = [False] * len(decl.params)
+            expected = len(decl.params) - (1 if decl.has_receiver else 0)
+            if len(args) != expected:
+                raise Trap("arity", f"{tname}.{expr.name} takes {expected} "
+                                    f"argument(s), got {len(args)}")
+            recv_mut = bool(decl.has_receiver and muts[0])
+            if recv_mut:
+                self._require_mutable_place(expr.obj, env)
+            return (yield from self._call_method_gen(
+                decl, obj, args, env, setter=_setter if recv_mut else None))
         if expr.name == "len":
             if args: raise Trap("arity", f"len takes 0 arguments, got {len(args)}")
             return self._len_of(obj)
@@ -1974,7 +2100,8 @@ class Interpreter:
             return len(_seq_items(obj)) == 0
         raise Trap("type", f"{_typename(obj)} has no method {expr.name!r} in this subset "
                            "(Handle.join / Chan.send|recv / Vec.push|pop|get / "
-                           "String.push_str|push|to_owned / .len() / .chars() only)")
+                           "String.push_str|push|to_owned / user impl methods / "
+                           ".len() / .chars() only)")
 
 
 def run_source(source: str, world: FakeWorld | None = None,

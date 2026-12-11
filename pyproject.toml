@@ -42,6 +42,7 @@ tools = "tools"
 packages = [
     "checker",
     "codegen",
+    "incremental",
     "mir",
     "nova_conformance",
     "nvif",

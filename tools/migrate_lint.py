@@ -16,9 +16,10 @@ Banned construct         Canonical code          Legacy
 prefix/postfix ``await`` ``NOVA-PARSE007``       ``E2002``
 ``Task[...]``/``Future`` ``NOVA-PARSE008``       ``E2003``
 ``spawn <call>``         ``NOVA-PARSE020``       --
-``try``/``catch``/``throw`` ``NOVA-PARSE017``    --
+``try``/``catch``/``throw``/``raise`` ``NOVA-PARSE017`` --
 ``null`` literal         ``NOVA-FT001`` (*)
 ``effects{...}``         ``NOVA-PARSE018``       --
+coarse atom in ``!{...}`` ``NOVA-EFFECT001``     --
 suffix literals (``255u8``) ``NOVA-LEX004``      --
 ``pub(crate)``           ``NOVA-PARSE010``       --
 =======================  ======================  ==========
@@ -36,9 +37,12 @@ Columns are 1-based Unicode scalar columns; end columns exclusive.
 
 Deliberate heuristics (documented false-positive guards): ``try`` /
 ``catch`` only fire in construct position (``try {``, ``catch (...) {``)
-and ``throw`` only when an operand follows (never an adjacent-paren
-call ``throw(...)``), so these words remain usable as ordinary
-identifiers elsewhere; ``await``
+and ``throw``/``raise`` only when an operand follows (never an
+adjacent-paren call ``throw(...)``/``raise(...)``), so these words
+remain usable as ordinary identifiers elsewhere; coarse effect atoms
+(``io``/``fs``/``net``/``clock``/``env``/``async``/``spawn``) only fire
+in atom position inside a ``!{...}`` effect set, never as ordinary
+identifiers; ``await``
 only fires as a prefix with an operand (or as postfix ``.await``);
 ``spawn`` only fires when not followed by ``{``; ``null`` does not
 fire as a declaration/field name; ``Task``/``Future`` fire only in
@@ -92,8 +96,10 @@ RULE_META: dict[str, tuple[str, str | None]] = {
     "try": ("NOVA-PARSE017", None),
     "catch": ("NOVA-PARSE017", None),
     "throw": ("NOVA-PARSE017", None),
+    "raise": ("NOVA-PARSE017", None),
     "null-literal": ("NOVA-FT001", None),
     "effects-spelling": ("NOVA-PARSE018", None),
+    "coarse-effect-atom": ("NOVA-EFFECT001", None),
     "literal-suffix": ("NOVA-LEX004", None),
     "pub-tiered": ("NOVA-PARSE010", None),
 }
@@ -134,6 +140,21 @@ _SPAWN_RE = re.compile(r"(?<![\w.])spawn\b")
 _TRY_RE = re.compile(r"(?<![\w.])try\s*\{")
 _CATCH_RE = re.compile(r'(?<![\w.])catch\b\s*(?:\([^)]*\)\s*)?\{')
 _THROW_RE = re.compile(r"(?<![\w.])throw\b")
+_RAISE_RE = re.compile(r"(?<![\w.])raise\b")
+
+# Coarse (pre-granular) effect-atom spellings (GRAMMAR §9, DIAGNOSTICS
+# NOVA-EFFECT001): banned in atom position inside ``!{...}`` only; the
+# same words are ordinary identifiers elsewhere.  Values are the
+# granular replacement suggested in the fix text.
+_COARSE_ATOM_FIX: dict[str, str] = {
+    "io": "`IoRead`/`IoWrite`",
+    "fs": "`FsRead`/`FsWrite`/`FsCreate`/`FsDelete`/`FsMetadata`",
+    "net": "`NetConnect`/`NetListen`/`NetSend`/`NetRecv`",
+    "clock": "`ClockRead`",
+    "env": "`EnvRead`/`EnvWrite`",
+    "async": "`Suspend`",
+    "spawn": "`ThreadSpawn`",
+}
 _NULL_RE = re.compile(r"(?<![\w.])null\b")
 _EFFECTS_RE = re.compile(r"(?<![\w.])effects\s*[\{\[]")
 _PUB_RE = re.compile(r"(?<![\w.])pub\s*\(\s*[A-Za-z_][^)]*\)")
@@ -533,6 +554,23 @@ def lint_source(text: str, path: str = "<snippet>") -> list[Diagnostic]:
             "errors are `Result<T,E>` values",
             "return `Err(e)` (or `fail e;`) from a `Result`-returning fn "
             "instead of throwing; propagate with postfix `?`",
+        )
+    for m in _RAISE_RE.finditer(masked):
+        if _word_before(masked, m.start()) in _DECL_WORDS:
+            continue
+        if m.end() < len(text) and text[m.end()] == "(":
+            continue  # adjacent-paren call of an identifier named raise
+        nxt = _next_significant(text, m.end())
+        if nxt >= len(text) or not _is_operand_start(text[nxt]):
+            continue  # identifier use (`let raise`, `raise =`, label, ...)
+        add(
+            m.start(),
+            m.end(),
+            "raise",
+            "`raise` is banned: Nova has no exception constructs; "
+            "errors are `Result<T,E>` values",
+            "return `Err(e)` (or `fail e;`) from a `Result`-returning fn "
+            "instead of raising; propagate with postfix `?`",
         )
 
     # -- null literal (FT001) ------------------------------------------------

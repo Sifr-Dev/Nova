@@ -152,7 +152,7 @@
         },
         {
             "name": "keyword.other.nova",
-            "match": "\\b(?:use|in|when|fail|where|as|mod)\\b"
+            "match": "\\b(?:use|in|when|fail|where|as|mod|comptime|move|inout)\\b"
         },
         {
             "name": "constant.language.nova",
@@ -172,7 +172,7 @@
         },
         {
             "name": "support.type.nova",
-            "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+            "match": "\\b(?!Task\\b|Future\\b)[A-Z][A-Za-z0-9_]*\\b"
         },
         {
             "name": "constant.numeric.hex.nova",

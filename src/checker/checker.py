@@ -83,6 +83,8 @@ class Ty:
             return "Bytes"
         if self.kind == "vec":
             return f"Vec<{self.args[0]}>"
+        if self.kind == "alloc":
+            return str(self.args[0]) if self.args else "alloc"
         if self.kind == "tuple":
             return "(" + ", ".join(str(a) for a in self.args) + ")"
         if self.kind == "named":
@@ -214,6 +216,14 @@ def _capture_ty(pattern: Ty, concrete: Ty, env: dict) -> bool:
 
 _INT_NAMES = {"i8", "i16", "i32", "i64", "i128", "u8", "u16", "u32", "u64", "u128"}
 
+# Reserved builtin erasure names (spec/dynamic.md DY-BAN): a user
+# struct/enum/trait declaration with one of these names is E-DYN002;
+# `dynamic`/`Any` (incl. lowercase `any`) used as a *type* is the banned
+# catch-all E-DYN001. The words as ordinary identifiers (variables,
+# fields) are unaffected.
+_REDECLARED_BUILTIN_TYPES = frozenset({"Any", "dynamic", "Erased", "TypeId"})
+_BANNED_TYPE_NAMES = frozenset({"Any", "any", "dynamic"})
+
 _I64_MIN, _I64_MAX = -(2**63), 2**63 - 1
 
 
@@ -251,6 +261,55 @@ def _const_int_value(node):
             result = a * b
         return result if _I64_MIN <= result <= _I64_MAX else None
     return None
+
+
+def _interpolation_holes(value: str) -> list:
+    """Hole source texts of a string literal (spec/text.md TX-INTERP):
+    `{expr}` at brace depth 0, with `{{`/`}}` literal escapes skipped
+    and nested braces / nested string and char literals respected.
+    Unmatched braces end the scan silently (this subset only checks
+    what holes format)."""
+    holes = []
+    i, n = 0, len(value)
+    while i < n:
+        c = value[i]
+        if c == "{" and i + 1 < n and value[i + 1] == "{":
+            i += 2
+            continue
+        if c == "}" and i + 1 < n and value[i + 1] == "}":
+            i += 2
+            continue
+        if c != "{":
+            i += 1
+            continue
+        depth, j, start = 1, i + 1, i + 1
+        in_str = in_char = False
+        while j < n and depth:
+            ch = value[j]
+            if in_str or in_char:
+                if ch == "\\":
+                    j += 2
+                    continue
+                if in_str and ch == '"':
+                    in_str = False
+                elif in_char and ch == "'":
+                    in_char = False
+            elif ch == '"':
+                in_str = True
+            elif ch == "'":
+                in_char = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if depth:
+            break  # unmatched '{': literal text in this subset
+        holes.append(value[start:j])
+        i = j + 1
+    return holes
 
 
 # ---------------------------------------------------------------- effects
@@ -492,6 +551,15 @@ class Checker:
                     return self._resolve_projection(shorthand_ty, None, name, texpr)
             if name in genv:
                 return genv[name]
+            if name in _BANNED_TYPE_NAMES and len(segments) <= 1:
+                # No `dynamic`/`Any` catch-all type (spec/dynamic.md
+                # DY-BAN, E-DYN001). Module-qualified leaves are a DLOG
+                # question there and keep the UNKNOWN_TYPE path below.
+                self._diag("E-DYN001",
+                           f"banned erasure type {name!r} in type position "
+                           f"(E-DYN001; use Erased, dyn Trait, a generic "
+                           f"parameter, or an enum)", texpr)
+                return UNKNOWN
             # Indexed builtins `Array[T, N]` / `Tensor[T, S]` / `Bytes[N]`
             # (GRAMMAR.md §3.3 square exception; the angle spelling is
             # tolerated too). Legacy mode spellings are diagnosed, not
@@ -622,6 +690,8 @@ class Checker:
     def _head_key(self, ty: Ty) -> str:
         if ty.kind == "ref":
             return self._head_key(ty.args[0])
+        if ty.kind == "alloc":
+            return self._head_key(ty.args[0]) if ty.args else "alloc"
         if ty.kind == "named":
             return ty.name
         if ty.kind == "result":
@@ -641,10 +711,30 @@ class Checker:
         return (isinstance(self_texpr, A.PathType)
                 and (self_texpr.name in self.structs or self_texpr.name in self.enums))
 
+    _BUILTIN_TYPE_NAMES = frozenset(
+        {"Any", "Dynamic", "Erased", "Result", "Option", "Handle", "Chan",
+         "Vec", "Cell", "Bytes", "Array", "Tensor", "AllocError",
+         "ExplicitHeap", "Shared", "Sealed", "SendOwner", "Bool", "bool",
+         "str", "Str", "char", "Unit"} | _INT_NAMES | _FLOAT_NAMES)
+
     def _register_types(self, decls):
         """Pass 0: collect struct/enum/trait shells so field/payload types
         may forward-reference decls written later in the file."""
         for d in decls:
+            if isinstance(d, (A.StructDecl, A.EnumDecl, A.TraitDecl)) \
+                    and (d.name in self._BUILTIN_TYPE_NAMES
+                         or d.name in _REDECLARED_BUILTIN_TYPES):
+                if d.name in _REDECLARED_BUILTIN_TYPES:
+                    # Reserved erasure names (spec/dynamic.md DY-BAN):
+                    # Any/dynamic/Erased/TypeId are E-DYN002.
+                    self._diag("E-DYN002",
+                               f"builtin type name {d.name!r} may not be "
+                               f"redeclared (E-DYN002 / DY-BAN)", d)
+                else:
+                    self._diag("DUPLICATE_DECL",
+                               f"builtin type name {d.name!r} may not be "
+                               f"redeclared (E-DYN002 / DY-BAN)", d)
+                continue
             if isinstance(d, A.StructDecl):
                 if d.name in self.structs:
                     self._diag("DUPLICATE_DECL", f"struct {d.name!r} defined twice", d)
@@ -1267,6 +1357,8 @@ class Checker:
         dereferenced), with generic substitution. None after a diagnostic
         when the field/base is known-bad; UNKNOWN bases stay silent."""
         ty = self._deref_ty(base_ty)
+        while ty.kind == "alloc" and ty.args:
+            ty = self._deref_ty(ty.args[0])
         if ty.kind == "unknown" or ty.kind == "param":
             return UNKNOWN
         if ty.kind == "named" and ty.name in self.structs:
@@ -1597,7 +1689,8 @@ class Checker:
             return Ty("vec", (elem,))
         if is_seq and exp.kind == "bytes":
             return Ty("bytes", (), shape=(len(expr.elems),))
-        kind = exp.kind if is_seq and exp.kind == "array" else "array"
+        # A flat literal against a 1-D Tensor shape stays a tensor.
+        kind = exp.kind if is_seq and exp.kind in ("array", "tensor") else "array"
         return Ty(kind, (elem,), shape=(len(expr.elems),))
 
     def _check_index(self, expr: A.Index, expected=None) -> Ty:
@@ -1700,7 +1793,55 @@ class Checker:
             self._diag("ARITY",
                        f"promote takes 1 argument, got {len(tys)}", expr)
             return _result(UNKNOWN, _named("AllocError"))
-        return _result(tys[0], _named("AllocError"))
+        payload = tys[0].args[0] if tys[0].kind == "alloc" and tys[0].args \
+            else tys[0]
+        return _result(Ty("alloc", (payload,), name=expr.domain),
+                       _named("AllocError"))
+
+    # -- Display (spec/text.md TX-DISP) --
+    def _is_bytes_ty(self, ty: Ty) -> bool:
+        while ty is not None and ty.kind == "ref" and ty.args:
+            ty = ty.args[0]
+        while ty is not None and ty.kind == "alloc" and ty.args:
+            ty = ty.args[0]
+        return ty is not None and ty.kind == "bytes"
+
+    def _diag_no_display(self, node, context: str):
+        self._diag("TX-DISP",
+                   f"Bytes has no Display (TX-DISP: {context} Bytes "
+                   f"requires Display; encode explicitly first)", node)
+
+    def _check_str_interp(self, expr: A.StrLit):
+        """Type-check `{expr}` holes of a string literal and reject
+        Bytes holes (TX-INTERP/TX-DISP). Holes are re-parsed with this
+        package's own parser and checked in the current scope; effects
+        and statement-temporary borrows from hole checking are rolled
+        back (the literal's own type/effects are unchanged in this
+        subset). Holes outside the subset (char literals, slices)
+        fail to re-parse and are skipped, never fatal."""
+        holes = _interpolation_holes(expr.value)
+        if not holes:
+            return
+        from .lexer import ParseError
+        from .parser import Parser
+        for hole in holes:
+            hole = hole.strip()
+            if not hole:
+                continue
+            try:
+                sub = Parser(hole).parse_expr()
+            except ParseError:
+                continue
+            saved_inferred = self._inferred
+            self._inferred = set(saved_inferred)
+            mark = len(self._temps)
+            try:
+                ty = self._check_expr(sub)
+            finally:
+                self._pop_temps(mark)
+                self._inferred = saved_inferred
+            if self._is_bytes_ty(ty):
+                self._diag_no_display(expr, "interpolating")
 
     # -- expressions --
     def _check_expr(self, expr, expected=None) -> Ty:
@@ -1709,6 +1850,7 @@ class Checker:
         if isinstance(expr, A.IntLit):
             return INT
         if isinstance(expr, A.StrLit):
+            self._check_str_interp(expr)
             return STR
         if isinstance(expr, A.BoolLit):
             return BOOL
@@ -2195,6 +2337,55 @@ class Checker:
             if aty.kind == "named" and aty.name == "Sealed":
                 return aty
             return _named("Sealed", (aty,))
+        if name in ("free", "destroy_heap"):
+            if len(pairs) != 1:
+                for _l, a in pairs:
+                    self._check_expr(a)
+                self._diag("ARITY",
+                           f"{name} takes 1 argument, got {len(pairs)}", expr)
+                return _result(UNIT, _named("AllocError"))
+            aty = self._check_expr(pairs[0][1])
+            self._inferred.add("alloc")
+            if name == "free" and aty.kind == "alloc" \
+                    and aty.name in ("ScopeArena", "TaskScope"):
+                self._diag("TYPE_MISMATCH",
+                           f"individual free of a {aty.name} allocation "
+                           f"(arenas are freed wholesale; NOVA-A006)",
+                           expr)
+            elif aty.kind != "alloc" and not (
+                    aty.kind == "named" and aty.name == "ExplicitHeap"):
+                self._diag("TYPE_MISMATCH",
+                           f"{name} requires an alloc[..] heap handle, "
+                           f"got {aty}", expr)
+            return _result(UNIT, _named("AllocError"))
+        if name == "grow":
+            if len(pairs) != 2:
+                for _l, a in pairs:
+                    self._check_expr(a)
+                self._diag("ARITY",
+                           f"grow takes 2 arguments, got {len(pairs)}", expr)
+                return _result(UNIT, _named("AllocError"))
+            aty = self._check_expr(pairs[0][1])
+            nty = self._check_expr(pairs[1][1], INT)
+            if not _unifies(nty, INT):
+                self._diag("TYPE_MISMATCH",
+                           f"grow size must be i64, got {nty}", pairs[1][1])
+            self._inferred.add("alloc")
+            if aty.kind == "named" and aty.name == "Shared":
+                self._diag("TYPE_MISMATCH",
+                           "grow requires a sole local owner, not a "
+                           "Shared handle (quiescence; NOVA-A005)", expr)
+            elif aty.kind == "alloc" and aty.name in ("Shared",
+                                                      "ExplicitHeap") \
+                    and self._spawn_depth > 0:
+                self._diag("TYPE_MISMATCH",
+                           f"grow of a {aty.name} heap inside a spawned "
+                           f"task is not quiescent (NOVA-A005)", expr)
+            elif aty.kind not in ("alloc",) and not (
+                    aty.kind == "named" and aty.name == "ExplicitHeap"):
+                self._diag("TYPE_MISMATCH",
+                           f"grow requires a heap handle, got {aty}", expr)
+            return _result(UNIT, _named("AllocError"))
         if name in ("par_map", "par_reduce"):
             return self._check_par_call(name, expr, pairs)
         if name in ("reshape", "reshape_checked"):
@@ -2276,6 +2467,14 @@ class Checker:
                 # still need arg types checked (inner diagnostics/effects)
                 arg_tys = [self._check_expr(a) for _l, a in pairs]
                 self._inferred |= INHERENT_EFFECTS[name]
+                if name == "print":
+                    # print requires Display (spec/text.md TX-DISP);
+                    # Bytes/[u8] do not implement it. A StrLit argument
+                    # was already hole-checked by _check_expr above, so
+                    # only a direct Bytes value is diagnosed here.
+                    for (_label, anode), aty in zip(pairs, arg_tys):
+                        if self._is_bytes_ty(aty):
+                            self._diag_no_display(anode, "printing")
                 return UNKNOWN if name in ("recv", "send") else UNIT
             builtin_ty = self._builtin_call_ty(name, expr, exp)
             if builtin_ty is not None:

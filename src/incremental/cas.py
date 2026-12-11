@@ -88,9 +88,62 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _freeze(value):
+    """Hashable snapshot of a canonicalizable value, shape-tagged so
+    that ``(1, 2)``, ``[1, 2]`` and ``{1, 2}`` stay distinct (mirroring
+    the tags in :func:`_encode`).  Used as the memo key for
+    :func:`fingerprint`: freezing traverses the value once, after
+    which repeated fingerprints of equal values cost a dict lookup
+    instead of a fresh JSON encode + SHA-256.
+    """
+    if value is None:
+        return ("n", None)
+    if isinstance(value, bool):  # before int: bool is an int subclass
+        return ("b", value)
+    if isinstance(value, (int, str)):
+        return (type(value).__name__, value)
+    if isinstance(value, tuple):
+        return ("t", tuple(_freeze(v) for v in value))
+    if isinstance(value, list):
+        return ("l", tuple(_freeze(v) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return ("s", frozenset(_freeze(v) for v in value))
+    if isinstance(value, dict):
+        out = []
+        for k in value:
+            if not isinstance(k, str):
+                raise TypeError(
+                    f"canonical dict keys must be str, got {type(k).__name__}")
+            out.append((k, _freeze(value[k])))
+        return ("d", frozenset(out))
+    raise TypeError(
+        f"value of type {type(value).__name__} is not canonicalizable "
+        "(allowed: None/bool/int/str/list/tuple/set/frozenset/dict[str, ...])")
+
+
+# Bounded memo: query inputs repeat enormously across demands/rounds
+# (same source texts, same dependency fingerprints), so hashing each
+# distinct value once removes the per-demand SHA-256.  The bound
+# keeps the memo from becoming an unbounded second store.
+_FINGERPRINT_CACHE: dict = {}
+_FINGERPRINT_CACHE_LIMIT = 262144
+
+
 def fingerprint(value) -> str:
-    """SHA-256 of the canonical encoding of `value` (64 hex chars)."""
-    return sha256_hex(canonical_bytes(value))
+    """SHA-256 of the canonical encoding of `value` (64 hex chars).
+
+    Memoized per distinct value (hash once): equal values -- the same
+    source text, the same input dict -- fingerprint from the cache
+    instead of re-encoding and re-hashing on every demand.
+    """
+    key = _freeze(value)
+    digest = _FINGERPRINT_CACHE.get(key)
+    if digest is None:
+        digest = sha256_hex(canonical_bytes(value))
+        if len(_FINGERPRINT_CACHE) >= _FINGERPRINT_CACHE_LIMIT:
+            _FINGERPRINT_CACHE.clear()
+        _FINGERPRINT_CACHE[key] = digest
+    return digest
 
 
 _MISSING = object()
@@ -101,23 +154,41 @@ class ContentAddressedStore:
 
     def __init__(self):
         self._blobs: dict[str, bytes] = {}
+        self._decoded: dict[str, object] = {}
         self._index: dict[str, str] = {}
         self._poison: dict[str, str] = {}
 
     # -- result blobs --
     def put(self, value) -> str:
-        """Store `value`; return its content digest (its fingerprint)."""
-        data = canonical_bytes(value)
-        digest = sha256_hex(data)
-        self._blobs.setdefault(digest, data)
+        """Store `value`; return its content digest (its fingerprint).
+
+        The digest comes from the memoized :func:`fingerprint`, so
+        storing an equal value again costs no re-encode/re-hash.
+        """
+        digest = fingerprint(value)
+        if digest not in self._blobs:
+            self._blobs[digest] = canonical_bytes(value)
+        self._decoded.setdefault(digest, value)
         return digest
 
     def get(self, digest: str):
-        """Decoded value for `digest`, or None if absent."""
+        """Decoded value for `digest`, or None if absent.
+
+        Decoded values are memoized per digest (the JSON decode was
+        the dominant per-demand cost: every repeated demand used to
+        re-decode the whole result).  The returned object is shared
+        between calls -- canonical query values are treated as
+        immutable throughout this package, and callers must not
+        mutate them.
+        """
+        if digest in self._decoded:
+            return self._decoded[digest]
         data = self._blobs.get(digest)
         if data is None:
             return None
-        return canonical_value(data)
+        value = canonical_value(data)
+        self._decoded[digest] = value
+        return value
 
     def has(self, digest: str) -> bool:
         return digest in self._blobs

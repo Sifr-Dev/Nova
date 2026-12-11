@@ -292,6 +292,17 @@ impl Assembler {
         self.code.push(count);
     }
 
+    pub fn sar_r64_imm(&mut self, reg: u8, count: u8) {
+        self.code.push(rex(true, false, reg >= 8));
+        self.code.push(0xC1);
+        self.code.push(modrm(3, 7, reg));
+        self.code.push(count);
+    }
+
+    pub fn and_r64_r64(&mut self, dst: u8, src: u8) {
+        self.alu_r64_r64(0x21, dst, src);
+    }
+
     fn unary_r64(&mut self, ext: u8, reg: u8) {
         self.code.push(rex(true, false, reg >= 8));
         self.code.push(0xF7);

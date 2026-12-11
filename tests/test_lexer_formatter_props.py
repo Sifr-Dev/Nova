@@ -26,10 +26,11 @@ T2 (formatter idempotence):
     formatters are additionally the identity (fixed points).  T2 is
     also checked on all repo ``*.nova`` files, on deterministic
     mutations of the examples, and on synthetic edge inputs.  One
-    documented boundary is pinned explicitly: ``nova_fmt`` strips
-    exactly one leading BOM per pass, so inputs with >= 2 leading
-    BOMs (LEX002-invalid Nova, outside the T2 domain) need multiple
-    passes; the LSP formatter preserves BOMs and stays idempotent.
+    documented boundary is pinned explicitly: both formatters strip
+    exactly one leading BOM per pass (the LSP formatter delegates to
+    ``nova_fmt.format_text``), so inputs with >= 2 leading BOMs
+    (LEX002-invalid Nova, outside the T2 domain) are not idempotent
+    after one pass and need one pass per BOM to converge.
 
 If ``cargo`` is unavailable the Rust tests are skipped (reported as
 skips, never silently passed); everything else is stdlib-only.
@@ -570,20 +571,43 @@ class TestFormatterIdempotence(unittest.TestCase):
     def test_double_bom_boundary_is_outside_t2_domain(self):
         """Documented counterexample, outside the lex-valid domain.
 
-        nova_fmt strips at most one leading BOM per pass
-        (``tools/nova_fmt.py`` ``format_text``), so a doubly-BOM'd
-        input converges only after two passes.  Such input is
-        LEX002-invalid for the Rust lexer (a BOM is trivia only at
-        offset 0; see ``test_synthetic_edges_...``), hence excluded
-        from T2's domain.  The LSP formatter preserves BOMs and is
-        idempotent even on this input.
+        Both formatters strip at most one leading BOM per pass
+        (``tools/nova_fmt.py`` ``format_text``: ``text[1:]`` if it
+        starts with a BOM; ``tools/lsp_server.py`` ``format_text``
+        delegates to ``nova_fmt.format_text``, so it inherits this
+        exactly).  A doubly-BOM'd input therefore converges only
+        after two passes and ``F(F(x)) != F(x)`` for both ``F``.
+        Such input is LEX002-invalid for the Rust lexer (a BOM is
+        trivia only at offset 0; see ``test_synthetic_edges_...``),
+        hence excluded from T2's domain: lex-valid sources with
+        <= 1 leading BOM.  The true boundary is pinned here: a
+        single BOM is stripped in one pass and is idempotent
+        thereafter, while >= 2 BOMs need one pass per BOM (triple
+        BOM included) before reaching the same clean fixed point.
         """
-        text = "\ufeff\ufefffn f() {}\n"
-        once = nova_fmt.format_text(text)
-        self.assertTrue(once.startswith("\ufeff"))
-        self.assertNotEqual(nova_fmt.format_text(once), once)
-        self.assertEqual(lsp.format_text(lsp.format_text(text)),
-                         lsp.format_text(text))
+        clean = "fn f() {}\n"
+        for label, mod in (("nova_fmt", nova_fmt), ("lsp", lsp)):
+            # Inside the domain: <= 1 BOM -> idempotent, BOM gone.
+            single = "\ufeff" + clean
+            self.assertEqual(mod.format_text(single), clean, label)
+            self._assert_idempotent(label, mod, single, "single_bom")
+            # Outside the domain: 2 BOMs -> not idempotent in one
+            # pass, converges after the second pass to a fixed point.
+            text = "\ufeff\ufeff" + clean
+            once = mod.format_text(text)
+            self.assertEqual(once, single, label)
+            self.assertNotEqual(mod.format_text(once), once, label)
+            self.assertEqual(mod.format_text(once), clean, label)
+            self.assertEqual(
+                mod.format_text(mod.format_text(once)), clean, label)
+            # One pass per BOM: a triple BOM needs three passes.
+            triple = "\ufeff" + text
+            self.assertEqual(mod.format_text(triple), text, label)
+            self.assertEqual(
+                mod.format_text(mod.format_text(triple)), single, label)
+            self.assertEqual(
+                mod.format_text(mod.format_text(
+                    mod.format_text(triple))), clean, label)
 
 
 if __name__ == "__main__":

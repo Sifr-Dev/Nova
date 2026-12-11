@@ -438,6 +438,147 @@ fn combined_struct_array_str() {
     );
 }
 
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn first10_enum_option_result_match_oracle() {
+    // Oracle-pinned: examples/first10 02-enum-match -> "12\n75\n",
+    // 09-option-match -> "42\n-1\n", 01-result-propagation -> "42\n"
+    // (verified against `python3 -m oracle` and the `.out` files).
+    // Local copies live in examples/; when the repo's first10 files
+    // are present we also compile those exact sources and compare
+    // stdout byte-for-byte with the pinned `.out` files.
+    for (local, first10, expected) in [
+        ("enum_match.nova", "02-enum-match", b"12\n75\n".as_slice()),
+        (
+            "option_match.nova",
+            "09-option-match",
+            b"42\n-1\n".as_slice(),
+        ),
+        ("result.nova", "01-result-propagation", b"42\n".as_slice()),
+    ] {
+        assert_run(&example(local), expected, 0);
+        let f10 = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/first10")
+            .join(format!("{first10}.nova"));
+        if f10.exists() {
+            assert_eq!(
+                std::fs::read_to_string(&f10).unwrap(),
+                example(local),
+                "local example {local} must mirror first10 {first10}"
+            );
+            let out = std::fs::read(
+                f10.with_extension("out"),
+            )
+            .unwrap();
+            assert_run(&example(local), &out, 0);
+        }
+    }
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn enums_and_match_expected() {
+    // Unit + payload variants, struct variant, nested ctor pattern.
+    assert_run(
+        "enum Cmd { .Inc(i64), .Get } \
+         fn apply(c: Cmd) -> i64 { match c { .Inc(n) => n, .Get => 0 } } \
+         enum E { .Move { dx: i64, dy: i64 }, .Stay } \
+         fn go(e: E) -> i64 { match e { .Move { dx, dy } => dx + dy, .Stay => 0 } } \
+         enum W { .Wrap(Cmd), .Empty } \
+         fn wval(w: W) -> i64 { match w { .Wrap(.Inc(n)) => n, .Wrap(.Get) => -1, .Empty => -2 } } \
+         fn main() { print(apply(.Get)); print(go(.Move { dx: 1, dy: 2 })); \
+         print(apply(.Inc(6))); print(wval(.Wrap(.Inc(9)))); print(wval(.Empty)); }",
+        b"0\n3\n6\n9\n-2\n",
+        0,
+    );
+    // `when` guards fall through to later arms; literal/Bool/str
+    // patterns; arm alternatives; `@` binds the whole scrutinee.
+    assert_run(
+        "enum S { .A(i64), .B(i64), .C } \
+         fn f(s: S) -> i64 { match s { \
+             x @ .A(n) when n > 10 => match x { .A(m) => m, .B(_) => 0, .C => 0 }, \
+             .A(n) | .B(n) => n * 10, \
+             .C => -1 } } \
+         fn g(x: i64) -> i64 { match x { -1 => 100, 0 => 200, n when n > 5 => n, _ => 0 } } \
+         fn main() { print(f(.A(20))); print(f(.A(2))); print(f(.B(3))); print(f(.C)); \
+         print(g(0 - 1)); print(g(9)); print(g(3)); }",
+        b"20\n20\n30\n-1\n100\n9\n0\n",
+        0,
+    );
+    // Scrutinee is evaluated exactly once.
+    assert_run(
+        "fn trace(x: i64) -> i64 { print(x); return x; } \
+         fn main() { match trace(3) { 1 => print(10), n when n > 0 => print(n), _ => print(30) } }",
+        b"3\n3\n",
+        0,
+    );
+    // Recursive enum (Cons/Nil), payloads of str/Array types.
+    assert_run(
+        "enum L { .Cons(i64, L), .Nil } \
+         fn sum(l: L) -> i64 { match l { .Cons(v, rest) => v + sum(rest), .Nil => 0 } } \
+         enum M { .Text(str), .Nums(Array[i64]), .Empty } \
+         fn mlen(m: M) -> i64 { match m { .Text(s) => len(s), .Nums(a) => len(a), .Empty => 0 - 1 } } \
+         fn main() { print(sum(.Cons(1, .Cons(2, .Cons(3, .Nil))))); \
+         print(mlen(.Text(\"abcd\"))); print(mlen(.Nums([7, 8]))); print(mlen(.Empty)); }",
+        b"6\n4\n2\n-1\n",
+        0,
+    );
+    // Match as a `let` value and as a block tail; Bool exhaustiveness.
+    assert_run(
+        "fn main() { let x: i64 = match true { true => 1, false => 2 }; \
+         let y = match x { 1 => \"one\", _ => \"other\" }; print(y); }",
+        b"one\n",
+        0,
+    );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn result_fail_and_try_expected() {
+    // `fail` in a helper becomes Err(..) at the fn boundary; the
+    // caller matches it (oracle-pinned shapes from first10/01).
+    assert_run(
+        "fn classify(x: i64) -> Result<i64, str> { match x { 0 => fail \"zero\", n => Ok(n) } } \
+         fn checked(x: i64) -> Result<i64, str> { if x < 0 { fail \"negative\"; } Ok(x + 1) } \
+         fn main() { match classify(0) { .Ok(_) => print(1), .Err(e) => print(e) } \
+         match classify(7) { .Ok(v) => print(v), .Err(_) => print(-2) } \
+         match checked(41) { .Ok(v) => print(v), .Err(_) => print(-3) } }",
+        b"zero\n7\n42\n",
+        0,
+    );
+    // `?` on Err unwinds to the enclosing Result fn as Err(e)
+    // (identity From); the caller observes it via match.
+    assert_run(
+        "fn inner(x: i64) -> Result<i64, str> { let y = Err(\"neg\")?; Ok(y + x) } \
+         fn outer(x: i64) -> Result<i64, str> { let y = inner(x)?; Ok(y * 2) } \
+         fn main() { match outer(3) { .Ok(v) => print(v), .Err(e) => print(e) } }",
+        b"neg\n",
+        0,
+    );
+    // `?` success path, dotted builtin ctors, nested Result in Option.
+    assert_run(
+        "fn ok(v: i64) -> Result<i64, str> { return .Ok(v); } \
+         fn get() -> Result<i64, str> { let y = ok(20)?; Ok(y + 1) } \
+         fn main() { match get() { .Ok(v) => print(v), .Err(e) => print(e) } \
+         match .Some(.Ok(5)) { .Some(.Ok(v)) => print(v), .Some(.Err(_)) => print(-1), .None => print(-2) } }",
+        b"21\n5\n",
+        0,
+    );
+    // main -> Result<Unit, E>: Ok(()) exits 0 (first10/01 shape is
+    // covered above); Err(..) from main exits 101 in this seed
+    // (documented divergence: the oracle discards main's value).
+    assert_run(
+        "fn main() -> Result<i64, str> { return Err(\"boom\"); }",
+        b"",
+        101,
+    );
+    assert_run(
+        "fn main() -> Result<i64, str> { Ok(7) }",
+        b"",
+        7,
+    );
+}
+
 #[test]
 fn rejects_outside_subset() {
     // Every rejection must be an error (fail-closed), never a
@@ -467,7 +608,20 @@ fn rejects_outside_subset() {
         "fn main() { let mut p: i64 = 1; p.x = 2; }", // field assign on i64
         "fn main() { let s: str = \"hi\"; print(s < \"x\"); }", // string ordering
         "fn main() { for i in 0..3 { } }",           // for / ranges: outside subset
-        "fn main() { let x = match 1 { _ => 2 }; }", // match: outside subset
+        "fn main() { let x = match 1 { 1 => 2 }; }", // non-exhaustive i64 match (no catch-all)
+        "enum S { .A(i64), .B } fn main() { let x = match .A(1) { .A(n) => n }; }", // non-exhaustive enum match
+        "enum S { .A(i64), .B } fn f(s: S) -> i64 { match s { .A(n) when n > 0 => n, .B => 0 } } fn main() { }", // guarded-only variant does not count as coverage
+        "enum S { .A(i64), .B } fn main() { let x = match .A(1) { .A(n) => n, .C => 0 }; }", // unknown variant pattern
+        "enum S { .A(i64) } fn main() { let s = .A(1, 2); }", // ctor arity
+        "enum S { .A(i64) } fn main() { let s = .A(1); let x = match s { .A(a, b) => a, _ => 0 }; }", // pattern arity
+        "enum S { .P(i64, i64), .Q } fn main() { let x = match .P(1, 2) { .P(a, a) => a, _ => 0 }; }", // duplicate binding
+        "fn main() { let y = Some(1)?; }",     // `?` does not apply to Option
+        "fn main() { let y = 1?; }",           // `?` on non-Result
+        "fn main() { fail \"x\"; }",           // fail outside Result-returning fn
+        "fn f() -> Result<i64, str> { let x: i64 = Err(1)?; Ok(x) } fn main() { }", // ? err-type mismatch (identity From only)
+        "fn main() { let x: Option<i64> = Some(1); print(x); }", // print aggregate (Option)
+        "enum S { .A(i64), .B } fn main() { print(.A(1)); }", // print aggregate (enum)
+        "fn main() -> Result<i64, str> { return Ok(true); }", // return-type mismatch: Ok payload Bool vs Result<i64, _>",
         "fn main() { print(1.5); }",                 // floats: outside subset
         "fn main() { let mut x: i64 = 1; while x < 2 { x += 1.5; } }",
         "fn f(a: i64) -> i64 { return a; } fn main() { print(f(1, 2)); }", // arity

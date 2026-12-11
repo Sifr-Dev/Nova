@@ -189,12 +189,27 @@ def _check_notes(data: bytes, start: int, size: int, where: str,
     end = start + size
     off = start
     seen_any = False
+    if size == 0:
+        # A PT_NOTE/SHT_NOTE carrying no bytes is still a note segment;
+        # the canonical strict profile permits no notes at all.
+        flag(f"empty note in {where} at file offset {start:#x}")
+        return
     while off + _NOTE_HDR.size <= end:
         namesz, descsz, ntype = _NOTE_HDR.unpack_from(data, off)
         name_start = off + _NOTE_HDR.size
         desc_start = name_start + _align4(namesz)
         next_off = desc_start + _align4(descsz)
         if desc_start > end or next_off > end:
+            # A readable GNU build-id name/type is the hard E015 rule
+            # even when descsz lies past the end of the segment.
+            if name_start + namesz <= end:
+                nm = data[name_start:name_start + namesz].rstrip(b"\x00")
+                if nm == b"GNU" and ntype == NT_GNU_BUILD_ID:
+                    report.issues.append(Issue(
+                        "error", "E015",
+                        f"GNU build-id note in {where} at file offset "
+                        f"{off:#x} (profile forbids build-id; declared "
+                        f"descsz exceeds segment)"))
             flag(f"malformed note in {where} at file offset {off:#x}: "
                  f"namesz={namesz} descsz={descsz} exceeds segment")
             return
@@ -214,12 +229,17 @@ def _check_notes(data: bytes, start: int, size: int, where: str,
             return
         off = next_off
     if off != end:
-        # trailing partial header / pad: only complain if nonzero bytes
+        # Trailing partial header / pad. Zero bytes are fine only as
+        # padding after a well-formed note; a segment too small to hold
+        # even one note header is malformed even when all-zero.
         if data[off:end].strip(b"\x00"):
             flag(f"malformed trailing bytes in note {where} "
                  f"at file offset {off:#x}")
         elif seen_any:
             pass  # zero padding after a well-formed note is fine
+        else:
+            flag(f"malformed note in {where} at file offset {off:#x}: "
+                 f"no complete note header within segment")
 
 
 def validate_bytes(data: bytes, *, strict: bool = False,
@@ -313,6 +333,7 @@ def validate_bytes(data: bytes, *, strict: bool = False,
             profile("022", f"e_phoff={e_phoff}, expected 64 "
                     "(phdrs immediately after ELF header)")
 
+        gnu_stack_count = 0
         for i in range(e_phnum):
             off = e_phoff + i * stride
             (p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz,
@@ -343,7 +364,7 @@ def validate_bytes(data: bytes, *, strict: bool = False,
                 if p_vaddr < BASE:
                     err("E016", f"{where}: p_vaddr {p_vaddr:#x} below "
                         f"image base {BASE:#x}")
-                if p_paddr not in (p_vaddr, 0):
+                if p_paddr != p_vaddr:
                     profile("024", f"{where}: p_paddr {p_paddr:#x} != "
                         f"p_vaddr {p_vaddr:#x}")
                 if strict and p_align != 0x1000:

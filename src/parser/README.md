@@ -26,6 +26,13 @@ span-annotated CST (tokens with leading trivia are retained on
   bounds are trait refs (path or capital-`Fn(...)`), kept distinct from
   types as `TraitRef`; the shorthand `T::Assoc`/`Self::Assoc` parses as
   a path type (unambiguity is semantic). No lifetimes exist anywhere.
+  Indexed exception (§3.3, `spec/indexed.md`): the closed builtins
+  `Array[T, N]`, `Tensor[T, S]`, `Bytes[N]` take square-bracket args in
+  type position (a `TypeExpr::Path` whose later args are `TypeArg::Index`
+  terms: literals, binders, `Succ(..)`, shapes `(2, 3)`/`()`/`[2, 3]`);
+  bare `Bytes` and every other generic (`Vec<T>`, ...) stay angle-only,
+  and square args on other path types are rejected. Kind/arity checks
+  on index terms are semantic (NOVA-I001...), not parse errors.
 - `dyn` trait types + casts (spec/dynamic.md DY-DYN/DY-CAST/DY-GRAMMAR):
   `dyn Trait` (exactly one trait reference, fully applied generics) as a
   `TypeExpr::Dyn` in any type position, incl. under `&`/`&mut`; casts
@@ -41,7 +48,11 @@ span-annotated CST (tokens with leading trivia are retained on
   non-associative, bitwise, shift, additive, multiplicative, cast
   (`is`/`as`/`as?`/`as!`, dynamic.md), unary,
   postfix call/index/field/`?`); tuples, lists, struct literals,
-  closures, `if`/`while`/`for`.
+  closures, `if`/`while`/`for`. Indexed additions: multi-dimensional
+  index `t[i, j]` (`Expr::MultiIndex`; single index stays `Expr::Index`)
+  and the square-bracket generic calls `reshape[Target](x)` /
+  `reshape_checked[Target](x)` (target kept in `PathExpr::type_args`,
+  speculatively parsed so indexing on other bases is unaffected).
 - `match` (§5.1): `.Ctor(..)` patterns (leading dot mandatory),
   alternatives `|`, `@` binds, `&`/`inout`/`move` modes, literal and
   tuple/struct patterns, `when guard`, `fail e` arms, every arm

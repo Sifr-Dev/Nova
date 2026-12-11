@@ -493,9 +493,11 @@ def _fold_replacement(instr, known):
         if instr.lhs == instr.rhs:
             if instr.op == "-" and not _is_result_known(a):
                 return M.Const(result=result, value=0)
-            if instr.op in ("==", "!=", "<", "<=", ">", ">=") and _is_scalar(a):
-                v = {"==": True, "!=": False, "<": False,
-                     "<=": True, ">": False, ">=": True}[instr.op]
+            if instr.op in ("==", "!="):
+                # Self-equality holds for every MIR value, known or not.
+                return M.Const(result=result, value=instr.op == "==")
+            if instr.op in ("<", "<=", ">", ">=") and _is_scalar(a):
+                v = {"<": False, "<=": True, ">": False, ">=": True}[instr.op]
                 return M.Const(result=result, value=v)
             return None
         if instr.op == "+":

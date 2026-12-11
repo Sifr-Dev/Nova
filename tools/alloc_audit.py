@@ -75,7 +75,13 @@ Domain classification (first match wins), mirroring AL-D6:
       -> ``Shared`` (``inferred-published``).
    f. else if the file is under a ``stdlib/`` path segment ->
       ``RuntimeHeap`` (``stdlib-internal``, AL-D6).
-   g. else -> ``UnknownHeap`` (``no-context``) with ``NOVA-A001``.
+   g. else if directly inside a ``fn``/``main`` body (the call
+      activation arena, AL-D1 ``ScopeArena`` lifetime for a fn
+      activation; steps b-f above are the more specific contexts and
+      win first: ``comptime``/``spawn{}``/``scope{}``/published/stdlib)
+      -> ``ScopeArena`` (``inferred-fn-activation``).
+   h. else (outside any fn body) -> ``UnknownHeap`` (``no-context``)
+      with ``NOVA-A001``.
    ``ExplicitHeap(...)`` creations are ``ExplicitHeap``
    (``heap-construction``); ``chan(...)``/``spawn{...}`` synthesized
    compiler sites are ``RuntimeHeap`` (``compiler-chan`` /
@@ -114,13 +120,16 @@ Honest limits (read before trusting any count):
 
 - Lexical, not semantic: no type checking, escape/mode/quiescence
   analysis, or interprocedural reasoning. Inference is lexical nesting
-  (``scope{}``/``spawn{}`` braces) plus binding annotations only.
-- fn-activation arenas are NOT inferred: AL-D1 makes a fn activation a
-  ScopeArena lifetime, but AL-D6 names lexical ``scope{}`` as the
-  inference trigger, so a bare construction directly in a fn body is
-  ``UnknownHeap`` here. This is the scanner's largest false-positive
-  class on pre-allocator-discipline fixtures (``text_*``, ``indexed_*``,
-  examples) that omit ``alloc[...]``/``scope{}`` entirely.
+  (``fn`` body / ``scope{}`` / ``spawn{}`` braces) plus binding
+  annotations only.
+- Fn-activation inference is lexical ``fn``-body span membership, not
+  scoping/escape analysis: any bare construction inside a ``fn`` body
+  (outside ``comptime``/``spawn{}``/``scope{}``, which take precedence)
+  is ``ScopeArena`` (``inferred-fn-activation``; AL-D1 call-activation
+  arena). Escape past return/scope (NOVA-A004) is checker semantics
+  and is not claimed. A bare construction outside any fn body still
+  fails closed to ``UnknownHeap`` (``no-context``), as do erased and
+  unresolved/bad-domain ``alloc[...]`` sites.
 - ``seal(x)``/``clone_handle(x)`` do not imply the ``Shared`` domain
   (AL-M3: sealing does not change domain); only a ``Shared``/``Sealed``
   binding annotation triggers inferred-published above.
@@ -466,30 +475,45 @@ _FN_RE = re.compile(
 )
 
 
+def _fn_body_span_at(masked: str, i: int) -> tuple[int, int] | None:
+    """Body span after an ``fn`` header (scan starts just past the name).
+
+    Skips ``!{...}`` effect sets; returns ``None`` for a body-less
+    declaration (``;``) or when an enclosing ``}`` closes first.
+    """
+    n = len(masked)
+    while i < n:
+        c = masked[i]
+        if c in ";}":
+            return None
+        if c == "!":
+            j = _skip_ws(masked, i + 1)
+            if j < n and masked[j] == "{":
+                i = _match_brace(masked, j)
+                continue
+            i += 1
+            continue
+        if c == "{":
+            return (i, _match_brace(masked, i))
+        i += 1
+    return None
+
+
+def _fn_body_spans(masked: str, *, comptime_only: bool = False) -> list[tuple[int, int]]:
+    """Body spans of ``fn`` definitions (optionally only ``comptime fn``)."""
+    spans: list[tuple[int, int]] = []
+    for m in _FN_RE.finditer(masked):
+        if comptime_only and not m.group("comptime"):
+            continue
+        span = _fn_body_span_at(masked, m.end())
+        if span is not None:
+            spans.append(span)
+    return spans
+
+
 def _comptime_body_spans(masked: str) -> list[tuple[int, int]]:
     """Body spans of ``comptime fn`` definitions (AL-D7)."""
-    spans: list[tuple[int, int]] = []
-    n = len(masked)
-    for m in _FN_RE.finditer(masked):
-        if not m.group("comptime"):
-            continue
-        i = m.end()
-        while i < n:
-            c = masked[i]
-            if c == ";":
-                break  # body-less signature
-            if c == "!":
-                j = _skip_ws(masked, i + 1)
-                if j < n and masked[j] == "{":
-                    i = _match_brace(masked, j)
-                    continue
-                i += 1
-                continue
-            if c == "{":
-                spans.append((i, _match_brace(masked, i)))
-                break
-            i += 1
-    return spans
+    return _fn_body_spans(masked, comptime_only=True)
 
 
 def _heap_var_names(masked: str) -> set[str]:
@@ -497,7 +521,7 @@ def _heap_var_names(masked: str) -> set[str]:
     names: set[str] = set()
     rx = re.compile(
         r"\blet\s+(?:mut\s+)?(?P<name>[A-Za-z_][\w]*)"
-        r"(?:\s*:[^=;\n]+)?=\s*ExplicitHeap\s*\("
+        r"(?:\s*:[^=;\n]+)?\s*=\s*ExplicitHeap\s*\("
     )
     for m in rx.finditer(masked):
         names.add(m.group("name"))
@@ -733,8 +757,9 @@ def _estimate_bytes(
 
 _A001_FIX = (
     "write alloc[ScopeArena|TaskScope|ExplicitHeap|Shared] explicitly, or "
-    "place the construction inside scope { ... } / spawn { ... } so the "
-    "AL-D6 inference applies; never rely on a RuntimeHeap default"
+    "place the construction inside a fn body (its ScopeArena activation "
+    "arena) / scope { ... } / spawn { ... } so the AL-D6 inference "
+    "applies; never rely on a RuntimeHeap default"
 )
 _A009_FIX = (
     "allocate in ScopeArena/TaskScope/ExplicitHeap/Shared; RuntimeHeap is "
@@ -755,6 +780,7 @@ def audit_source(text: str, path: str = "<snippet>") -> list[Site]:
     scope_spans = _block_spans(masked, "scope")
     spawn_spans = _block_spans(masked, "spawn")
     comptime_spans = _comptime_body_spans(masked)
+    fn_spans = _fn_body_spans(masked)
     heap_vars = _heap_var_names(masked)
 
     claimed: list[tuple[int, int]] = []
@@ -785,6 +811,10 @@ def audit_source(text: str, path: str = "<snippet>") -> list[Site]:
             return "Shared", "inferred-published"
         if is_stdlib:
             return "RuntimeHeap", "stdlib-internal"
+        # Directly in a fn/main body: the fn activation arena (AL-D1).
+        # comptime/spawn/scope/published/stdlib above are more specific.
+        if _in_spans(start, fn_spans):
+            return "ScopeArena", "inferred-fn-activation"
         return "Unknown", "no-context"
 
     def resolve_bracket(content: str, is_promote: bool) -> tuple[str, str, bool]:
@@ -1007,6 +1037,7 @@ def audit_source(text: str, path: str = "<snippet>") -> list[Site]:
                 continue
             if extra_new:
                 # Box::new(...) form: name is Box, ::new(...) follows.
+                # (Box<T>(...) call form falls through to the normal path.)
                 j = _skip_ws(masked, m.end())
                 if masked.startswith("::", j):
                     k = _skip_ws(masked, j + 2)
@@ -1017,7 +1048,7 @@ def audit_source(text: str, path: str = "<snippet>") -> list[Site]:
                             _a3, _b3, end3 = _parse_balanced(masked, p, "(", ")")
                             domain, basis = classify_implicit(start, "Box")
                             nbytes, bytes_basis = _estimate_bytes(
-                                "Box", operand["elem_inner"], p, masked[_a3:_b3], original
+                                "Box", None, p, masked[_a3:_b3], original
                             )
                             add_raw(
                                 {
@@ -1031,8 +1062,7 @@ def audit_source(text: str, path: str = "<snippet>") -> list[Site]:
                                     "bytes_basis": bytes_basis,
                                 }
                             )
-                            continue
-                continue
+                    continue
             if operand["call_open"] is None:
                 continue  # type mention, not a construction
             end = operand["call_end"]
@@ -1242,7 +1272,7 @@ def audit_source(text: str, path: str = "<snippet>") -> list[Site]:
                 "erased-binding": "allocation erased to `Erased`: domain identity is lost at the site",
                 "unresolved-receiver": "alloc[..] receiver is not a known ExplicitHeap variable in this file",
                 "bad-domain": "alloc[..]/promote[..] does not name a canonical heap domain",
-                "no-context": "no lexical heap context (not in scope{}/spawn{}, no alloc[Domain], not stdlib-internal)",
+                "no-context": "no lexical heap context (outside any fn body, not in scope{}/spawn{}, no alloc[Domain], not stdlib-internal)",
             }.get(hit["basis"], "domain unprovable by this scanner")
             message = (
                 f"allocation site classified UnknownHeap: {where} "
@@ -1501,7 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
                 "lexical heuristic audit, not a checker: A002-A008/A010-A012 "
                 "semantics (escape, modes, quiescence, mutation) are not "
                 "detected; bytes are static estimates (None = not lexically "
-                "known); fn-activation arenas are not inferred"
+                "known); fn-activation arena inferred by fn-body span membership"
             ),
         }
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
@@ -1558,7 +1588,7 @@ class AllocAuditSnippetTests(unittest.TestCase):
         self.assertEqual([(s.domain, s.code) for s in hits], [("RuntimeHeap", "NOVA-A009")])
 
     def test_bad_bracket_and_unresolved_receiver_are_unknown(self) -> None:
-        src = "fn f() -> i64 !{alloc} {\n    let b = alloc[Nowhere] Vec<u8>(capacity: 4)?;\n    0\n}\n"
+        src = "fn f() -> i64 !{alloc} {\n    let b = alloc[42] Vec<u8>(capacity: 4)?;\n    0\n}\n"
         hits = self.sites(src)
         self.assertEqual([(s.domain, s.basis, s.code) for s in hits],
                          [("Unknown", "bad-domain", "NOVA-A001")])
@@ -1607,6 +1637,8 @@ class AllocAuditSnippetTests(unittest.TestCase):
     def test_implicit_inference_scope_spawn_published(self) -> None:
         in_scope = "fn f() -> i64 !{alloc} {\n    scope {\n        let v = Vec<i64>(capacity: 2);\n    }\n    0\n}\n"
         self.assertEqual(self.domains(in_scope), ["ScopeArena"])
+        # Nested scope{} wins over the enclosing fn activation arena.
+        self.assertEqual(self.sites(in_scope)[0].basis, "inferred-scope")
         in_spawn = (
             "fn f() -> i64 !{alloc, ThreadSpawn, Suspend} {\n"
             "    scope {\n        let t = spawn {\n"
@@ -1621,9 +1653,34 @@ class AllocAuditSnippetTests(unittest.TestCase):
         self.assertEqual([(s.domain, s.basis, s.bytes) for s in hits_p],
                          [("Shared", "inferred-published", 4)])
 
-    def test_bare_construction_in_fn_body_is_unknown(self) -> None:
-        # Honest limit: fn activation is not inferred (see docstring).
+    def test_bare_construction_in_fn_body_is_fn_activation(self) -> None:
+        # AL-D1 fn activation arena: a bare construction directly in a
+        # fn/main body (no nested scope{}/spawn{}) is ScopeArena.
         src = "fn main() -> i64 !{alloc} {\n    let v = Vec<i64>(capacity: 3);\n    0\n}\n"
+        hits = self.sites(src)
+        self.assertEqual([(s.domain, s.basis, s.code, s.bytes) for s in hits],
+                         [("ScopeArena", "inferred-fn-activation", None, 24)])
+
+    def test_bare_string_and_alloc_in_fn_body_are_fn_activation(self) -> None:
+        src = (
+            "fn main() -> i64 !{alloc} {\n"
+            "    let a = alloc Vec<u8>(capacity: 2)?;\n"
+            '    let s = "x".to_owned();\n'
+            "    match from_utf8(b) {\n"
+            "        .Ok(t) => print(t),\n"
+            "        .Err(_) => print(-1),\n"
+            "    }\n"
+            "    0\n}\n"
+        )
+        hits = self.sites(src)
+        self.assertEqual([s.construct for s in hits], ["alloc", "to_owned", "from_utf8"])
+        self.assertEqual([(s.domain, s.basis) for s in hits],
+                         [("ScopeArena", "inferred-fn-activation")] * 3)
+        self.assertTrue(all(s.code is None for s in hits))
+
+    def test_bare_construction_outside_fn_body_is_unknown(self) -> None:
+        # Fail-closed residual: no fn activation arena at top level.
+        src = "let v = Vec<i64>(capacity: 3);\n"
         hits = self.sites(src)
         self.assertEqual([(s.domain, s.basis, s.code) for s in hits],
                          [("Unknown", "no-context", "NOVA-A001")])
@@ -1643,7 +1700,8 @@ class AllocAuditSnippetTests(unittest.TestCase):
         self.assertEqual([(s.domain, s.basis, s.bytes) for s in hits],
                          [("RuntimeHeap", "stdlib-internal", 32)])
         hits_user = self.sites(call, path="<snippet>")
-        self.assertEqual(hits_user[0].domain, "Unknown")
+        self.assertEqual([(s.domain, s.basis) for s in hits_user],
+                         [("ScopeArena", "inferred-fn-activation")])
 
     # -- String / Box ------------------------------------------------------------
 

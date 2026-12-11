@@ -35,17 +35,33 @@ raises `ParseError` for inputs that never reach the checker.
   only), `Unit`, tuples, `Result<T,E>`, `Option<T>`, `&T` / `&mut T`,
   `Handle<T>`, `Chan<T>` (name only), user struct/enum types with type
   arguments, generic parameters, and associated-type projections
-  `<T as Trait<Args>>::Assoc` / `T::Assoc` / `Self::Assoc`. Unknown/error
-  recovery uses a wildcard type that unifies with anything, so one bad
-  node yields one diagnostic, not a cascade.
-- Expressions: literals, vars, `+ - * / % << >>`, comparisons, `&&`/`||`,
-  unary `- ! *`, borrows `&x`/`&mut x`/`&x.f`, calls and method calls
-  `v.m(..)`, `Ok(..)`/`Err(..)`/`Some(..)`/`None`, `.Ctor(..)` enum
+  `<T as Trait<Args>>::Assoc` / `T::Assoc` / `Self::Assoc`, and the
+  indexed square-bracket builtins `Array[T, N]` / `Tensor[T, S]` /
+  `Bytes[N]` (angle spelling tolerated) plus `Vec<T>`/`Cell<T>` and the
+  heap wrappers `Shared<T>`/`Sealed<T>`/`SendOwner<T>`/`AllocError`.
+  Unknown/error recovery uses a wildcard type that unifies with anything,
+  so one bad node yields one diagnostic, not a cascade.
+- Expressions: literals (incl. list literals `[..]` and byte strings
+  `b".."`, heterogeneous/ragged literals diagnosed), vars,
+  `+ - * / % << >>`, comparisons, `&&`/`||`, unary `- ! *`, borrows
+  `&x`/`&mut x`/`&x.f`, calls and method calls `v.m(..)` — call arguments
+  may be labelled (`capacity: n`, `on: xs`, `budget: n`, `init: v`,
+  `slot:`/`timeout:`/`policy:`; user fns match labels to parameter
+  names), `Ok(..)`/`Err(..)`/`Some(..)`/`None`, `.Ctor(..)` enum
   construction, struct literals `Name { f: e }` (shorthand `{ f }` too),
-  field access `v.f`, postfix `?`, `.join()`, `if`/`while`, `match`,
-  bare blocks, `scope {}` / `spawn {}`.
+  field access `v.f`, indexing `a[i]`/`t[i, j]` (constant out-of-range
+  diagnosed), `alloc[Domain] T(..)` / `promote[Domain](x)` (basic domain
+  check: canonical domains or a bound heap handle; user
+  `alloc[RuntimeHeap]` is `UNKNOWN_ALLOC_DOMAIN`), generic calls
+  `reshape[Target](x)`, postfix `?`, `.join()`, `if`/`while`/`for x in e`,
+  `match`, bare blocks, `scope {}` / `spawn {}`. Builtin methods/fns in
+  this subset: `Option.isSome/isNone/unwrap` (panic-charged)`/unwrap_or`,
+  `Vec.push/pop/get/len`, `Cell.get/add`, `len(..)`, `Vec/Cell(..)`,
+  `chan<T>(capacity:)` (positive const), `par_map`/`par_reduce`
+  (`on:`/`init:`/`budget:` >= 1, element fn must be ParallelSafe-basic),
+  `reshape`/`reshape_checked`, `clone_handle`, `seal`, `free`/`grow`.
 - Statements: `let [mut] pattern [: T] = e;` (patterns: binding, tuple,
-  struct), `x = e;`, `x.f = e;`, `*r = e;`, expression statements,
+  struct), `x = e;`, `x.f = e;`, `a[i] = e;`, `*r = e;`, expression statements,
   `return [e];`, `fail e;`, `break;`, `continue;`, plus a block tail
   expression (no `;`) as the block value. `match` is a block statement
   (a following `;` is SV203).
@@ -73,6 +89,16 @@ The checker proper assumes a well-terminated AST.
   to i64): a dynamic amount is type-checked only and traps `bad-shift`
   (exit 101) in the oracle when out of range. `<<` value overflow
   (e.g. `1 << 63`) is a runtime trap, not diagnosed here.
+- String interpolation holes `{expr}` are re-parsed with this package's
+  own parser and type-checked in the enclosing scope (TX-INTERP subset);
+  a `Bytes` hole -- or a direct `print(b)` of `Bytes`/`&Bytes` -- is
+  `TX-DISP` (`Bytes` has no `Display`; spec/text.md TX-DISP). Holes
+  outside the subset (char literals, slices) are skipped, not fatal.
+- Reserved erasure names (spec/dynamic.md DY-BAN): `dynamic`/`Any`/`any`
+  in type position is `E-DYN001`; a user `struct`/`enum`/`trait` named
+  `Any`/`dynamic`/`Erased`/`TypeId` is `E-DYN002` (other builtin type
+  names redeclared are `DUPLICATE_DECL`). The words as variable names
+  are fine.
 - `Ok(e)` : `Result<type(e), _>`, `Err(e)` : `Result<_, type(e)>`
   (`_` unifies with any component).
 - `e?`: `e` must be `Result<T,E1>`, the enclosing fn must return
@@ -137,8 +163,10 @@ The checker proper assumes a well-terminated AST.
 
 ## Effects (`!{...}`, closed atom set — GRAMMAR.md §3.2)
 
-Inferred ⊆ declared is required; over-declaration is allowed
-(unused-effect warnings are deferred). Unknown atoms are
+Inferred ⊆ declared is required when a `!{...}` set is written;
+over-declaration is allowed (unused-effect warnings are deferred). A fn
+with **no** effect set written has effects=None (as in `mir/lower.py`):
+inferred effects are not enforced for it. Unknown atoms are
 `UNKNOWN_EFFECT`. Charges:
 
 | construct | charged atoms |
@@ -185,7 +213,11 @@ a documented over-approximation:
 `BORROW_CONFLICT`, `IMMUTABLE_ASSIGN`, `NON_PLACE_BORROW`,
 `BREAK_OUTSIDE_LOOP`, `CONTINUE_OUTSIDE_LOOP`, `DUPLICATE_FN`,
 `BAD_SHIFT` (literal-constant shift amount outside `[0, 64)`;
-spec `NOVA-OP004`),
+spec `NOVA-OP004`), `E-DYN001` (banned `dynamic`/`Any` type;
+spec/dynamic.md DY-BAN), `E-DYN002` (reserved builtin erasure name
+`Any`/`dynamic`/`Erased`/`TypeId` redeclared; DY-BAN), `TX-DISP`
+(`Bytes` has no `Display` in interpolation/`print`; spec/text.md
+TX-DISP),
 struct/enum/match: `DUPLICATE_DECL`, `DUPLICATE_FIELD`,
 `DUPLICATE_VARIANT`, `UNKNOWN_FIELD`, `MISSING_FIELD`,
 `UNKNOWN_VARIANT`, `NON_EXHAUSTIVE_MATCH` (message carries the missing

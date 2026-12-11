@@ -26,13 +26,18 @@ static tools over every generated program:
     The same legal/inverted shapes spelled with the canonical
     ``Mutex::new(rank: N, v)`` surface that only race_check understands.
     Legal must be race-clean; inverted must flag NOVA-R002 at the
-    descending acquire. The checker subset cannot parse ``::`` calls
-    (``Mutex::new``, ``Guard::get``), unknown ``Mutex<T>`` types, or
-    ``.lock()`` methods, so for this family the checker is asserted to
-    fail *softly* -- ``ParseError`` in-process / exit 2 with no traceback
-    via the CLI -- never a crash and never a type diagnostic. That
-    limitation is pinned by ``test_checker_subset_limitation_on_rank_surface``
-    so a future checker upgrade must update this file deliberately.
+    descending acquire. The checker parser *does* accept ``::`` paths
+    now (no ``ParseError``), but the checker proper does not model the
+    rank surface's builtins (``Mutex::new``, ``Guard::get``, free
+    ``lock``/``try_lock``/``release``/``drop``, ``.lock()`` methods on
+    the resulting unknown), and it has no lock-rank rules. So for both
+    rank families the checker is asserted to return only
+    ``UNKNOWN_NAME`` diagnostics (exit 1 via the CLI, no traceback) --
+    i.e. parsed-but-unmodelled, not checker-clean and not a rank
+    diagnostic. That pin is held by
+    ``test_checker_parses_but_does_not_model_rank_surface`` so a future
+    checker upgrade that models ``Mutex`` (which would make these
+    programs checker-clean) must update this file deliberately.
 
 Intersection-surface note: ``legal``/``inverted`` spell locks through
 user-defined ``lock(i64) -> Result<i64, str>`` / ``release(i64)`` helper
@@ -42,7 +47,7 @@ source. The two helper definitions deliberately use different parameter
 names (``x`` vs ``y``): race_check keys mutex identity by variable name
 file-wide, so reusing one name in both helper signatures would be misread
 as the same mutex being acquired twice. ``Mutex::lock(&m)`` spelling is
-also avoided here because the checker subset cannot parse ``::`` calls
+also avoided here because the checker does not model ``::`` calls
 (see the rank family above; race_check handles that spelling -- see the
 ``Mutex::lock`` regression snippet tests in ``tools/race_check.py``); the
 spellings generated are ``lock(m)``, ``try_lock(m)``, ``lock(&m)``,
@@ -51,8 +56,9 @@ spellings generated are ``lock(m)``, ``try_lock(m)``, ``lock(&m)``,
 A deterministic CLI subset (5 seeds x 4 families) additionally runs the
 real entry points as subprocesses -- ``python3 tools/race_check.py
 --json <file>`` and ``PYTHONPATH=src python3 -m checker <file>`` --
-pinning exit codes (0 clean / 1 diagnostics / 2 checker parse error)
-and the absence of Python tracebacks.
+pinning exit codes (race_check: 0 clean / 1 diagnostics; checker:
+0 clean / 1 diagnostics -- the rank families' ``UNKNOWN_NAME`` subset
+diagnostics) and the absence of Python tracebacks.
 
 Generation depends only on ``random.Random(seed)``; seed/index residues
 select the spawn style (simple / block-scoped guard / nested spawn /
@@ -83,7 +89,7 @@ SRC_DIR = ROOT / "src"                                  # PYTHONPATH entry
 RACE_TOOL = ROOT / "tools" / "race_check.py"
 sys.path.insert(0, str(SRC_DIR))
 
-from checker import ParseError, check_source as checker_check_source  # noqa: E402
+from checker import check_source as checker_check_source  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("nova_race_check_gen", RACE_TOOL)
 assert _spec is not None and _spec.loader is not None
@@ -507,16 +513,36 @@ class TestRaceFreedomGen(unittest.TestCase):
                     _race_pairs(case.rank_legal), [],
                     f"race FP on rank_legal seed={seed}\n"
                     f"source:\n{case.rank_legal}")
-                with self.assertRaises(ParseError):
-                    checker_check_source(case.rank_legal)
+                # Checker parses `::` (no ParseError) but does not model
+                # Mutex/Guard/lock builtins: only UNKNOWN_NAME, never a
+                # rank/type diagnostic. (Probed: 120/120 seeds.)
+                rank_legal_codes = [
+                    d.code for d in checker_check_source(case.rank_legal)]
+                self.assertTrue(
+                    rank_legal_codes,
+                    f"rank_legal unexpectedly checker-clean seed={seed}\n"
+                    f"source:\n{case.rank_legal}")
+                self.assertEqual(
+                    set(rank_legal_codes), {"UNKNOWN_NAME"},
+                    f"rank_legal checker codes seed={seed}\n"
+                    f"source:\n{case.rank_legal}")
 
             with self.subTest(seed=seed, family="rank_inverted"):
                 self.assertEqual(
                     _race_pairs(case.rank_inverted), RANK_INVERTED_EXPECTED,
                     f"rank inversion not detected seed={seed}\n"
                     f"source:\n{case.rank_inverted}")
-                with self.assertRaises(ParseError):
-                    checker_check_source(case.rank_inverted)
+                # Same checker outcome as rank_legal: the checker has
+                # no rank rules, so inversion adds no checker diagnostic
+                # beyond the UNKNOWN_NAME subset noise; R002 detection
+                # is race_check's job (asserted just above).
+                rank_inverted_codes = [
+                    d.code
+                    for d in checker_check_source(case.rank_inverted)]
+                self.assertEqual(
+                    set(rank_inverted_codes), {"UNKNOWN_NAME"},
+                    f"rank_inverted checker codes seed={seed}\n"
+                    f"source:\n{case.rank_inverted}")
 
         # Coverage guaranteed by index rotation: every defect mode and
         # every spawn style appears NUM_SEEDS/4 times; if a generator
@@ -534,12 +560,19 @@ class TestRaceFreedomGen(unittest.TestCase):
         self.assertEqual(legal_scope, NUM_SEEDS, legal_scope)
         self.assertGreaterEqual(len(n_mutex_counts), 3, dict(n_mutex_counts))
 
-    def test_checker_subset_limitation_on_rank_surface(self):
-        # Canonical rank surface from tools/race_check.py snippet tests:
-        # race-clean here, ParseError in the checker subset (documented
-        # in src/checker/README.md). If the checker learns Mutex/:: the
-        # assertRaises fails and this file must be updated deliberately.
-        src = (
+    def test_checker_parses_but_does_not_model_rank_surface(self):
+        # Canonical rank surface from tools/race_check.py snippet tests,
+        # legal and inverted twins. Probed actual checker behavior:
+        # `::` paths parse (no ParseError, even since traits/paths work
+        # improved), but Mutex/Guard/lock/release are unbound in the
+        # checker subset, yielding exactly seven UNKNOWN_NAME
+        # diagnostics for each twin (2x `new`, 2x `lock`, `get`, 2x
+        # `release`). The inverted twin differs only in race_check
+        # (R002) -- the checker has no rank rules, so its code set is
+        # identical. If the checker learns to model Mutex::new(rank:)
+        # these pins fail (programs become checker-clean) and this file
+        # must be updated deliberately.
+        legal_src = (
             "fn f() -> Result<i64, str> !{alloc, sync, Suspend} {\n"
             "    let a = Mutex::new(rank: 10, 0)?;\n"
             "    let b = Mutex::new(rank: 20, 0)?;\n"
@@ -551,9 +584,25 @@ class TestRaceFreedomGen(unittest.TestCase):
             "    Ok(v)\n"
             "}\n"
         )
-        self.assertEqual(_race_pairs(src), [], src)
-        with self.assertRaises(ParseError):
-            checker_check_source(src)
+        inverted_src = (
+            "fn f() -> Result<i64, str> !{alloc, sync, Suspend} {\n"
+            "    let a = Mutex::new(rank: 10, 0)?;\n"
+            "    let b = Mutex::new(rank: 20, 0)?;\n"
+            "    let ga = lock(&b)?;\n"
+            "    let gb = lock(&a)?;\n"
+            "    let v = Guard::get(&gb);\n"
+            "    release(gb);\n"
+            "    release(ga);\n"
+            "    Ok(v)\n"
+            "}\n"
+        )
+        self.assertEqual(_race_pairs(legal_src), [], legal_src)
+        self.assertEqual(
+            _race_pairs(inverted_src), RANK_INVERTED_EXPECTED, inverted_src)
+        for label, src in (("legal", legal_src), ("inverted", inverted_src)):
+            codes = [d.code for d in checker_check_source(src)]
+            self.assertEqual(
+                codes, ["UNKNOWN_NAME"] * 7, f"{label}:\n{src}")
 
     def test_cli_tools_on_deterministic_subset(self):
         with tempfile.TemporaryDirectory() as td:
@@ -592,13 +641,17 @@ class TestRaceFreedomGen(unittest.TestCase):
                             seed, family, source)
                         self.assertNotIn("Traceback", proc.stderr, proc.stderr)
                         if family.startswith("rank_"):
+                            # Checker parses `::` (no exit-2 parse
+                            # error) but does not model Mutex/Guard/
+                            # lock: exit 1 with UNKNOWN_NAME subset
+                            # diagnostics for both legal and inverted
+                            # (there are no rank rules in the checker).
                             self.assertEqual(
-                                proc.returncode, 2,
+                                proc.returncode, 1,
                                 f"seed={seed} family={family}\n{source}\n"
                                 f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
-                            self.assertTrue(
-                                proc.stderr.startswith("parse error:"),
-                                proc.stderr)
+                            self.assertIn("UNKNOWN_NAME", proc.stderr)
+                            self.assertNotIn("parse error:", proc.stderr)
                         else:
                             self.assertEqual(
                                 proc.returncode, 0,

@@ -1,0 +1,17 @@
+// Trait decl + inherent impl: Display-ish `to_display` drives print,
+// and `area()` dispatches on the receiver's concrete type.
+trait Display {
+    fn to_display(self) -> Str !{};
+}
+struct Rect { w: i64, h: i64, }
+impl Display for Rect {
+    fn to_display(self) -> Str { return "rect"; }
+}
+impl Rect {
+    fn area(&self) -> i64 { return self.w * self.h; }
+}
+fn main() {
+    let r = Rect { w: 3, h: 4 };
+    print(r);
+    print(r.area());
+}

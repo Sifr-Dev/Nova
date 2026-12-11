@@ -21,7 +21,11 @@ through ``run_source`` on generated Nova programs binding operands via
 ``let a: i64 = ...`` (shift amounts via ``let s: i64 = ...``, so the
 runtime/delta path of SEMANTICS.md section 4 is exercised).  The observed
 Trap kind / printed value is compared against an independent spec model
-computed with unbounded integers.  Oracle behaviour mirrored:
+computed with unbounded integers; a trapping observed outcome must also
+carry ``Trap.exit_code == 101`` (SPEC-0001 Numerics / SEMANTICS.md §4 --
+asserted in ``check()``, not merely mentioned in a reason string).
+Deliberately-broken wrapping variants (see ``negative_controls``) must be
+rejected by ``check()`` or the harness fails.  Oracle behaviour mirrored:
 ``_checked`` for ``+ - *`` and unary ``-``; div-by-zero and
 ``MIN / -1`` / ``MIN % -1`` guards plus truncating division in the
 ``/``/``%`` branch; shift amount outside ``[0, 64)`` traps
@@ -31,7 +35,9 @@ are cited: this tree is edited concurrently and they drift.)
 
 Limits (also stated in the generated NUMERIC-TRAPS.md): this is an
 executable proof for the oracle i64 subset over the boundary corpus only.
-It says nothing about other widths, floats, conversions, constant-folded
+It says nothing about other widths, floats (including ``f16``
+storage-only / promote-to-``f32`` and no-FMA invention -- spec
+requirements, not proved here), conversions, constant-folded
 overflow / constant bad shifts (compile errors in the full spec; the
 oracle skeleton itself does no const folding), explicit
 ``wrapping_*``/``checked_*``/``saturating_*`` forms, or codegen/optimizer
@@ -75,6 +81,12 @@ I64_MAX = 2**63 - 1
 assert (ORACLE_MIN, ORACLE_MAX) == (I64_MIN, I64_MAX), (
     f"oracle bounds {(ORACLE_MIN, ORACLE_MAX)} != script bounds "
     f"{(I64_MIN, I64_MAX)}; refusing to verify against a different i64"
+)
+# SPEC-0001 Numerics / SEMANTICS.md §4: every runtime trap exits 101.
+TRAP_EXIT_CODE = 101
+assert Trap.exit_code == TRAP_EXIT_CODE, (
+    f"oracle Trap.exit_code={Trap.exit_code} != {TRAP_EXIT_CODE}; "
+    "refusing to verify against an oracle with a different trap exit code"
 )
 
 # Boundary corpus, in the order requested by the task.

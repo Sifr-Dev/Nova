@@ -94,25 +94,9 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(calls, {"parity": 1, "wrapped": 1})
         self.assertTrue(r2.from_cache)
 
-    def test_early_cutoff_generic(self):
-        engine, calls = _toy_engine()
-        engine.new_round()
-        engine.get(QueryKey("wrapped", ("4",)))
-        # 4 -> 6: parity recomputes (new source) but outputs the same
-        # fingerprint, so `wrapped` input is unchanged...
-        # (new key args here stand in for an edited source file)
-        engine.new_round()
-        before = engine.stats.snapshot()
-        engine.get(QueryKey("wrapped", ("6",)))
-        delta = engine.stats.delta(before)
-        self.assertEqual(calls["parity"], 2)     # parity(6) computed
-        self.assertEqual(calls["wrapped"], 1)    # wrapped(6): CAS hit, no exec
-        self.assertEqual(delta.computed, 1)
-
     def test_cutoff_counter_and_cas_survives_memo_clear(self):
-        engine, calls = _toy_engine()
-        src = {"n": 4}
         # a one-file-style graph: leaf reads src, top reads leaf's fp
+        src = {"n": 4}
         engine2 = QueryEngine()
         ran = []
         def leaf(e, key):
@@ -194,6 +178,26 @@ class TestEngine(unittest.TestCase):
         engine.new_round()
         with self.assertRaises(QueryCycleError):
             engine.get(QueryKey("selfish"))
+
+
+class TestRoundMemoization(unittest.TestCase):
+    def test_repeat_demand_within_round_runs_executor_once(self):
+        # Regression for the O(N^2) shape: a shared sub-query demanded
+        # by many parents in one round must execute (and resolve) once.
+        engine, calls = _toy_engine()
+        engine.new_round()
+        engine.get(QueryKey("wrapped", ("4",)))
+        engine.get(QueryKey("wrapped", ("4",)))
+        before = engine.stats.snapshot()
+        r = engine.get(QueryKey("wrapped", ("4",)))
+        delta = engine.stats.delta(before)
+        self.assertTrue(r.from_cache)
+        self.assertEqual(delta.computed, 0)
+        self.assertEqual(calls, {"parity": 1, "wrapped": 1})
+        # a new round re-resolves through the CAS (still no compute)
+        engine.new_round()
+        engine.get(QueryKey("wrapped", ("4",)))
+        self.assertEqual(calls, {"parity": 1, "wrapped": 1})
 
 
 class TestIncrementalChecker(unittest.TestCase):
@@ -310,6 +314,42 @@ class TestIncrementalChecker(unittest.TestCase):
         back = self.inc.check_all()
         self.assertNotIn("extra.nova", back)
         self.assertEqual(back, clean_check(self.sources))
+
+    def test_demand_shape_is_linear_not_quadratic(self):
+        # Regression for bench/INCREMENTAL-RESULTS (the 15x slowdown):
+        # at N=100 the old design issued 10,300 demands/round because
+        # every check re-demanded the index, which re-demanded every
+        # interface.  Now the index is built once per revision
+        # (demanding only changed files), repeat demands in a round
+        # hit the per-round memo, and an unchanged revision demands
+        # nothing at all.
+        n = 30
+        sources = {f"f{i:02d}.nova": f"pub fn f{i}(x: i64) -> i64 !{{}} {{ x + {i} }}\n"
+                   for i in range(n)}
+        inc = IncrementalChecker(sources)
+        self.assertEqual(inc.check_all(), clean_check(sources))
+
+        before = inc.engine.stats.snapshot()
+        self.assertEqual(inc.check_all(), clean_check(sources))
+        warm = inc.engine.stats.delta(before)
+        self.assertEqual(warm.demands, 0)
+        self.assertEqual(warm.computed, 0)
+
+        edited = dict(sources)
+        edited["f15.nova"] = edited["f15.nova"].replace("x + 15", "x + 99")
+        inc.set_sources(edited)
+        before = inc.engine.stats.snapshot()
+        self.assertEqual(inc.check_all(), clean_check(edited))
+        delta = inc.engine.stats.delta(before)
+        self.assertEqual(set(delta.computed_keys),
+                         {"interface(f15.nova)", "check(f15.nova)"})
+        self.assertLessEqual(delta.demands, 4 * n)
+        # Exact shape: n top-level checks + n index demands (one per
+        # check, served from the per-round memo after the first) + the
+        # 1 changed interface demanded by the index build.  Own
+        # interfaces are reused from the index cache for the identical
+        # source text, not re-demanded per check.
+        self.assertEqual(delta.demands, 2 * n + 1)
 
     def test_random_edit_sequences_match_clean(self):
         for seed in (42, 7, 1234):
