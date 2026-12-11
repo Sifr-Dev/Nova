@@ -394,15 +394,32 @@ class TestOracleLexerIsNotLossless(unittest.TestCase):
         self.assertNotEqual(recon, src)
         self.assertLess(len(recon), len(src))
 
-    def test_oracle_rejects_closure_pipe_fixtures(self):
-        # `|` (closure params) and char literals are outside the oracle
-        # subset (`src/oracle/lexer.py` non-goals); the Rust lexer
-        # accepts these files (see T1 corpus test).
-        for rel in ("examples/timers-periodic.nova",
-                    "conformance/legal/text_interpolation_display.nova"):
-            src = (ROOT / rel).read_text(encoding="utf-8")
-            with self.assertRaises(Exception, msg=rel):
-                self.tokenize(src)
+    def test_oracle_tokenises_but_is_lossy_on_former_closure_pipe_fixtures(self):
+        # Stale-premise pin (both original rejection reasons are gone):
+        # `|` is in the oracle lexer's `_SINGLE` operator set and char
+        # literals lex as one-scalar STRING tokens (token text "")
+        # in `src/oracle/lexer.py`, so `tokenize` now *accepts* both
+        # fixtures that this test formerly expected it to reject.
+        # They remain lossiness witnesses, not rejection witnesses:
+        # the oracle drops all whitespace/comments and empties
+        # STRING/char token text, so token-text concatenation
+        # cannot reproduce the source (cf. previous test).
+        src = (ROOT / "examples" / "timers-periodic.nova").read_text(
+            encoding="utf-8")
+        toks = self.tokenize(src)  # closure pipes tokenise, no raise
+        self.assertIn("|", [t.kind for t in toks])
+        self.assertNotEqual(
+            "".join(t.text for t in toks if t.kind != "EOF"), src)
+        # The other originally-paired fixture (char literal +
+        # interpolation) also tokenises now; its char literal is a
+        # decoded STRING value with empty token text.
+        src = (ROOT / "conformance" / "legal"
+               / "text_interpolation_display.nova").read_text(
+                   encoding="utf-8")
+        toks = self.tokenize(src)
+        self.assertIn("é", [t.value for t in toks if t.kind == "STRING"])
+        self.assertNotEqual(
+            "".join(t.text for t in toks if t.kind != "EOF"), src)
 
 
 # ---------------------------------------------------------------------------

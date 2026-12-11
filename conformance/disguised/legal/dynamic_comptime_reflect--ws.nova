@@ -3,7 +3,7 @@
 //   1
 //   0
 //   4
-struct Rect { w: i64, h: i64, }
+struct Rect { w: i64, h: i64 }
 comptime fn is_rect[T]() -> Bool {
  return type_id<T>() == type_id<Rect>();
 }

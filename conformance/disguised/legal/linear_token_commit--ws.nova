@@ -3,7 +3,7 @@
 // expect-output:
 //   42
 //   2
-struct CommitToken { staged: i64, }
+struct CommitToken { staged: i64 }
 impl CommitToken {
  fn begin(staged: i64) -> CommitToken !{} {
  return CommitToken { staged: staged };

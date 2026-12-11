@@ -18,6 +18,24 @@ Semantics pinned by SPEC-0001 (Numerics row) + text.md (Display row):
 Errors the real compiler would reject statically (type/name/arity) surface
 here as uncatchable Traps (exit 101) because this skeleton has no checker.
 
+Aggregates/match (GRAMMAR.md sections 3.4, 5.1, 5): `struct` decls with
+named fields, struct literals, field read/assign; `enum` decls with
+leading-dot variants (tuple payloads and struct-body variants), dotted
+`.Ctor` construction (plus the bare builtin `Ok`/`Err`/`Some`/`None`
+spellings the first10 examples use), and `match` with literal / binding /
+wildcard / ctor / struct / tuple patterns, `|` alternatives, `@` whole
+binds, and `when` guards (pattern modes `&`/`move`/`inout` are parsed and
+dropped -- there is no borrow/move checker). Aggregate values are trees:
+they are cloned on binding/assignment/call/return (SM-V2 host pinning),
+equality is structural and type-strict (bool is not int), and there is
+no Display for aggregates (IX-TYPE: Array/Tensor have none either).
+Minimal indexed/sequence support so examples/first10 02/07/08/09 run:
+list literals (flat -> Array, uniform nested -> Tensor), index reads and
+writes, `len`, an oracle-host `Vec` (push/pop/get/len), and
+`reshape`/`reshape_checked[Target]` (closed targets only). `fail e;` /
+`fail e` arms and postfix `?` convert at the fn/task boundary to a
+`Result.Err` (identity `From` only -- see README "Non-goals").
+
 Model B (GRAMMAR.md section 6) concurrency is wired through the
 deterministic cooperative scheduler in src/runtime/scheduler.py via the
 adapter in this module: every interpreter execution function is a Python
@@ -67,7 +85,9 @@ from .lexer import ParseError  # re-exported
 from .parser import I64_MAX, I64_MIN, parse
 
 __all__ = ["Trap", "FakeWorld", "Interpreter", "run_source", "display",
-           "RunResult", "ParseError", "HandleValue", "ChanValue"]
+           "RunResult", "ParseError", "HandleValue", "ChanValue",
+           "StructValue", "EnumValue", "ArrayValue", "TensorValue",
+           "TupleValue", "VecValue", "RangeValue"]
 
 
 def _load_scheduler():
@@ -93,7 +113,9 @@ _Cancelled = _sched.Cancelled
 _DeadlineExceeded = _sched.DeadlineExceeded
 _DeadlockError = _sched.DeadlockError
 _TaskFailed = _sched.TaskFailed
-_BUILTINS = {"print", "chan", "send", "recv", "sleep", "join"}
+_BUILTINS = {"print", "chan", "send", "recv", "sleep", "join",
+             "len", "chars", "to_string", "Vec", "reshape", "reshape_checked",
+             "Ok", "Err", "Some", "None"}
 
 
 class Trap(Exception):
@@ -104,12 +126,305 @@ class Trap(Exception):
         self.kind, self.message = kind, message
 
 
+_COLL_MODULE = "unset"
+
+
+def _collections_module():
+    """Lazy stdlib_collections (it imports Trap from this module, so a
+    top-level import here would be circular at first load)."""
+    global _COLL_MODULE
+    if _COLL_MODULE == "unset":
+        try:
+            from . import stdlib_collections as m
+        except Exception:
+            m = None
+        _COLL_MODULE = m
+    return _COLL_MODULE
+
+
+def _enum_view(v):
+    """(variant, args tuple, fields dict|None) for enum-shaped values:
+    our EnumValue, plus host Option Some/NONE (stdlib_collections)."""
+    if isinstance(v, EnumValue):
+        return (v.variant, tuple(v.args), v.fields)
+    m = _collections_module()
+    if m is not None:
+        if isinstance(v, m.Some):
+            return ("Some", (v.value,), None)
+        if type(v) is type(m.NONE):
+            return ("None", (), None)
+    return None
+
+
+def _is_vec_like(v) -> bool:
+    if isinstance(v, VecValue):
+        return True
+    m = _collections_module()
+    return m is not None and isinstance(v, m.Vec)
+
+
+def _seq_items(v):
+    """Element list for sequence values (Array/Tensor/Tuple/Vec/host Vec)."""
+    if isinstance(v, (ArrayValue, VecValue)):
+        return list(v.items)
+    if isinstance(v, TensorValue):
+        return list(v.flat)
+    if isinstance(v, TupleValue):
+        return list(v.items)
+    if isinstance(v, RangeValue):
+        return list(v)
+    m = _collections_module()
+    if m is not None and isinstance(v, m.Vec):
+        return v.to_list()
+    return None
+
+
+def _fields_equal(a, b) -> bool:
+    if (a is None) != (b is None):
+        return False
+    if a is None:
+        return True
+    return a.keys() == b.keys() and all(_values_equal(a[k], b[k]) for k in a)
+
+
+def _values_equal(a, b) -> bool:
+    """Type-strict structural equality (bool is not int; SM-V2 trees).
+    Cross-representation enum/Vec values compare by content, so a host
+    `Some(1)` equals `.Some(1)` and a host Vec equals an oracle Vec."""
+    if a is b:
+        return True
+    ea, eb = _enum_view(a), _enum_view(b)
+    if ea is not None or eb is not None:
+        return (ea is not None and eb is not None and ea[0] == eb[0]
+                and len(ea[1]) == len(eb[1])
+                and all(_values_equal(x, y) for x, y in zip(ea[1], eb[1]))
+                and _fields_equal(ea[2], eb[2]))
+    if _is_vec_like(a) and _is_vec_like(b):
+        sa, sb = _seq_items(a), _seq_items(b)
+        return len(sa) == len(sb) and all(_values_equal(x, y) for x, y in zip(sa, sb))
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, StructValue):
+        return a.type_name == b.type_name and _fields_equal(a.fields, b.fields)
+    if isinstance(a, EnumValue):  # unreachable (enum view above), kept for clarity
+        return (a.variant == b.variant and len(a.args) == len(b.args)
+                and all(_values_equal(x, y) for x, y in zip(a.args, b.args))
+                and _fields_equal(a.fields, b.fields))
+    if isinstance(a, ArrayValue):
+        return len(a.items) == len(b.items) and \
+            all(_values_equal(x, y) for x, y in zip(a.items, b.items))
+    if isinstance(a, TensorValue):
+        return a.shape == b.shape and len(a.flat) == len(b.flat) and \
+            all(_values_equal(x, y) for x, y in zip(a.flat, b.flat))
+    if isinstance(a, TupleValue):
+        return len(a.items) == len(b.items) and \
+            all(_values_equal(x, y) for x, y in zip(a.items, b.items))
+    if isinstance(a, VecValue):
+        return len(a.items) == len(b.items) and \
+            all(_values_equal(x, y) for x, y in zip(a.items, b.items))
+    if isinstance(a, RangeValue):
+        return (a.start == b.start and a.end == b.end
+                and a.inclusive == b.inclusive)
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
+
+def _clone(v):
+    """Tree-clone aggregate values (SM-V2). VecValue/host Vec are shared
+    containers (host precedent in stdlib_collections: construction copies
+    the container, elements are the values pushed); scalars, Chan and
+    Handle values pass through."""
+    if isinstance(v, StructValue):
+        return StructValue(v.type_name, {k: _clone(x) for k, x in v.fields.items()})
+    if isinstance(v, EnumValue):
+        return EnumValue(v.enum_name, v.variant,
+                         tuple(_clone(x) for x in v.args),
+                         None if v.fields is None else
+                         {k: _clone(x) for k, x in v.fields.items()})
+    if isinstance(v, ArrayValue):
+        return ArrayValue([_clone(x) for x in v.items])
+    if isinstance(v, TensorValue):
+        return TensorValue(v.shape, [_clone(x) for x in v.flat])
+    if isinstance(v, TupleValue):
+        return TupleValue(tuple(_clone(x) for x in v.items))
+    m = _collections_module()
+    if m is not None and isinstance(v, m.Some):
+        return m.Some(_clone(v.value))
+    return v
+
+
+class StructValue:
+    """A struct/tuple-struct tree value: nominal type + ordered fields."""
+    __slots__ = ("type_name", "fields")
+
+    def __init__(self, type_name, fields):
+        self.type_name, self.fields = type_name, dict(fields)
+
+    @property
+    def name(self):
+        return self.type_name
+
+    def __eq__(self, other):
+        return _values_equal(self, other) if isinstance(other, StructValue) else NotImplemented
+
+    def __repr__(self):
+        inner = ", ".join(f"{k}: {v!r}" for k, v in self.fields.items())
+        return f"{self.type_name} {{ {inner} }}"
+
+
+class EnumValue:
+    """An enum constructor value. `enum_name` is None when the constructor
+    was inferred (`.Ctor`) with no unique declared enum, or a builtin
+    (Option/Result); matching is by variant name (see README leniency)."""
+    __slots__ = ("enum_name", "variant", "args", "fields")
+
+    def __init__(self, enum_name, variant, args=(), fields=None):
+        self.enum_name, self.variant = enum_name, variant
+        self.args = tuple(args)
+        self.fields = None if fields is None else dict(fields)
+
+    @property
+    def payload(self):
+        return self.args
+
+    def __eq__(self, other):
+        return _values_equal(self, other) if _enum_view(other) is not None else NotImplemented
+
+    def __repr__(self):
+        if self.fields is not None:
+            inner = ", ".join(f"{k}: {v!r}" for k, v in self.fields.items())
+            return f".{self.variant} {{ {inner} }}"
+        if self.args:
+            return f".{self.variant}({', '.join(repr(x) for x in self.args)})"
+        return f".{self.variant}"
+
+
+class ArrayValue:
+    """Fixed-size 1-D sequence from a flat list literal / reshape target."""
+    __slots__ = ("items",)
+
+    def __init__(self, items):
+        self.items = list(items)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    def __eq__(self, other):
+        return _values_equal(self, other) if isinstance(other, ArrayValue) else NotImplemented
+
+    def __repr__(self):
+        return f"ArrayValue({self.items!r})"
+
+
+class TensorValue:
+    """Row-major multi-D sequence: `shape` dims + flat element list."""
+    __slots__ = ("shape", "flat")
+
+    def __init__(self, shape, flat):
+        self.shape, self.flat = tuple(shape), list(flat)
+
+    @property
+    def items(self):
+        return self.flat
+
+    def __len__(self):
+        return len(self.flat)
+
+    def __iter__(self):
+        return iter(self.flat)
+
+    def __eq__(self, other):
+        return _values_equal(self, other) if isinstance(other, TensorValue) else NotImplemented
+
+    def __repr__(self):
+        return f"TensorValue(shape={self.shape!r}, flat={self.flat!r})"
+
+
+class TupleValue:
+    __slots__ = ("items",)
+
+    def __init__(self, items):
+        self.items = tuple(items)
+
+    def __len__(self):
+        return len(self.items)
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    def __eq__(self, other):
+        return _values_equal(self, other) if isinstance(other, TupleValue) else NotImplemented
+
+    def __repr__(self):
+        return f"TupleValue({self.items!r})"
+
+
+class VecValue:
+    """Oracle-host Vec<T>: a shared mutable container (push/pop/get/len).
+    `capacity` is a validated hint only; it never affects len/contents."""
+    __slots__ = ("items", "capacity")
+
+    def __init__(self, items=(), capacity=None):
+        self.items, self.capacity = list(items), capacity
+
+    def __len__(self):
+        return len(self.items)
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    def __eq__(self, other):
+        return _values_equal(self, other) if _is_vec_like(other) else NotImplemented
+
+    def __repr__(self):
+        return f"VecValue({self.items!r})"
+
+
+class RangeValue:
+    """Closed integer range `a..b` / `a..=b` (immutable; `for` iterates it
+    by counter without materializing, other sequence uses snapshot it)."""
+    __slots__ = ("start", "end", "inclusive")
+
+    def __init__(self, start, end, inclusive=False):
+        self.start, self.end, self.inclusive = start, end, bool(inclusive)
+
+    def __iter__(self):
+        cur = self.start
+        while (cur <= self.end) if self.inclusive else (cur < self.end):
+            yield cur
+            if self.inclusive and cur == self.end:
+                break
+            cur += 1
+
+    def __eq__(self, other):
+        return _values_equal(self, other) if isinstance(other, RangeValue) else NotImplemented
+
+    def __repr__(self):
+        return f"RangeValue({self.start}..{'=' if self.inclusive else ''}{self.end})"
+
+
 def display(value) -> str:
     if type(value) is bool: return "true" if value else "false"
     if type(value) is int: return str(value)
     if type(value) is str: return value
     if value is None: return ""
-    raise Trap("type", f"value of type {type(value).__name__} has no Display")
+    # Aggregates have no Display in this subset (IX-TYPE pins Array/Tensor
+    # as no-Display; struct/enum/tuple follow the same rule here).
+    raise Trap("type", f"value of type {_typename(value)} has no Display")
 
 
 def _is_int(v): return type(v) is int
@@ -123,6 +438,15 @@ def _typename(v) -> str:
     if v is None: return "Unit"
     if isinstance(v, HandleValue): return "Handle"
     if isinstance(v, ChanValue): return "Chan"
+    if isinstance(v, StructValue): return v.type_name
+    if isinstance(v, EnumValue):
+        return f"{v.enum_name}.{v.variant}" if v.enum_name else v.variant
+    if isinstance(v, ArrayValue): return "Array"
+    if isinstance(v, TensorValue): return "Tensor"
+    if isinstance(v, TupleValue): return "tuple"
+    if isinstance(v, RangeValue): return "Range"
+    if _is_vec_like(v): return "Vec"
+    if _enum_view(v) is not None: return "Option"
     return type(v).__name__
 
 
@@ -147,6 +471,10 @@ class FakeWorld:
 
 
 class _Return(Exception):
+    def __init__(self, value): self.value = value
+class _Fail(Exception):
+    """`fail e` / `?`-on-Err unwind: converted to Err(e) at the innermost
+    fn/task boundary (SM-R6). Identity From conversion only."""
     def __init__(self, value): self.value = value
 class _Break(Exception): pass
 class _Continue(Exception): pass
@@ -208,6 +536,8 @@ def _convert_sched_error(e) -> Exception:
     should observe: oracle Trap / scheduler Cancelled / DeadlineExceeded."""
     if isinstance(e, Trap):
         return e
+    if isinstance(e, _Fail):  # defensive: fn/task boundaries convert _Fail first
+        return Trap("fail-escaped", "fail/? escaped its fn/task boundary")
     if isinstance(e, _TrapError):
         return Trap(e.kind, e.message)
     if isinstance(e, _TaskFailed):
@@ -250,6 +580,9 @@ class RunResult:
 @dataclass
 class Interpreter:
     functions: dict = field(default_factory=dict)
+    structs: dict = field(default_factory=dict)       # name -> StructDecl
+    enums: dict = field(default_factory=dict)         # name -> EnumDecl
+    enum_variants: dict = field(default_factory=dict) # variant -> [(enum, EnumVariant)]
     world: FakeWorld = field(default_factory=FakeWorld)
     max_steps: int = 1_000_000
     steps: int = 0
@@ -257,9 +590,35 @@ class Interpreter:
     # -- entry points --
     def load(self, decls: list) -> None:
         for d in decls:
-            if d.name in self.functions:
-                raise Trap("duplicate-fn", f"fn {d.name!r} defined twice")
-            self.functions[d.name] = d
+            if isinstance(d, A.FnDecl):
+                if d.name in self.functions:
+                    raise Trap("duplicate-fn", f"fn {d.name!r} defined twice")
+                self.functions[d.name] = d
+            elif isinstance(d, A.StructDecl):
+                if d.name in self.structs or d.name in self.enums:
+                    raise Trap("duplicate-type", f"type {d.name!r} defined twice")
+                if len(set(d.fields)) != len(d.fields):
+                    raise Trap("duplicate-field",
+                               f"struct {d.name!r} declares a field twice")
+                self.structs[d.name] = d
+            elif isinstance(d, A.EnumDecl):
+                if d.name in self.structs or d.name in self.enums:
+                    raise Trap("duplicate-type", f"type {d.name!r} defined twice")
+                seen = set()
+                for v in d.variants:
+                    if v.name in seen:
+                        raise Trap("duplicate-variant",
+                                   f"enum {d.name!r} declares variant .{v.name} twice")
+                    seen.add(v.name)
+                    if v.struct_fields is not None and \
+                            len(set(v.struct_fields)) != len(v.struct_fields):
+                        raise Trap("duplicate-field",
+                                   f"enum {d.name!r} variant .{v.name} declares a field twice")
+                self.enums[d.name] = d
+                for v in d.variants:
+                    self.enum_variants.setdefault(v.name, []).append((d, v))
+            else:
+                raise Trap("internal", f"unknown declaration {type(d).__name__}")
 
     def run_main(self):
         """Legacy synchronous entry: drives fn main() through the scheduler
@@ -344,16 +703,134 @@ class Interpreter:
         for label, _v in labelled_args:
             if label is not None:
                 raise Trap("type", f"labelled argument {label!r} unsupported for {what} "
-                                   "(only chan(capacity: N) takes a label)")
+                                   "(only chan/Vec(capacity: N) take a label)")
+
+    # -- aggregate places (field/index read+write helpers) --
+    def _require_mutable_place(self, target, env: _Env):
+        """Field/index assignment needs a mutable root binding. A place
+        rooted in a temporary (call result) has no binding to check and
+        is leniently allowed -- the value is discarded after the write."""
+        root = target
+        while isinstance(root, (A.Field, A.Index)):
+            root = root.obj
+        if not isinstance(root, A.Var):
+            return
+        bind = self._lookup(env.scopes, root.name)
+        if bind is None:
+            raise Trap("unbound", f"assignment to unbound name {root.name!r}")
+        if not bind.mutable:
+            raise Trap("immutable", f"cannot assign to a field/element of immutable {root.name!r}")
+
+    @staticmethod
+    def _get_field(obj, name):
+        # Live place reference: binding boundaries (let/assign/args/return)
+        # clone, so `p.inner.x = 1` and `let q = p.inner` both behave.
+        if isinstance(obj, StructValue):
+            if name not in obj.fields:
+                raise Trap("no-field", f"struct {obj.type_name!r} has no field {name!r}")
+            return obj.fields[name]
+        if isinstance(obj, EnumValue) and obj.fields is not None:
+            if name not in obj.fields:
+                raise Trap("no-field",
+                           f"enum variant .{obj.variant} has no field {name!r}")
+            return obj.fields[name]
+        raise Trap("type", f"{_typename(obj)} has no field {name!r}")
+
+    @staticmethod
+    def _set_field(obj, name, value):
+        if isinstance(obj, StructValue):
+            if name not in obj.fields:
+                raise Trap("no-field", f"struct {obj.type_name!r} has no field {name!r}")
+            obj.fields[name] = value
+            return
+        if isinstance(obj, EnumValue) and obj.fields is not None:
+            if name not in obj.fields:
+                raise Trap("no-field",
+                           f"enum variant .{obj.variant} has no field {name!r}")
+            obj.fields[name] = value
+            return
+        raise Trap("type", f"{_typename(obj)} has no field {name!r} to assign")
+
+    @staticmethod
+    def _require_index(v, what="index"):
+        if not _is_int(v):
+            raise Trap("type", f"{what} must be i64, got {_typename(v)}")
+        return v
+
+    @staticmethod
+    def _bounds(i, n, what="index"):
+        if not 0 <= i < n:
+            raise Trap("index-out-of-bounds",
+                       f"{what} {i} out of bounds (length {n})")
+        return i
+
+    def _tensor_offset(self, tensor: TensorValue, indices) -> int:
+        """Row-major offset: either one flat index (07-tensor-index puts
+        `t[4]` beside `t[1, 2]`) or one index per dimension."""
+        if len(indices) == 1:
+            return self._bounds(indices[0], len(tensor.flat), "flat index")
+        if len(indices) != len(tensor.shape):
+            raise Trap("arity", f"Tensor with shape {tensor.shape} takes "
+                                f"{len(tensor.shape)} index(es) (or 1 flat), "
+                                f"got {len(indices)}")
+        offset = 0
+        for ix, dim in zip(indices, tensor.shape):
+            offset = offset * dim + self._bounds(ix, dim)
+        return offset
+
+    def _get_index(self, obj, indices):
+        indices = [self._require_index(i) for i in indices]
+        if isinstance(obj, ArrayValue):
+            if len(indices) != 1:
+                raise Trap("arity", f"Array takes 1 index, got {len(indices)}")
+            return obj.items[self._bounds(indices[0], len(obj.items))]
+        if isinstance(obj, TensorValue):
+            return obj.flat[self._tensor_offset(obj, indices)]
+        if _is_vec_like(obj):
+            if len(indices) != 1:
+                raise Trap("arity", f"Vec takes 1 index, got {len(indices)}")
+            items = _seq_items(obj)
+            return items[self._bounds(indices[0], len(items))]
+        raise Trap("type", f"{_typename(obj)} cannot be indexed")
+
+    def _set_index(self, obj, indices, value):
+        indices = [self._require_index(i) for i in indices]
+        if isinstance(obj, ArrayValue):
+            if len(indices) != 1:
+                raise Trap("arity", f"Array takes 1 index, got {len(indices)}")
+            obj.items[self._bounds(indices[0], len(obj.items))] = value
+            return
+        if isinstance(obj, TensorValue):
+            obj.flat[self._tensor_offset(obj, indices)] = value
+            return
+        if isinstance(obj, VecValue):
+            if len(indices) != 1:
+                raise Trap("arity", f"Vec takes 1 index, got {len(indices)}")
+            obj.items[self._bounds(indices[0], len(obj.items))] = value
+            return
+        if _is_vec_like(obj):  # host Vec from stdlib_collections
+            if len(indices) != 1:
+                raise Trap("arity", f"Vec takes 1 index, got {len(indices)}")
+            obj[indices[0]] = value  # host __setitem__ traps OOB itself
+            return
+        raise Trap("type", f"{_typename(obj)} cannot be indexed for assignment")
 
     # -- function calls (generator core) --
     def _call_function_gen(self, name: str, arg_values: list, env: _Env):
         decl = self.functions[name]
-        env.scopes.append({p: _Binding(v, False) for p, v in zip(decl.params, arg_values)})
+        # Aggregate args/returns are tree-cloned (SM-V2): mutating a field
+        # of the callee's copy never aliases the caller's value.
+        muts = decl.param_mutable
+        if len(muts) != len(decl.params):
+            muts = [False] * len(decl.params)
+        env.scopes.append({p: _Binding(_clone(v), m)
+                           for p, v, m in zip(decl.params, arg_values, muts)})
         try:
-            return (yield from self._exec_block(decl.body, env))
+            return _clone((yield from self._exec_block(decl.body, env)))
         except _Return as r:
-            return r.value
+            return _clone(r.value)
+        except _Fail as f:
+            return EnumValue("Result", "Err", (_clone(f.value),))
         finally:
             env.scopes.pop()
 
@@ -417,15 +894,35 @@ class Interpreter:
         self._step()
         if isinstance(stmt, A.Let):
             value = yield from self._eval(stmt.value, env)  # RHS before binding (outer x visible)
-            env.scopes[-1][stmt.name] = _Binding(value, stmt.mutable)
+            env.scopes[-1][stmt.name] = _Binding(_clone(value), stmt.mutable)
             return None
         if isinstance(stmt, A.Assign):
             value = yield from self._eval(stmt.value, env)
             bind = self._lookup(env.scopes, stmt.name)
             if bind is None: raise Trap("unbound", f"assignment to unbound name {stmt.name!r}")
             if not bind.mutable: raise Trap("immutable", f"cannot assign to immutable {stmt.name!r}")
-            bind.value = value
+            bind.value = _clone(value)
             return None
+        if isinstance(stmt, A.FieldAssign):
+            obj = yield from self._eval(stmt.obj, env)
+            value = yield from self._eval(stmt.value, env)
+            self._require_mutable_place(stmt.obj, env)
+            self._set_field(obj, stmt.name, _clone(value))
+            return None
+        if isinstance(stmt, A.IndexAssign):
+            obj = yield from self._eval(stmt.obj, env)
+            indices = []
+            for ix in stmt.indices:
+                indices.append((yield from self._eval(ix, env)))
+            value = yield from self._eval(stmt.value, env)
+            self._require_mutable_place(stmt.obj, env)
+            self._set_index(obj, indices, _clone(value))
+            return None
+        if isinstance(stmt, A.Fail):
+            fail_value = yield from self._eval(stmt.value, env)
+            raise _Fail(fail_value)
+        if isinstance(stmt, A.BlockStmt):
+            return (yield from self._exec_block(stmt, env))
         if isinstance(stmt, A.Defer):
             if not env.defer_frames:
                 raise Trap("internal", "defer outside any block frame")
@@ -446,11 +943,65 @@ class Interpreter:
                 except _Break: break
                 except _Continue: continue
             return None
+        if isinstance(stmt, A.For):
+            return (yield from self._exec_for(stmt, env))
         if isinstance(stmt, A.Break): raise _Break()
         if isinstance(stmt, A.Continue): raise _Continue()
         if isinstance(stmt, A.Return):
             raise _Return(None if stmt.value is None else (yield from self._eval(stmt.value, env)))
         raise Trap("internal", f"unknown statement {type(stmt).__name__}")
+
+    def _exec_for(self, stmt: A.For, env: _Env):
+        """for pat in iter { body }: the iterable evaluates once, L-to-R.
+        Collections snapshot at loop head; ranges iterate by counter,
+        test-before-step, so `a..=i64::MAX` terminates without computing
+        b+1 (Q5). Each iteration gets a fresh frame (SC-LP): the pattern
+        bindings live in their own scope around the body's block frame,
+        so break/continue/return/fail/trap unwind per-iteration defers
+        exactly like `while` bodies do."""
+        iterable = yield from self._eval(stmt.iterable, env)
+        if isinstance(iterable, RangeValue):
+            cur, end, incl = iterable.start, iterable.end, iterable.inclusive
+            while True:
+                if (cur > end) if incl else (cur >= end):
+                    break
+                self._step()
+                if (yield from self._for_iteration(stmt, cur, env)) == "break":
+                    break
+                if incl and cur == end:
+                    break
+                cur += 1
+            return None
+        items = _seq_items(iterable)
+        if items is None:
+            if type(iterable) is str:
+                raise Trap("type", "for over Str/String directly is not "
+                                   "supported (use for c in chars(s))")
+            raise Trap("type", f"for needs a collection, range, or "
+                               f"chars(...), got {_typename(iterable)}")
+        for item in list(items):  # snapshot: mutation in the body is unseen
+            self._step()
+            if (yield from self._for_iteration(stmt, item, env)) == "break":
+                break
+        return None
+
+    def _for_iteration(self, stmt: A.For, item, env: _Env):
+        """One iteration: pattern-bind the element (cloned, fresh scope),
+        run the body block; _Break/_Continue become 'break'/'continue'."""
+        bindings = self._match_pattern(item, stmt.pattern)
+        if bindings is None:
+            raise Trap("pattern", "for-loop pattern does not match an element")
+        env.scopes.append({k: _Binding(_clone(v), stmt.mutable)
+                           for k, v in bindings.items()})
+        try:
+            yield from self._exec_block(stmt.body, env)
+        except _Break:
+            return "break"
+        except _Continue:
+            return "continue"
+        finally:
+            env.scopes.pop()
+        return None
 
     def _exec_if(self, stmt: A.If, env: _Env):
         if self._require_bool((yield from self._eval(stmt.cond, env)), "if condition"):
@@ -544,9 +1095,11 @@ class Interpreter:
         def _task(ctx):
             child = _Env(ctx=ctx, scopes=[dict(s) for s in snapshot])
             try:
-                return (yield from interp._exec_block(block, child))
+                return _clone((yield from interp._exec_block(block, child)))
             except _Return as r:
-                return r.value  # lenient: return inside spawn = task tail
+                return _clone(r.value)  # lenient: return inside spawn = task tail
+            except _Fail as f:  # fail/? targets the task outcome (SM-R6b)
+                return EnumValue("Result", "Err", (_clone(f.value),))
             except (_Break, _Continue):
                 raise Trap("task-boundary",
                            "break/continue inside spawn{} has no loop in the spawned task")
@@ -572,7 +1125,7 @@ class Interpreter:
             hv.delivered = True
             raise _convert_sched_error(e)
         hv.delivered = True
-        return value
+        return _clone(value)
 
     # -- select --
     def _is_builtin_name(self, name, env: _Env) -> bool:
@@ -687,10 +1240,37 @@ class Interpreter:
         self._step()
         if isinstance(expr, A.IntLit): return expr.value
         if isinstance(expr, A.StrLit): return expr.value
+        if isinstance(expr, A.InterpStr):
+            # TX-INTERP: holes evaluate L-to-R, each formatted with Display
+            # (display() traps "type" for values without one, e.g. Array).
+            out = []
+            for part in expr.parts:
+                if isinstance(part, A.StrLit):
+                    out.append(part.value)
+                else:
+                    out.append(display((yield from self._eval(part, env))))
+            return "".join(out)
+        if isinstance(expr, A.Range):
+            if expr.start is None or expr.end is None:
+                raise Trap("type", "open-ended ranges (a.. / ..b) need a "
+                                   "slice position, which the oracle does "
+                                   "not support; give both endpoints")
+            start = yield from self._eval(expr.start, env)
+            end = yield from self._eval(expr.end, env)
+            if not _is_int(start) or not _is_int(end):
+                raise Trap("type", f"range endpoints must be i64, got "
+                                   f"{_typename(start)} and {_typename(end)}")
+            return RangeValue(start, end, expr.inclusive)
         if isinstance(expr, A.BoolLit): return expr.value
         if isinstance(expr, A.Var):
             bind = self._lookup(env.scopes, expr.name)
-            if bind is None: raise Trap("unbound", f"unbound name {expr.name!r}")
+            if bind is None:
+                # Bare builtin unit ctors (`None` in first10/09): a bound
+                # variable or user fn of the same name shadows this.
+                if expr.name in ("Some", "None", "Ok", "Err") \
+                        and expr.name not in self.functions:
+                    return self._make_ctor_value(expr.name, [])
+                raise Trap("unbound", f"unbound name {expr.name!r}")
             return bind.value
         if isinstance(expr, A.Unary):
             v = yield from self._eval(expr.operand, env)
@@ -705,7 +1285,39 @@ class Interpreter:
             return (yield from self._eval_method(expr, env))
         if isinstance(expr, A.Field):
             obj = yield from self._eval(expr.obj, env)
-            raise Trap("type", f"{_typename(obj)} has no field {expr.name!r} in this subset")
+            return self._get_field(obj, expr.name)
+        if isinstance(expr, A.UnitLit):
+            return None
+        if isinstance(expr, A.StructLit):
+            return (yield from self._eval_struct_lit(expr, env))
+        if isinstance(expr, A.CtorExpr):
+            return (yield from self._eval_ctor(expr, env))
+        if isinstance(expr, A.ListLit):
+            return (yield from self._eval_list_lit(expr, env))
+        if isinstance(expr, A.TupleLit):
+            items = []
+            for it in expr.items:
+                items.append((yield from self._eval(it, env)))
+            return TupleValue(tuple(items))
+        if isinstance(expr, A.Index):
+            obj = yield from self._eval(expr.obj, env)
+            indices = []
+            for ix in expr.indices:
+                indices.append((yield from self._eval(ix, env)))
+            return self._get_index(obj, indices)
+        if isinstance(expr, A.Match):
+            return (yield from self._eval_match(expr, env))
+        if isinstance(expr, A.Try):
+            v = yield from self._eval(expr.expr, env)
+            view = _enum_view(v)
+            if view is not None and view[0] == "Ok" and view[2] is None and len(view[1]) == 1:
+                return view[1][0]
+            if view is not None and view[0] == "Err" and view[2] is None and len(view[1]) == 1:
+                raise _Fail(view[1][0])
+            raise Trap("type", f"`?` needs a Result value, got {_typename(v)} "
+                               "(`?` does not apply to Option)")
+        if isinstance(expr, A.Fail):
+            raise _Fail((yield from self._eval(expr.value, env)))
         if isinstance(expr, A.Spawn):
             return self._spawn(expr, env)
         if isinstance(expr, A.Scope):
@@ -716,6 +1328,232 @@ class Interpreter:
         if isinstance(expr, A.Select):
             return (yield from self._eval_select(expr, env))
         raise Trap("internal", f"unknown expression {type(expr).__name__}")
+
+    # -- struct/enum construction, list literals, match --
+    @staticmethod
+    def _validate_field_inits(owner, declared, inits):
+        """inits: [(field, value)] already evaluated L-to-R (side effects
+        precede these traps, mirroring call arity). Returns ordered dict."""
+        seen = {}
+        for fname, v in inits:
+            if fname in seen:
+                raise Trap("duplicate-field", f"{owner} field {fname!r} given twice")
+            if fname not in declared:
+                raise Trap("no-field", f"{owner} has no field {fname!r}")
+            seen[fname] = v
+        missing = [f for f in declared if f not in seen]
+        if missing:
+            raise Trap("missing-field",
+                       f"{owner} missing field(s): {', '.join(missing)}")
+        return {f: seen[f] for f in declared}
+
+    def _eval_struct_lit(self, expr: A.StructLit, env: _Env):
+        inits = []
+        for fname, fexpr in expr.inits:  # field inits evaluate in source order
+            inits.append((fname, (yield from self._eval(fexpr, env))))
+        decl = self.structs.get(expr.name)
+        if decl is None:
+            raise Trap("unbound", f"unknown struct {expr.name!r}")
+        fields = self._validate_field_inits(f"struct {expr.name!r}", decl.fields, inits)
+        return StructValue(expr.name, fields)
+
+    def _eval_ctor(self, expr: A.CtorExpr, env: _Env):
+        if expr.struct_inits is not None:
+            inits = []
+            for fname, fexpr in expr.struct_inits:
+                inits.append((fname, (yield from self._eval(fexpr, env))))
+            candidates = self.enum_variants.get(expr.variant, [])
+            struct_cands = [(e, v) for e, v in candidates if v.struct_fields is not None]
+            if not struct_cands:
+                if candidates:
+                    raise Trap("type", f".{expr.variant} is not a struct variant")
+                raise Trap("unbound", f"unknown enum variant .{expr.variant} (struct form)")
+            init_names = {f for f, _v in inits}
+            chosen = next(((e, v) for e, v in struct_cands
+                           if set(v.struct_fields) == init_names), struct_cands[0])
+            fields = self._validate_field_inits(
+                f"enum variant .{expr.variant}", chosen[1].struct_fields, inits)
+            return EnumValue(chosen[0].name, expr.variant, (), fields)
+        labelled = yield from self._eval_args(expr.args or [], env)
+        self._reject_labels(labelled, f".{expr.variant}()")
+        return self._make_ctor_value(expr.variant, [v for _l, v in labelled])
+
+    def _make_ctor_value(self, variant, args):
+        args = tuple(_clone(v) for v in args)
+        candidates = self.enum_variants.get(variant, [])
+        if candidates:
+            fits = [(e, v) for e, v in candidates
+                    if v.struct_fields is None and v.arity == len(args)]
+            if fits:
+                enum_name = fits[0][0].name if len(fits) == 1 else None
+                return EnumValue(enum_name, variant, args)
+            _e, first = candidates[0]
+            if first.struct_fields is not None:
+                raise Trap("arity", f".{variant} is a struct variant "
+                                    f"({', '.join(first.struct_fields)}); "
+                                    "use .Ctor { field: value } form")
+            raise Trap("arity", f".{variant} takes {first.arity} argument(s), "
+                                f"got {len(args)}")
+        builtin = {"Some": ("Option", 1), "None": ("Option", 0),
+                   "Ok": ("Result", 1), "Err": ("Result", 1)}.get(variant)
+        if builtin is not None:
+            enum_name, arity = builtin
+            if len(args) != arity:
+                raise Trap("arity", f"{variant} takes {arity} argument(s), got {len(args)}")
+            return EnumValue(enum_name, variant, args)
+        # No declared/builtin variant: lenient inferred constructor (the
+        # oracle tracks no expected type, so `.Ctor` cannot be resolved).
+        return EnumValue(None, variant, args)
+
+    def _eval_list_lit(self, expr: A.ListLit, env: _Env):
+        values = []
+        for it in expr.items:
+            values.append((yield from self._eval(it, env)))
+        if not values:
+            return ArrayValue([])
+        if any(isinstance(v, TensorValue) for v in values):
+            if not all(isinstance(v, TensorValue) for v in values):
+                raise Trap("type", "list literal mixes tensor and non-tensor elements")
+            if len({v.shape for v in values}) != 1:
+                raise Trap("type", "ragged tensor literal: element shapes differ")
+            flat = [x for v in values for x in v.flat]
+            return TensorValue((len(values),) + values[0].shape, flat)
+        if any(isinstance(v, ArrayValue) for v in values):
+            if not all(isinstance(v, ArrayValue) for v in values):
+                raise Trap("type", "list literal mixes array and non-array elements")
+            if len({len(v.items) for v in values}) != 1:
+                raise Trap("type", "ragged nested list literal: row lengths differ")
+            flat = [x for v in values for x in v.items]
+            return TensorValue((len(values), len(values[0].items)), flat)
+        return ArrayValue(values)
+
+    def _eval_match(self, expr: A.Match, env: _Env):
+        scrutinee = yield from self._eval(expr.scrutinee, env)  # evaluated once
+        for arm in expr.arms:  # top-to-bottom; first test+guard wins (SM-R7)
+            for alt in arm.alternatives:
+                bindings = self._match_pattern(scrutinee, alt)
+                if bindings is None:
+                    continue
+                env.scopes.append({k: _Binding(_clone(v), False)
+                                   for k, v in bindings.items()})
+                try:
+                    if arm.guard is not None and not self._require_bool(
+                            (yield from self._eval(arm.guard, env)), "match guard"):
+                        continue  # finally pops this arm's bindings; try next
+                    if isinstance(arm.result, A.BlockStmt):
+                        return (yield from self._exec_block(arm.result, env))
+                    return (yield from self._eval(arm.result, env))
+                finally:
+                    env.scopes.pop()
+        raise Trap("match-non-exhaustive",
+                   "no match arm matched the scrutinee "
+                   "(real Nova rejects this statically: NOVA-TYPE011)")
+
+    @staticmethod
+    def _merge_bindings(base, extra):
+        for k, v in extra.items():
+            if k in base:
+                raise Trap("duplicate-binding", f"pattern binds {k!r} twice")
+            base[k] = v
+        return base
+
+    def _match_pattern(self, value, pat):
+        """Pure test phase (SM-R7): bindings dict on success, None on no
+        match. Variant-shape mismatches on a matched variant trap."""
+        if isinstance(pat, A.ModePat):  # modes parsed/dropped (no checker)
+            return self._match_pattern(value, pat.subpattern)
+        if isinstance(pat, A.OrPat):
+            for alt in pat.alternatives:
+                got = self._match_pattern(value, alt)
+                if got is not None:
+                    return got
+            return None
+        if isinstance(pat, A.AtPat):
+            got = self._match_pattern(value, pat.subpattern)
+            if got is None:
+                return None
+            if pat.name in got:
+                raise Trap("duplicate-binding", f"pattern binds {pat.name!r} twice")
+            got[pat.name] = value  # whole scrutinee (cloned at arm entry)
+            return got
+        if isinstance(pat, A.WildcardPat):
+            return {}
+        if isinstance(pat, A.BindPat):
+            return {pat.name: value}
+        if isinstance(pat, A.LitPat):
+            if type(value) is type(pat.value) and value == pat.value:
+                return {}
+            return None
+        if isinstance(pat, A.TuplePat):
+            if not isinstance(value, TupleValue):
+                return None
+            if len(pat.subpatterns) != len(value.items):
+                raise Trap("pattern-arity",
+                           f"tuple pattern has {len(pat.subpatterns)} element(s), "
+                           f"the value has {len(value.items)}")
+            out: dict = {}
+            for sub, item in zip(pat.subpatterns, value.items):
+                got = self._match_pattern(item, sub)
+                if got is None:
+                    return None
+                self._merge_bindings(out, got)
+            return out
+        if isinstance(pat, A.CtorPat):
+            view = _enum_view(value)
+            if view is None or view[0] != pat.variant:
+                return None
+            args, fields = view[1], view[2]
+            if pat.struct_fields is not None:
+                if fields is None:
+                    raise Trap("pattern", f".{pat.variant} carries a tuple "
+                                          "payload, not struct fields")
+                out = {}
+                for fname, sub in pat.struct_fields:
+                    # `..` (rest) is parsed but not enforced/needed: the
+                    # literal-side validation guarantees every declared
+                    # field is present, and unlisted fields are ignored.
+                    if fname not in fields:
+                        raise Trap("no-field",
+                                   f"enum variant .{pat.variant} has no field {fname!r}")
+                    got = self._match_pattern(fields[fname], sub)
+                    if got is None:
+                        return None
+                    self._merge_bindings(out, got)
+                return out
+            if pat.subpatterns is not None:
+                if fields is not None:
+                    raise Trap("pattern", f".{pat.variant} is a struct variant; "
+                                          "use a struct pattern")
+                if len(pat.subpatterns) != len(args):
+                    raise Trap("pattern-arity",
+                               f".{pat.variant} pattern has {len(pat.subpatterns)} "
+                               f"value(s), the value carries {len(args)}")
+                out = {}
+                for sub, item in zip(pat.subpatterns, args):
+                    got = self._match_pattern(item, sub)
+                    if got is None:
+                        return None
+                    self._merge_bindings(out, got)
+                return out
+            if fields is None and args:
+                raise Trap("pattern-arity",
+                           f".{pat.variant} unit pattern, the value carries "
+                           f"{len(args)} payload(s)")
+            return {}
+        if isinstance(pat, A.StructPat):
+            if not isinstance(value, StructValue) or value.type_name != pat.type_name:
+                return None
+            out = {}
+            for fname, sub in pat.fields:
+                if fname not in value.fields:
+                    raise Trap("no-field",
+                               f"struct {pat.type_name!r} has no field {fname!r}")
+                got = self._match_pattern(value.fields[fname], sub)
+                if got is None:
+                    return None
+                self._merge_bindings(out, got)
+            return out
+        raise Trap("internal", f"unknown pattern {type(pat).__name__}")
 
     def _eval_binary(self, expr: A.Binary, env: _Env):
         op = expr.op
@@ -731,9 +1569,23 @@ class Interpreter:
         right = yield from self._eval(expr.right, env)  # ...then right, always in this order
         ints = _is_int(left) and _is_int(right)
         if op == "==" or op == "!=":
+            # Structural equality (SEMANTICS.md delta-cmp): aggregates compare
+            # by content; mismatched categories are a type trap, as before.
+            lea, leb = _enum_view(left), _enum_view(right)
+            if lea is not None or leb is not None:
+                if lea is None or leb is None:
+                    raise Trap("type", f"cannot compare {_typename(left)} with {_typename(right)}")
+                eq = _values_equal(left, right)
+                return eq if op == "==" else not eq
+            if _is_vec_like(left) or _is_vec_like(right):
+                if not (_is_vec_like(left) and _is_vec_like(right)):
+                    raise Trap("type", f"cannot compare {_typename(left)} with {_typename(right)}")
+                eq = _values_equal(left, right)
+                return eq if op == "==" else not eq
             if type(left) is not type(right) and not (left is None and right is None):
                 raise Trap("type", f"cannot compare {type(left).__name__} with {type(right).__name__}")
-            return (left == right) if op == "==" else (left != right)
+            eq = _values_equal(left, right)
+            return eq if op == "==" else not eq
         if op in ("<", "<=", ">", ">="):
             if not (ints or (type(left) is str and type(right) is str)):
                 raise Trap("type", f"'{op}' needs two ints or two strings")
@@ -782,7 +1634,8 @@ class Interpreter:
             raise Trap("type", "only named functions can be called in this subset")
         labelled_args = yield from self._eval_args(expr.args, env)
         if is_builtin:
-            return (yield from self._eval_builtin(name, labelled_args, env))
+            return (yield from self._eval_builtin(name, labelled_args, env,
+                                                  getattr(expr, "type_args", [])))
         self._reject_labels(labelled_args, f"call to {name}()")
         args = [v for _l, v in labelled_args]
         decl = self.functions[name]
@@ -790,10 +1643,35 @@ class Interpreter:
             raise Trap("arity", f"{name} takes {len(decl.params)} argument(s), got {len(args)}")
         return (yield from self._call_function_gen(name, args, env))
 
-    def _eval_builtin(self, name: str, labelled_args, env: _Env):
+    def _eval_builtin(self, name: str, labelled_args, env: _Env, type_args=()):
         args = [v for _l, v in labelled_args]
         if name == "chan":
             return self._make_chan(labelled_args)
+        if name == "Vec":
+            return self._make_vec(labelled_args)
+        if name in ("Ok", "Err", "Some", "None"):
+            self._reject_labels(labelled_args, f"{name}()")
+            return self._make_ctor_value(name, args)
+        if name == "len":
+            self._reject_labels(labelled_args, "len()")
+            if len(args) != 1:
+                raise Trap("arity", f"len takes 1 argument, got {len(args)}")
+            return self._len_of(args[0])
+        if name == "chars":
+            self._reject_labels(labelled_args, "chars()")
+            if len(args) != 1:
+                raise Trap("arity", f"chars takes 1 argument, got {len(args)}")
+            return self._chars_of(args[0])
+        if name == "to_string":
+            self._reject_labels(labelled_args, "to_string()")
+            if len(args) != 1:
+                raise Trap("arity", f"to_string takes 1 argument, got {len(args)}")
+            return display(args[0])
+        if name in ("reshape", "reshape_checked"):
+            self._reject_labels(labelled_args, f"{name}()")
+            if len(args) != 1:
+                raise Trap("arity", f"{name} takes 1 argument, got {len(args)}")
+            return self._reshape(name, type_args, args[0])
         self._reject_labels(labelled_args, f"{name}()")
         if name == "print":
             if len(args) != 1:
@@ -842,11 +1720,203 @@ class Interpreter:
             raise Trap("capacity", f"chan capacity must be > 0, got {cap}")
         return ChanValue(_SchedChan(cap))
 
+    @staticmethod
+    def _chars_of(v) -> ArrayValue:
+        """chars(s): the scalars of a Str/String as 1-codepoint strs, in
+        order, no normalization (TX-LEN). Lone surrogates (reachable only
+        via a \\u{...} escape) trap "invalid-utf8", like len()."""
+        if type(v) is not str:
+            raise Trap("type", f"chars needs Str/String, got {_typename(v)}")
+        try:
+            v.encode("utf-8")
+        except UnicodeEncodeError:
+            raise Trap("invalid-utf8",
+                       "Str contains lone surrogates; not valid UTF-8 scalars") from None
+        return ArrayValue(list(v))
+
+    @staticmethod
+    def _len_of(v) -> int:
+        """len(): Str counts UTF-8 bytes (TX-LEN); sequences count elements
+        (Tensor: numel). Anything else is a type trap."""
+        if type(v) is str:
+            try:
+                return len(v.encode("utf-8"))
+            except UnicodeEncodeError:
+                raise Trap("invalid-utf8", "Str holds lone surrogates") from None
+        if isinstance(v, (ArrayValue, TensorValue, TupleValue, VecValue)):
+            return len(v)
+        m = _collections_module()
+        if m is not None and isinstance(v, m.Vec):
+            return len(v)
+        raise Trap("type", f"len needs Str/Array/Tensor/Vec, got {_typename(v)}")
+
+    def _make_vec(self, labelled_args) -> VecValue:
+        """Vec<T>(capacity: N) / Vec() / Vec(iterable). A single positional
+        int is a capacity hint (host choice); capacity never affects len."""
+        caps, values = [], []
+        for label, v in labelled_args:
+            if label is not None and label != "capacity":
+                raise Trap("type", f"Vec() unknown label {label!r} (only capacity:)")
+            (caps if label is not None else values).append(v)
+        if len(caps) > 1:
+            raise Trap("arity", "Vec takes one capacity, got it twice")
+        if caps:
+            if values:
+                raise Trap("arity", "Vec takes either capacity: N or an iterable, not both")
+            cap = caps[0]
+            if not _is_int(cap):
+                raise Trap("type", f"Vec capacity must be i64, got {_typename(cap)}")
+            if cap < 0:
+                raise Trap("capacity", f"Vec capacity must be >= 0, got {cap}")
+            return VecValue([], capacity=cap)
+        if not values:
+            return VecValue()
+        if len(values) > 1:
+            raise Trap("arity", f"Vec takes one iterable argument, got {len(values)}")
+        v = values[0]
+        if _is_int(v):
+            if v < 0:
+                raise Trap("capacity", f"Vec capacity must be >= 0, got {v}")
+            return VecValue([], capacity=v)
+        items = _seq_items(v)
+        if items is None:
+            raise Trap("type", f"Vec source must be a sequence, got {_typename(v)}")
+        return VecValue([_clone(x) for x in items])
+
+    @staticmethod
+    def _collect_ints(cap):
+        if type(cap) is int:
+            return [cap]
+        if isinstance(cap, tuple) and len(cap) == 2:
+            head, rest = cap
+            if head == "&":
+                return Interpreter._collect_ints(rest)
+            if isinstance(rest, list):
+                out = []
+                for a in rest:
+                    out += Interpreter._collect_ints(a)
+                return out
+        return []
+
+    def _reshape_target(self, name, type_args):
+        """Closed target -> (expected numel, shape tuple). Binder targets
+        (Array[i64, N]) trap: the oracle has no comptime binders."""
+        if not type_args:
+            raise Trap("type", f"{name} needs a [Target] type argument")
+        target = type_args[0]
+        while isinstance(target, tuple) and target and target[0] == "&":
+            target = target[1]
+        def bad(why):
+            return Trap("type", f"{name} target: {why}")
+        if isinstance(target, tuple) and len(target) == 2 and isinstance(target[1], list):
+            head, targs = target
+            if head == "Array" or head == "Bytes":
+                ints = [a for a in targs if type(a) is int]
+                if len(ints) != 1:
+                    raise bad(f"{head}[T, N] needs one closed Nat length")
+                if ints[0] < 0:
+                    raise Trap("value", f"{name} target length must be >= 0, got {ints[0]}")
+                return ints[0], (ints[0],)
+            if head == "Tensor":
+                if len(targs) < 2:
+                    raise bad("Tensor[T, S] needs a shape argument")
+                shape_cap = targs[-1]
+                if type(shape_cap) is int:
+                    dims = (shape_cap,)
+                elif isinstance(shape_cap, tuple) and shape_cap and shape_cap[0] == "tuple" \
+                        and all(type(x) is int for x in shape_cap[1]):
+                    dims = tuple(shape_cap[1])
+                else:
+                    raise bad("Tensor shape must be closed Nat(s), e.g. (2, 3)")
+                if any(d < 0 for d in dims):
+                    raise Trap("value", f"{name} target dims must be >= 0, got {dims}")
+                numel = 1
+                for d in dims:
+                    numel *= d
+                return numel, dims
+        ints = self._collect_ints(target)
+        if len(ints) == 1 and ints[0] >= 0:
+            return ints[0], (ints[0],)
+        raise bad("cannot determine a closed length from the target type")
+
+    def _reshape(self, name, type_args, v):
+        expected, shape = self._reshape_target(name, type_args)
+        items = _seq_items(v)
+        if items is None:
+            raise Trap("type", f"{name} source must be a sequence, got {_typename(v)}")
+        items = [_clone(x) for x in items]
+        if len(items) != expected:
+            if name == "reshape_checked":
+                return EnumValue("Result", "Err",
+                                 (EnumValue(None, "LengthMismatch",
+                                            (expected, len(items))),))
+            raise Trap("length-mismatch",
+                       f"reshape to length {expected} from {len(items)} element(s)")
+        made = ArrayValue(items) if len(shape) == 1 else TensorValue(shape, items)
+        return EnumValue("Result", "Ok", (made,)) if name == "reshape_checked" else made
+
+    def _eval_place(self, expr, env: _Env):
+        """Evaluate a receiver expression once, L-to-R like _eval, returning
+        (value, setter-or-None). The setter writes a new value back through
+        the live place (binding / struct field / element) for the string
+        mutators; None means the receiver is a temporary. Place reads
+        return live containers, mirroring _eval's Field/Index reads."""
+        if isinstance(expr, A.Var):
+            bind = self._lookup(env.scopes, expr.name)
+            if bind is None:
+                return ((yield from self._eval(expr, env)), None)
+            def _set_var(v, _bind=bind, _name=expr.name):
+                if not _bind.mutable:
+                    raise Trap("immutable", f"cannot mutate immutable {_name!r}")
+                _bind.value = v
+            return bind.value, _set_var
+        if isinstance(expr, A.Field):
+            parent, _pset = yield from self._eval_place(expr.obj, env)
+            return (self._get_field(parent, expr.name),
+                    lambda v: self._set_field(parent, expr.name, v))
+        if isinstance(expr, A.Index):
+            parent, _pset = yield from self._eval_place(expr.obj, env)
+            indices = []
+            for ix in expr.indices:
+                indices.append((yield from self._eval(ix, env)))
+            indices = [self._require_index(i) for i in indices]
+            return (self._get_index(parent, indices),
+                    lambda v: self._set_index(parent, indices, v))
+        return ((yield from self._eval(expr, env)), None)
+
     def _eval_method(self, expr: A.MethodCall, env: _Env):
-        obj = yield from self._eval(expr.obj, env)          # receiver...
+        obj, _setter = yield from self._eval_place(expr.obj, env)  # receiver...
         labelled_args = yield from self._eval_args(expr.args, env)  # ...then args L-to-R
         self._reject_labels(labelled_args, f".{expr.name}()")
         args = [v for _l, v in labelled_args]
+        if expr.name == "push_str" or (expr.name == "push" and type(obj) is str):
+            # String mutators (TX-OWN): receiver is a Python str, so the
+            # grown value writes back through the receiver place. A Vec
+            # `push` falls through to the container handling below.
+            if type(obj) is not str:
+                raise Trap("type", f"push_str needs a String receiver, got {_typename(obj)}")
+            if len(args) != 1:
+                raise Trap("arity", f"{expr.name} takes 1 argument, got {len(args)}")
+            if expr.name == "push_str":
+                if type(args[0]) is not str:
+                    raise Trap("type", f"push_str needs a Str/String argument, "
+                                       f"got {_typename(args[0])}")
+                addition = args[0]
+            else:
+                if type(args[0]) is not str or len(args[0]) != 1:
+                    raise Trap("type", "String.push needs a single char scalar")
+                addition = args[0]
+            self._require_mutable_place(expr.obj, env)
+            if _setter is None:
+                raise Trap("immutable", f"{expr.name} needs a mutable String place")
+            grown = obj + addition
+            try:
+                grown.encode("utf-8")
+            except UnicodeEncodeError:
+                raise Trap("invalid-utf8",
+                           "String contains lone surrogates; not valid UTF-8") from None
+            _setter(grown)
+            return None
         if isinstance(obj, HandleValue) and expr.name == "join":
             if args: raise Trap("arity", f"join takes 0 arguments, got {len(args)}")
             return (yield from self._join_handle(obj, env))
@@ -857,8 +1927,54 @@ class Interpreter:
         if isinstance(obj, ChanValue) and expr.name == "recv":
             if args: raise Trap("arity", f"recv takes 0 arguments, got {len(args)}")
             return (yield from env.ctx.recv(obj.chan))  # checkpoint
+        if isinstance(obj, VecValue):
+            if expr.name == "push":
+                if len(args) != 1: raise Trap("arity", f"push takes 1 argument, got {len(args)}")
+                obj.items.append(_clone(args[0]))
+                return None
+            if expr.name == "pop":
+                if args: raise Trap("arity", f"pop takes 0 arguments, got {len(args)}")
+                if not obj.items:
+                    return EnumValue("Option", "None", ())
+                return EnumValue("Option", "Some", (_clone(obj.items.pop()),))
+            if expr.name == "get":
+                if len(args) != 1: raise Trap("arity", f"get takes 1 argument, got {len(args)}")
+                i = self._require_index(args[0], "Vec.get index")
+                if not 0 <= i < len(obj.items):
+                    return EnumValue("Option", "None", ())
+                return EnumValue("Option", "Some", (_clone(obj.items[i]),))
+            if expr.name == "clear":
+                if args: raise Trap("arity", f"clear takes 0 arguments, got {len(args)}")
+                obj.items.clear()
+                return None
+        host = _collections_module()
+        if host is not None and isinstance(obj, host.Vec):
+            if expr.name == "push":
+                if len(args) != 1: raise Trap("arity", f"push takes 1 argument, got {len(args)}")
+                obj.push(args[0]); return None
+            if expr.name == "pop":
+                if args: raise Trap("arity", f"pop takes 0 arguments, got {len(args)}")
+                view = _enum_view(obj.pop())
+                return EnumValue("Option", view[0], tuple(_clone(x) for x in view[1]))
+            if expr.name == "get":
+                if len(args) != 1: raise Trap("arity", f"get takes 1 argument, got {len(args)}")
+                view = _enum_view(obj.get(args[0]))
+                return EnumValue("Option", view[0], tuple(_clone(x) for x in view[1]))
+        if type(obj) is str and expr.name == "to_owned":
+            if args: raise Trap("arity", f"to_owned takes 0 arguments, got {len(args)}")
+            return obj  # Str -> String copy; values are plain strs here
+        if type(obj) is str and expr.name == "chars":
+            if args: raise Trap("arity", f"chars takes 0 arguments, got {len(args)}")
+            return self._chars_of(obj)
+        if expr.name == "len":
+            if args: raise Trap("arity", f"len takes 0 arguments, got {len(args)}")
+            return self._len_of(obj)
+        if expr.name == "is_empty" and _seq_items(obj) is not None:
+            if args: raise Trap("arity", f"is_empty takes 0 arguments, got {len(args)}")
+            return len(_seq_items(obj)) == 0
         raise Trap("type", f"{_typename(obj)} has no method {expr.name!r} in this subset "
-                           "(Handle.join / Chan.send / Chan.recv only)")
+                           "(Handle.join / Chan.send|recv / Vec.push|pop|get / "
+                           "String.push_str|push|to_owned / .len() / .chars() only)")
 
 
 def run_source(source: str, world: FakeWorld | None = None,

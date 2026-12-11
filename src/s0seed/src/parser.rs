@@ -4,21 +4,23 @@
 //! naming the missing feature):
 //!
 //! ```text
-//! program  := fn_decl*
+//! program  := (fn_decl | struct_decl)*
 //! fn_decl  := "fn" ident "(" [param ("," param)*] ")"
 //!             ["->" ty] ["!{" ident ("," ident)* "}"] block
+//! struct_decl := "struct" ident "{" field ("," field)* [","] "}"
 //! param    := ident ":" ty
-//! ty       := "i64" | "Bool" | "bool" | "()" | other-ident (rejected in codegen)
+//! ty       := "i64" | "Bool" | "bool" | "()" | "str" | "String"
+//!           | "Array[" ty ["," int] "]" | struct-name | other (rejected)
 //! block    := "{" stmt* [expr] "}"
 //! stmt     := "let" ["mut"] ident [":" ty] "=" expr ";"
-//!           | ident ("="|"+="|"-="|"*="|"/="|"%=") expr ";"
+//!           | place ("="|"+="|"-="|"*="|"/="|"%=") expr ";"
 //!           | "return" [expr] ";" | "while" expr block
 //!           | "break" ";" | "continue" ";" | expr [";"]
 //! expr     := "||" / "&&" / "==" "!=" / "<" "<=" ">" ">=" / "+" "-"
-//!             / "*" "/" "%" / unary "-" "!" / call / primary
-//! primary  := int | bool | string | ident | ident "(" args ")"
-//!           | "(" expr ")" | if-expr | block
-//! if-expr  := "if" expr block ["else" (if-expr | block)]
+//!             / "*" "/" "%" / unary "-" "!" / postfix
+//! postfix  := primary { "." ident | "[" expr "]" | "[" [expr] ".." [expr] "]" }
+//! primary  := int | bool | string | ident | call | struct-lit
+//!           | "[" [expr ("," expr)*] "]" | "(" expr ")" | if-expr | block
 //! ```
 //!
 //! `;` termination follows GRAMMAR SS4 (SV201): simple statements
@@ -33,6 +35,19 @@ pub enum Ty {
     I64,
     Bool,
     Unit,
+    /// `str` (also spelled `String` in this narrowed subset; both
+    /// names denote the same header-prefixed byte-buffer value).
+    Str,
+    /// `Array[elem, N]` indexed spelling (GRAMMAR SS3.3 exception);
+    /// `len == None` is `Array[elem]` with a runtime length.
+    Array {
+        elem: Box<Ty>,
+        len: Option<usize>,
+    },
+    /// Builtin `Result<T, E>` (angle generics, GRAMMAR SS3.3).
+    Result { ok: Box<Ty>, err: Box<Ty> },
+    /// Builtin `Option<T>` (angle generics).
+    Option { elem: Box<Ty> },
     Other(String),
 }
 
@@ -42,9 +57,88 @@ impl Ty {
             Ty::I64 => "i64".to_string(),
             Ty::Bool => "Bool".to_string(),
             Ty::Unit => "()".to_string(),
+            Ty::Str => "str".to_string(),
+            Ty::Array { elem, len } => match len {
+                Some(n) => format!("Array[{}, {n}]", elem.name()),
+                None => format!("Array[{}]", elem.name()),
+            },
+            Ty::Result { ok, err } => format!("Result<{}, {}>", ok.name(), err.name()),
+            Ty::Option { elem } => format!("Option<{}>", elem.name()),
             Ty::Other(s) => s.clone(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VariantPayload {
+    Unit,
+    Tuple(Vec<Ty>),
+    Struct(Vec<(String, Ty)>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariant {
+    pub name: String,
+    pub payload: VariantPayload,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+}
+
+/// Payload/argument form of a constructor expression.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CtorArgs {
+    Unit,
+    Tuple(Vec<Expr>),
+    Struct(Vec<(String, Expr)>),
+}
+
+/// Payload form of a constructor pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternCtorArgs {
+    Unit,
+    Tuple(Vec<Pattern>),
+    Struct {
+        fields: Vec<(String, Pattern)>,
+        rest: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Wildcard,
+    Bind(String),
+    Int(i64),
+    Bool(bool),
+    Str(String),
+    Unit,
+    Ctor { name: String, args: PatternCtorArgs },
+    Struct {
+        name: String,
+        fields: Vec<(String, Pattern)>,
+        rest: bool,
+    },
+    /// `name @ subpattern`
+    At { name: String, sub: Box<Pattern> },
+    /// Nested alternatives (rejected in codegen; arm-level `|` is
+    /// flattened into `MatchArm::alternatives` by the parser).
+    Or(Vec<Pattern>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub alternatives: Vec<Pattern>,
+    pub guard: Option<Box<Expr>>,
+    pub result: Box<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,9 +173,10 @@ pub enum Stmt {
         ty: Option<Ty>,
         value: Expr,
     },
+    /// Assignment to a place expression (`x`, `p.x`, `a[i]`).
     /// `op == None` is plain `=`; otherwise compound (`+=` etc.).
     Assign {
-        name: String,
+        place: Expr,
         op: Option<BinOp>,
         value: Expr,
     },
@@ -128,10 +223,46 @@ pub enum Else {
 pub enum Expr {
     Int(i64),
     Bool(bool),
-    /// Plain string literal (no interpolation holes in this subset).
-    /// Only accepted as a `print(...)` argument (enforced in codegen).
+    Unit,
+    /// `fail e`
+    Fail(Box<Expr>),
+    /// `e?` (Result try operator)
+    Try(Box<Expr>),
+    /// `.Ctor`, `.Ctor(args)`, `.Ctor { fields }`
+    Ctor { name: String, args: CtorArgs },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    /// Plain string / byte-string literal (no interpolation holes in
+    /// this subset; `{` is a literal character).
     Str(String),
     Var(String),
+    /// `base.field` (struct field access).
+    Field {
+        base: Box<Expr>,
+        name: String,
+    },
+    /// `base[index]` on an array (i64 element) or string (byte value).
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// `base[lo..hi]` / `[lo..]` / `[..hi]` byte/element slice.
+    /// `..=` (inclusive) is rejected at parse time in this subset.
+    Slice {
+        base: Box<Expr>,
+        lo: Option<Box<Expr>>,
+        hi: Option<Box<Expr>>,
+    },
+    /// `[e0, e1, ...]` list literal (GRAMMAR SS5).
+    ArrayLit(Vec<Expr>),
+    /// `Name { f: e, ... }` struct literal; fields may be shorthand
+    /// (`Name { f }` means `f: f`).
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+    },
     Call {
         name: String,
         args: Vec<Expr>,
@@ -156,13 +287,15 @@ pub enum Expr {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub fns: Vec<FnDecl>,
+    pub structs: Vec<StructDecl>,
+    pub enums: Vec<EnumDecl>,
 }
 
 /// Identifiers that are keywords/features outside this subset; using
 /// one as a value is rejected with a feature-naming error instead of
 /// being silently treated as a variable.
 const OUTSIDE_SUBSET_IDENTS: &[&str] = &[
-    "for", "in", "match", "struct", "enum", "impl", "trait", "type", "use", "pub", "const",
+    "for", "in", "impl", "trait", "type", "use", "pub", "const",
     "scope", "spawn", "select", "shield", "chan", "defer", "async", "await", "loop", "unsafe",
     "extern", "dyn", "as", "where", "ref", "move",
 ];
@@ -170,6 +303,11 @@ const OUTSIDE_SUBSET_IDENTS: &[&str] = &[
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
+    /// Names declared by `struct` items anywhere in the file
+    /// (pre-scanned so struct literals parse regardless of
+    /// declaration order, and so `if flag { .. }` is not misread:
+    /// only a known struct name followed by `{` starts a literal).
+    struct_names: Vec<String>,
 }
 
 impl Parser {
@@ -217,10 +355,129 @@ impl Parser {
 
     fn parse_program(&mut self) -> Result<Program> {
         let mut fns = Vec::new();
+        let mut structs = Vec::new();
+        let mut enums = Vec::new();
         while self.peek() != &Kind::Eof {
-            fns.push(self.parse_fn()?);
+            if self.peek() == &Kind::StructKw {
+                structs.push(self.parse_struct()?);
+            } else if self.peek() == &Kind::EnumKw {
+                enums.push(self.parse_enum()?);
+            } else {
+                fns.push(self.parse_fn()?);
+            }
         }
-        Ok(Program { fns })
+        Ok(Program {
+            fns,
+            structs,
+            enums,
+        })
+    }
+
+    fn parse_enum(&mut self) -> Result<EnumDecl> {
+        self.expect(&Kind::EnumKw, "`enum`")?;
+        let name = self.ident()?;
+        if self.peek() == &Kind::Lt {
+            return Err(self.err(format!(
+                "outside the S0 subset: generic enum `{name}<...>` is not supported (only non-generic user enums plus builtin Result<T,E>/Option<T>)"
+            )));
+        }
+        self.expect(&Kind::LBrace, "`{` after enum name")?;
+        let mut variants = Vec::new();
+        while self.peek() != &Kind::RBrace {
+            if self.peek() == &Kind::Eof {
+                return Err(self.err("unterminated enum declaration"));
+            }
+            self.expect(&Kind::Dot, "`.` before enum variant name")?;
+            let vname = self.ident()?;
+            let payload = if self.eat(&Kind::LParen) {
+                let mut tys = Vec::new();
+                if self.peek() != &Kind::RParen {
+                    loop {
+                        tys.push(self.parse_ty()?);
+                        if !self.eat(&Kind::Comma) {
+                            break;
+                        }
+                        if self.peek() == &Kind::RParen {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&Kind::RParen, "`)` after enum variant payload types")?;
+                if tys.is_empty() {
+                    VariantPayload::Unit
+                } else {
+                    VariantPayload::Tuple(tys)
+                }
+            } else if self.peek() == &Kind::LBrace {
+                self.pos += 1;
+                let mut fields = Vec::new();
+                if self.peek() != &Kind::RBrace {
+                    loop {
+                        let fname = self.ident()?;
+                        self.expect(&Kind::Colon, "`:` after struct-variant field name")?;
+                        let ty = self.parse_ty()?;
+                        fields.push((fname, ty));
+                        if !self.eat(&Kind::Comma) {
+                            break;
+                        }
+                        if self.peek() == &Kind::RBrace {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&Kind::RBrace, "`}` after struct-variant fields")?;
+                if fields.is_empty() {
+                    return Err(self.err(format!(
+                        "enum variant `{vname}` has an empty struct payload in enum `{name}` (use a unit variant instead)"
+                    )));
+                }
+                VariantPayload::Struct(fields)
+            } else {
+                VariantPayload::Unit
+            };
+            variants.push(EnumVariant {
+                name: vname,
+                payload,
+            });
+            if !self.eat(&Kind::Comma) {
+                break;
+            }
+        }
+        self.expect(&Kind::RBrace, "`}` after enum variants")?;
+        if variants.is_empty() {
+            return Err(self.err(format!(
+                "enum `{name}` has no variants (empty enums are outside the S0 subset)"
+            )));
+        }
+        Ok(EnumDecl { name, variants })
+    }
+
+    fn parse_struct(&mut self) -> Result<StructDecl> {
+        self.expect(&Kind::StructKw, "`struct`")?;
+        let name = self.ident()?;
+        self.expect(&Kind::LBrace, "`{` after struct name")?;
+        let mut fields = Vec::new();
+        if self.peek() != &Kind::RBrace {
+            loop {
+                let fname = self.ident()?;
+                self.expect(&Kind::Colon, "`:` after field name")?;
+                let ty = self.parse_ty()?;
+                fields.push((fname, ty));
+                if !self.eat(&Kind::Comma) {
+                    break;
+                }
+                if self.peek() == &Kind::RBrace {
+                    break;
+                }
+            }
+        }
+        self.expect(&Kind::RBrace, "`}` after struct fields")?;
+        if fields.is_empty() {
+            return Err(self.err(format!(
+                "struct `{name}` has no fields (empty structs are outside the S0 subset)"
+            )));
+        }
+        Ok(StructDecl { name, fields })
     }
 
     fn parse_fn(&mut self) -> Result<FnDecl> {
@@ -285,10 +542,59 @@ impl Parser {
                 return Ok(Ty::Unit);
             }
             return Err(self.err(
-                "outside the S0 subset: tuple types are not supported (only `i64`, `Bool`, `()`)",
+                "outside the S0 subset: tuple types are not supported (only `i64`, `Bool`, `()`, `str`, `Array[...]`)",
             ));
         }
         let mut name = self.ident()?;
+        if name == "Array" && self.peek() == &Kind::LBracket {
+            self.pos += 1;
+            let elem = self.parse_ty()?;
+            let len = if self.eat(&Kind::Comma) {
+                match self.peek().clone() {
+                    Kind::Int(v) => {
+                        self.pos += 1;
+                        Some(v as usize)
+                    }
+                    other => {
+                        return Err(self.err(format!(
+                            "Array length must be an integer literal in the S0 subset, found {}",
+                            other.describe()
+                        )))
+                    }
+                }
+            } else {
+                None
+            };
+            self.expect(&Kind::RBracket, "`]` after Array element type")?;
+            return Ok(Ty::Array {
+                elem: Box::new(elem),
+                len,
+            });
+        }
+        if name == "Result" && self.peek() == &Kind::Lt {
+            self.pos += 1;
+            let ok = self.parse_ty()?;
+            self.expect(&Kind::Comma, "`,` between `Result<T, E>` type arguments")?;
+            let err = self.parse_ty()?;
+            self.expect(&Kind::Gt, "`>` after `Result<T, E>` type arguments")?;
+            return Ok(Ty::Result {
+                ok: Box::new(ok),
+                err: Box::new(err),
+            });
+        }
+        if name == "Option" && self.peek() == &Kind::Lt {
+            self.pos += 1;
+            let elem = self.parse_ty()?;
+            self.expect(&Kind::Gt, "`>` after `Option<T>` type argument")?;
+            return Ok(Ty::Option {
+                elem: Box::new(elem),
+            });
+        }
+        if self.peek() == &Kind::Lt {
+            return Err(self.err(format!(
+                "outside the S0 subset: generic type `{name}<...>` is not supported (only Result<T, E> and Option<T> angle generics)"
+            )));
+        }
         while self.peek() == &Kind::Colon && self.peek_at(1) == &Kind::Colon {
             let seg = match self.peek_at(2).clone() {
                 Kind::Ident(s) => s,
@@ -302,6 +608,7 @@ impl Parser {
             "i64" => Ty::I64,
             "Bool" | "bool" => Ty::Bool,
             "Unit" => Ty::Unit,
+            "str" | "String" => Ty::Str,
             _ => Ty::Other(name),
         })
     }
@@ -330,23 +637,26 @@ impl Parser {
                     stmts.push(Stmt::Continue);
                 }
                 _ => {
-                    // Assignment / compound assignment starting with a name.
-                    if let Kind::Ident(name) = self.peek().clone() {
-                        if let Some(op) = self.compound_op() {
-                            self.pos += 1; // name
-                            self.pos += op.1; // operator tokens
+                    // Assignment to a place (`x`, `p.x`, `a[i]`): try a
+                    // postfix place parse first; if an assignment
+                    // operator follows, commit, else rewind and parse
+                    // a general expression statement below.
+                    let save = self.pos;
+                    if let Ok(place) = self.parse_postfix() {
+                        if let Some((op, ntoks)) = self.assign_op() {
+                            self.pos += ntoks;
                             let value = self.parse_expr()?;
                             self.expect(&Kind::Semi, "`;` after assignment (SV201)")?;
-                            stmts.push(Stmt::Assign {
-                                name: name.clone(),
-                                op: op.0,
-                                value,
-                            });
+                            stmts.push(Stmt::Assign { place, op, value });
                             continue;
                         }
                     }
+                    self.pos = save;
                     let expr = self.parse_expr()?;
-                    let block_like = matches!(expr, Expr::If { .. } | Expr::Block(_));
+                    let block_like = matches!(
+                        expr,
+                        Expr::If { .. } | Expr::Block(_) | Expr::Match { .. }
+                    );
                     if self.eat(&Kind::Semi) {
                         stmts.push(Stmt::ExprStmt(expr));
                         continue;
@@ -372,10 +682,10 @@ impl Parser {
         }
     }
 
-    /// If the tokens after an identifier at `pos` form `=` or a
-    /// compound assignment operator, return `(op, token_count)`.
-    fn compound_op(&self) -> Option<(Option<BinOp>, usize)> {
-        match (self.peek_at(1), self.peek_at(2)) {
+    /// If the tokens at `pos` form `=` or a compound assignment
+    /// operator, return `(op, token_count)`.
+    fn assign_op(&self) -> Option<(Option<BinOp>, usize)> {
+        match (self.peek_at(0), self.peek_at(1)) {
             (Kind::Eq, _) => Some((None, 1)),
             (Kind::Plus, Kind::Eq) => Some((Some(BinOp::Add), 2)),
             (Kind::Minus, Kind::Eq) => Some((Some(BinOp::Sub), 2)),
@@ -568,7 +878,65 @@ impl Parser {
                 expr: Box::new(operand),
             });
         }
-        self.parse_primary()
+        self.parse_postfix()
+    }
+
+    /// Primary expression followed by field/index/slice postfixes.
+    fn parse_postfix(&mut self) -> Result<Expr> {
+        let mut e = self.parse_primary()?;
+        loop {
+            if self.eat(&Kind::Question) {
+                e = Expr::Try(Box::new(e));
+            } else if self.eat(&Kind::Dot) {
+                let name = self.ident()?;
+                e = Expr::Field {
+                    base: Box::new(e),
+                    name,
+                };
+            } else if self.eat(&Kind::LBracket) {
+                if self.eat(&Kind::DotDot) {
+                    // `[..hi]` / `[..]`
+                    let hi = if self.peek() == &Kind::RBracket {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_expr()?))
+                    };
+                    self.expect(&Kind::RBracket, "`]` after slice")?;
+                    e = Expr::Slice {
+                        base: Box::new(e),
+                        lo: None,
+                        hi,
+                    };
+                } else {
+                    let first = self.parse_expr()?;
+                    if self.eat(&Kind::DotDot) {
+                        let hi = if self.peek() == &Kind::RBracket {
+                            None
+                        } else {
+                            Some(Box::new(self.parse_expr()?))
+                        };
+                        self.expect(&Kind::RBracket, "`]` after slice")?;
+                        e = Expr::Slice {
+                            base: Box::new(e),
+                            lo: Some(Box::new(first)),
+                            hi,
+                        };
+                    } else if self.peek() == &Kind::DotDotEq {
+                        return Err(self.err(
+                            "inclusive slice `..=` is outside the S0 subset (use `..hi` with hi exclusive)",
+                        ));
+                    } else {
+                        self.expect(&Kind::RBracket, "`]` after index")?;
+                        e = Expr::Index {
+                            base: Box::new(e),
+                            index: Box::new(first),
+                        };
+                    }
+                }
+            } else {
+                return Ok(e);
+            }
+        }
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
@@ -602,6 +970,29 @@ impl Parser {
                     )));
                 }
                 self.pos += 1;
+                if self.struct_names.contains(&name) && self.peek() == &Kind::LBrace {
+                    self.pos += 1; // `{`
+                    let mut fields = Vec::new();
+                    if self.peek() != &Kind::RBrace {
+                        loop {
+                            let fname = self.ident()?;
+                            let fexpr = if self.eat(&Kind::Colon) {
+                                self.parse_expr()?
+                            } else {
+                                Expr::Var(fname.clone()) // shorthand
+                            };
+                            fields.push((fname, fexpr));
+                            if !self.eat(&Kind::Comma) {
+                                break;
+                            }
+                            if self.peek() == &Kind::RBrace {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&Kind::RBrace, "`}` after struct literal fields")?;
+                    return Ok(Expr::StructLit { name, fields });
+                }
                 if self.eat(&Kind::LParen) {
                     let mut args = Vec::new();
                     if self.peek() != &Kind::RParen {
@@ -621,15 +1012,306 @@ impl Parser {
                     Ok(Expr::Var(name))
                 }
             }
+            Kind::Dot => {
+                self.pos += 1;
+                let name = self.ident()?;
+                if self.eat(&Kind::LParen) {
+                    let mut args = Vec::new();
+                    if self.peek() != &Kind::RParen {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if !self.eat(&Kind::Comma) {
+                                break;
+                            }
+                            if self.peek() == &Kind::RParen {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&Kind::RParen, "`)` after constructor arguments")?;
+                    Ok(Expr::Ctor {
+                        name,
+                        args: CtorArgs::Tuple(args),
+                    })
+                } else if self.peek() == &Kind::LBrace {
+                    self.pos += 1;
+                    let mut fields = Vec::new();
+                    if self.peek() != &Kind::RBrace {
+                        loop {
+                            let fname = self.ident()?;
+                            let fexpr = if self.eat(&Kind::Colon) {
+                                self.parse_expr()?
+                            } else {
+                                Expr::Var(fname.clone())
+                            };
+                            fields.push((fname, fexpr));
+                            if !self.eat(&Kind::Comma) {
+                                break;
+                            }
+                            if self.peek() == &Kind::RBrace {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&Kind::RBrace, "`}` after constructor fields")?;
+                    Ok(Expr::Ctor {
+                        name,
+                        args: CtorArgs::Struct(fields),
+                    })
+                } else {
+                    Ok(Expr::Ctor {
+                        name,
+                        args: CtorArgs::Unit,
+                    })
+                }
+            }
+            Kind::FailKw => {
+                self.pos += 1;
+                let value = self.parse_expr()?;
+                Ok(Expr::Fail(Box::new(value)))
+            }
+            Kind::MatchKw => self.parse_match(),
             Kind::LParen => {
                 self.pos += 1;
+                if self.eat(&Kind::RParen) {
+                    return Ok(Expr::Unit);
+                }
                 let e = self.parse_expr()?;
+                if self.peek() == &Kind::Comma {
+                    return Err(self.err(
+                        "outside the S0 subset: tuple expressions are not supported (only `()` grouping/unit)",
+                    ));
+                }
                 self.expect(&Kind::RParen, "`)`")?;
                 Ok(e)
+            }
+            Kind::LBracket => {
+                self.pos += 1;
+                let mut elems = Vec::new();
+                if self.peek() != &Kind::RBracket {
+                    loop {
+                        elems.push(self.parse_expr()?);
+                        if !self.eat(&Kind::Comma) {
+                            break;
+                        }
+                        if self.peek() == &Kind::RBracket {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&Kind::RBracket, "`]` after array literal")?;
+                Ok(Expr::ArrayLit(elems))
             }
             Kind::If => self.parse_if(),
             Kind::LBrace => Ok(Expr::Block(self.parse_block()?)),
             other => Err(self.err(format!("expected expression, found {}", other.describe()))),
+        }
+    }
+
+    fn parse_match(&mut self) -> Result<Expr> {
+        self.expect(&Kind::MatchKw, "`match`")?;
+        let scrutinee = self.parse_expr()?;
+        self.expect(&Kind::LBrace, "`{` after match scrutinee")?;
+        let mut arms = Vec::new();
+        while self.peek() != &Kind::RBrace {
+            if self.peek() == &Kind::Eof {
+                return Err(self.err("unterminated match (expected `}`)"));
+            }
+            let mut alternatives = vec![self.parse_pattern_single()?];
+            while self.eat(&Kind::Pipe) {
+                alternatives.push(self.parse_pattern_single()?);
+            }
+            let guard = if self.eat(&Kind::WhenKw) {
+                Some(Box::new(self.parse_expr()?))
+            } else {
+                None
+            };
+            self.expect(&Kind::FatArrow, "`=>` after match pattern/guard")?;
+            let result = if self.eat(&Kind::FailKw) {
+                Expr::Fail(Box::new(self.parse_expr()?))
+            } else {
+                self.parse_expr()?
+            };
+            arms.push(MatchArm {
+                alternatives,
+                guard,
+                result: Box::new(result),
+            });
+            if !self.eat(&Kind::Comma) {
+                if self.peek() != &Kind::RBrace {
+                    return Err(self.err(format!(
+                        "expected `,` after match arm, found {}",
+                        self.peek().describe()
+                    )));
+                }
+            }
+        }
+        self.expect(&Kind::RBrace, "`}` after match arms")?;
+        Ok(Expr::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+        })
+    }
+
+    fn parse_pattern_sub(&mut self) -> Result<Pattern> {
+        let p = self.parse_pattern_single()?;
+        if self.peek() == &Kind::Pipe {
+            return Err(self.err(
+                "outside the S0 subset: nested pattern alternatives (`|` inside a constructor/struct pattern) are not supported (arm-level `|` only)",
+            ));
+        }
+        Ok(p)
+    }
+
+    fn parse_pattern_single(&mut self) -> Result<Pattern> {
+        // `name @ pattern`
+        if let Kind::Ident(name) = self.peek().clone() {
+            if name != "_" && self.peek_at(1) == &Kind::At {
+                self.pos += 2;
+                let sub = self.parse_pattern_single()?;
+                return Ok(Pattern::At {
+                    name,
+                    sub: Box::new(sub),
+                });
+            }
+        }
+        self.parse_pattern_core()
+    }
+
+    fn parse_struct_pattern_fields(&mut self) -> Result<(Vec<(String, Pattern)>, bool)> {
+        self.expect(&Kind::LBrace, "`{`")?;
+        let mut fields = Vec::new();
+        let mut rest = false;
+        while self.peek() != &Kind::RBrace {
+            if self.peek() == &Kind::Eof {
+                return Err(self.err("unterminated struct pattern"));
+            }
+            if self.eat(&Kind::DotDot) {
+                rest = true;
+                self.eat(&Kind::Comma);
+                continue;
+            }
+            let fname = self.ident()?;
+            let pat = if self.eat(&Kind::Colon) {
+                self.parse_pattern_sub()?
+            } else if fname == "_" {
+                Pattern::Wildcard
+            } else {
+                Pattern::Bind(fname.clone())
+            };
+            fields.push((fname, pat));
+            if !self.eat(&Kind::Comma) {
+                break;
+            }
+        }
+        self.expect(&Kind::RBrace, "`}` after struct pattern")?;
+        Ok((fields, rest))
+    }
+
+    fn parse_pattern_core(&mut self) -> Result<Pattern> {
+        match self.peek().clone() {
+            Kind::Dot => {
+                self.pos += 1;
+                let name = self.ident()?;
+                if self.eat(&Kind::LParen) {
+                    let mut subs = Vec::new();
+                    if self.peek() != &Kind::RParen {
+                        loop {
+                            subs.push(self.parse_pattern_sub()?);
+                            if !self.eat(&Kind::Comma) {
+                                break;
+                            }
+                            if self.peek() == &Kind::RParen {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&Kind::RParen, "`)` after constructor pattern arguments")?;
+                    Ok(Pattern::Ctor {
+                        name,
+                        args: PatternCtorArgs::Tuple(subs),
+                    })
+                } else if self.peek() == &Kind::LBrace {
+                    let (fields, rest) = self.parse_struct_pattern_fields()?;
+                    Ok(Pattern::Ctor {
+                        name,
+                        args: PatternCtorArgs::Struct { fields, rest },
+                    })
+                } else {
+                    Ok(Pattern::Ctor {
+                        name,
+                        args: PatternCtorArgs::Unit,
+                    })
+                }
+            }
+            Kind::Int(mag) => {
+                self.pos += 1;
+                if mag > i64::MAX as u64 {
+                    Err(self.err(
+                        "integer literal out of range (9223372036854775808 is only allowed as `-9223372036854775808`)",
+                    ))
+                } else {
+                    Ok(Pattern::Int(mag as i64))
+                }
+            }
+            Kind::Minus => {
+                self.pos += 1;
+                match self.peek().clone() {
+                    Kind::Int(mag) => {
+                        self.pos += 1;
+                        let v = -(mag as i128);
+                        if v < i64::MIN as i128 {
+                            return Err(self.err("integer literal out of range"));
+                        }
+                        Ok(Pattern::Int(v as i64))
+                    }
+                    other => Err(self.err(format!(
+                        "expected integer literal after `-` in pattern, found {}",
+                        other.describe()
+                    ))),
+                }
+            }
+            Kind::Str(s) => {
+                self.pos += 1;
+                Ok(Pattern::Str(s))
+            }
+            Kind::TrueLit => {
+                self.pos += 1;
+                Ok(Pattern::Bool(true))
+            }
+            Kind::FalseLit => {
+                self.pos += 1;
+                Ok(Pattern::Bool(false))
+            }
+            Kind::LParen => {
+                self.pos += 1;
+                if self.eat(&Kind::RParen) {
+                    return Ok(Pattern::Unit);
+                }
+                let p = self.parse_pattern_single()?;
+                if self.peek() == &Kind::Comma {
+                    return Err(self.err(
+                        "outside the S0 subset: tuple patterns are not supported (only `()`/grouped patterns)",
+                    ));
+                }
+                self.expect(&Kind::RParen, "`)` after pattern")?;
+                Ok(p)
+            }
+            Kind::Ident(name) => {
+                self.pos += 1;
+                if name == "_" {
+                    return Ok(Pattern::Wildcard);
+                }
+                if self.struct_names.contains(&name) && self.peek() == &Kind::LBrace {
+                    let (fields, rest) = self.parse_struct_pattern_fields()?;
+                    return Ok(Pattern::Struct { name, fields, rest });
+                }
+                Ok(Pattern::Bind(name))
+            }
+            other => Err(self.err(format!(
+                "expected pattern, found {}",
+                other.describe()
+            ))),
         }
     }
 
@@ -655,9 +1337,18 @@ impl Parser {
 }
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
+    let mut struct_names = Vec::new();
+    for w in tokens.windows(2) {
+        if w[0].kind == Kind::StructKw {
+            if let Kind::Ident(n) = &w[1].kind {
+                struct_names.push(n.clone());
+            }
+        }
+    }
     let mut p = Parser {
         toks: tokens,
         pos: 0,
+        struct_names,
     };
     p.parse_program()
 }

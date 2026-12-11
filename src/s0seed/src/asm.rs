@@ -386,7 +386,14 @@ impl Assembler {
         }
         self.code.push(rex(false, src8 >= 8, ptr >= 8));
         self.code.push(0x88);
-        self.code.push(modrm(0, src8, ptr));
+        // mod=00 rm=101 is RIP-relative, so [rbp]/[r13] need mod=01
+        // with a zero disp8 (same quirk `mem` already handles).
+        if (ptr & 7) == 5 {
+            self.code.push(modrm(1, src8, ptr));
+            self.code.push(0);
+        } else {
+            self.code.push(modrm(0, src8, ptr));
+        }
     }
 
     pub fn store_byte_imm(&mut self, ptr: u8, value: u8) {
@@ -396,7 +403,12 @@ impl Assembler {
         }
         self.code.push(rex(false, false, ptr >= 8));
         self.code.push(0xC6);
-        self.code.push(modrm(0, 0, ptr));
+        if (ptr & 7) == 5 {
+            self.code.push(modrm(1, 0, ptr));
+            self.code.push(0);
+        } else {
+            self.code.push(modrm(0, 0, ptr));
+        }
         self.code.push(value);
     }
 

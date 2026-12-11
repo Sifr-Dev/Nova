@@ -12,7 +12,8 @@ fn add(a: i64, b: i64) -> Result<i64, str> !{} {
     Ok(a + b)
 }
 
-fn sum_handler(state: i64, msg: SumMsg) -> Result<(i64, Option<i64>), str> !{alloc, ThreadSpawn, sync} {
+fn sum_handler(state: i64, msg: SumMsg) -> Result<(i64, Option<i64>), str> !{alloc, ThreadSpawn,
+    sync,} {
     match msg {
         .Sum(xs) => Ok((state, Some(par_reduce(on: xs, init: 0, budget: 4, add) ?))),
         .Get => Ok((state, Some(state))),

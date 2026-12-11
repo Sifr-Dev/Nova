@@ -93,25 +93,50 @@ tokens; an expression parser merges trivia-free adjacent `>` `>` into
 shift. With `split_gt_gt: false` you get one `Shr` token and the type
 parser splits it. Either way the token stream is lossless.
 
-## Unicode 17: XID + NFC placeholders (documented deviation)
+## Unicode 17.0.0: generated XID + NFC tables
 
-Std has no XID tables and no NFC, and this crate is dependency-free, so:
+The tables are generated data checked into `unicode17_tables.rs`
+(regenerate with `perl src/lexer/gen_unicode17_tables.pl
+src/lexer/unicode17_tables.rs`; the generator refuses to run unless
+Perl's `Unicode::UCD::UnicodeVersion()` is exactly `17.0.0`).
 
-- `is_xid_start(c)` = `c == '_' || c.is_alphabetic()`
-- `is_xid_continue(c)` = `c == '_' || c.is_alphanumeric() || <combining-mark ranges>`
-- `nfc_placeholder(s)` folds a handwritten table of Latin
-  base+mark canonical compositions (`compose_pair`); identifiers whose
-  placeholder-NFC ≠ source are rejected (LEX004); `nfc_identity` is the
-  comparison form parsers should use for symbol identity.
-
-Known gaps vs Unicode 17.0.0: XID over-accepts some Other_Alphabetic at
-start and under-accepts most Mn/Mc/Pc continue codepoints outside the
-listed ranges; NFC misses Hangul jamo composition, non-Latin scripts,
-canonical reordering, and compositions of precomposed bases. Acceptances
-the placeholder *does* make are real compositions, so there are no false
-LEX004 rejections from the table. Swapping in generated tables later only
-touches `is_xid_start`, `is_xid_continue`, `is_combining_mark_placeholder`,
-and `nfc_placeholder`/`compose_pair`.
+- **Source vs pin:** SPEC-0001 pins Unicode 17.0.0. The generator source
+  on this machine is Perl's UCD database, version **17.0.0 exactly** --
+  delta against the pin: none. `python3` here is 16.0.0
+  (`unicodedata.unidata_version`) and was rejected as a source: it would
+  miss every 17.0 addition (e.g. U+1E6C0 Tai Yo is unassigned under
+  Python 16). Node 26/ICU 78.3 here also reports Unicode 17.0 and was
+  used to cross-check the curated NFC test vectors.
+- `is_xid_start_strict(c)` is exactly Unicode 17.0.0 XID_Start (691
+  ranges, 145,893 codepoints). `is_xid_start(c)` additionally admits
+  `_`, a deliberate pre-existing Nova extension (`_x1`, the `_` pattern
+  arm); strict XID_Start excludes `_`.
+- `is_xid_continue(c)` is exactly XID_Continue (806 ranges, 149,221
+  codepoints; `_` is already in the strict set).
+- `nfc(s)` is full Unicode 17.0.0 NFC: recursive canonical decomposition
+  (2,081-entry table; compatibility mappings excluded, Hangul
+  algorithmic), canonical ordering by combining class (968 nonzero-ccc
+  codepoints), then composition (961 primary pairs + algorithmic Hangul
+  L+V/LV+T), with the standard blocking rule and full composition
+  exclusions. `is_nfc` / `nfc_identity` are the identifier-facing forms;
+  `nfc_placeholder` / `is_nfc_placeholder` remain as legacy aliases of
+  the real functions. Identifiers whose NFC differs from their source
+  text are LEX004.
+- **Unicode 17 additions covered:** all 4,803 codepoints first present
+  in 17.0 are classified by an exhaustive segment test in
+  `tests/unicode17_tests.rs` (4,647 XID_Start, 52 XID_Continue-only,
+  104 non-XID). This includes the four new scripts -- Beria Erfe
+  (U+16EA0...), Sidetic (U+10940...), Tai Yo (U+1E6C0...) and Tolong
+  Siki (U+11DB0...) -- plus Arabic Extended-B/C, Latin Extended-D,
+  Sharada Supplement, Tangut supplements/components, Combining
+  Diacritical Marks Extended, CJK Extensions C/E/J and archaic
+  Kannada/Telugu. There are no remaining known XID/NFC gaps against
+  17.0.0 in this crate; the generator cross-checks its XID ranges
+  against Perl's `\p{XID_Start}`/`\p{XID_Continue}` at every boundary
+  and its composition rule against Perl `Unicode::Normalize::NFC` for
+  every length-2 canonical decomposition, and the test suite re-checks
+  every composition pair, every canonical decomposition and every
+  Hangul syllable through `nfc()`.
 
 Identifiers are limited to **255 UTF-8 bytes** (LEX003). `_` alone is an
 ordinary identifier token (the pattern wildcard is a parser reading).
@@ -126,7 +151,7 @@ byte span, 1-based line, and scalar column.
 | LEX001 | Invalid UTF-8 | `lex_bytes(&[0xFF])` |
 | LEX002 | Illegal character | `#`, `$`, `~`, stray `\`, mid-file BOM, control chars, non-Nova whitespace |
 | LEX003 | Identifier > 255 bytes | 256 × `a`; 128 × `é` |
-| LEX004 | Identifier not NFC | `e` + U+0301 (placeholder-known) |
+| LEX004 | Identifier not NFC | `e` + U+0301 |
 | LEX005 | Unterminated string / bad hole | `"abc`, `b"ab␊`, `"a}b"`, `"{}"`, `"{x` |
 | LEX006 | Invalid escape | `"\q"`, `"\x1"`, `"\u12"`, `"\'"` |
 | LEX007 | Bad `\u{…}` scalar | `"\u{D800}"`, `"\u{110000}"`, `"\u{}"`, 7+ digits |

@@ -17,6 +17,7 @@ SRC_DIR = CHECKER_DIR.parent                          # src/
 sys.path.insert(0, str(SRC_DIR))
 
 from checker import ParseError, check_source  # noqa: E402
+from checker.lexer import tokenize  # noqa: E402
 
 
 def codes(source):
@@ -260,6 +261,52 @@ class TestTypes(unittest.TestCase):
         self.assertIn("ARITY", codes(src))
 
 
+class TestShifts(unittest.TestCase):
+    """`<<` / `>>`: i64 operands -> i64 (GRAMMAR.md §5); a literal-constant
+    bad amount is BAD_SHIFT (skeleton alias for spec NOVA-OP004,
+    SEMANTICS.md §4), while a dynamic amount is checked only for type --
+    an out-of-range dynamic amount traps at runtime (oracle, exit 101)."""
+
+    def test_valid_int_shifts(self):
+        src = """
+        fn main() -> i64 !{} {
+            let a: i64 = 8;
+            let s: i64 = 1;
+            (a >> s) + (a << s) + (1 << 63)
+        }
+        """
+        self.assertEqual(diags(src), [])
+
+    def test_shift_precedence_over_additive(self):
+        # `1 + 2 << 2` parses as `(1 + 2) << 2` in both front ends.
+        self.assertEqual(diags("fn main() -> i64 !{} { 1 + 2 << 2 }"), [])
+
+    def test_shift_operand_type_mismatch(self):
+        self.assertIn("TYPE_MISMATCH", codes("fn main() -> i64 !{} { true << 1 }"))
+        self.assertIn("TYPE_MISMATCH", codes('fn main() -> i64 !{} { 1 << "s" }'))
+        self.assertIn("TYPE_MISMATCH", codes('fn main() -> i64 !{} { "a" >> 1 }'))
+
+    def test_constant_bad_shift_rejected(self):
+        for expr in ("1 << 64", "1 << -1", "8 >> 64", "8 >> (32 + 32)", "1 << 100"):
+            ds = diags(f"fn main() -> i64 !{{}} {{ {expr} }}")
+            self.assertIn("BAD_SHIFT", [d.code for d in ds], expr)
+            self.assertTrue(any("NOVA-OP004" in d.message for d in ds), ds)
+
+    def test_dynamic_bad_shift_is_not_a_checker_error(self):
+        # Amount is a runtime value: checker accepts (type only); the
+        # oracle traps bad-shift 101 when it is out of range.
+        src = "fn main() -> i64 !{} { let s: i64 = 64; 1 << s }"
+        self.assertEqual(diags(src), [])
+
+    def test_nested_generic_close_gt_gt_not_shift(self):
+        # GRAMMAR.md §1: trailing `>>` of nested type args is two closers.
+        src = """
+        fn f(x: Result<Result<i64, str>, str>) -> i64 !{} { 0 }
+        fn main() -> i64 !{} { 0 }
+        """
+        self.assertEqual(diags(src), [])
+
+
 class TestMissingSemicolonIsParseLevel(unittest.TestCase):
     """Missing ';' must be rejected by the PARSER (SV201, GRAMMAR.md §4:
     no ASI) and never surface as a checker Diagnostic: check_source raises
@@ -282,6 +329,60 @@ class TestMissingSemicolonIsParseLevel(unittest.TestCase):
         with self.assertRaises(ParseError) as cm:
             check_source(src)
         self.assertEqual(cm.exception.code, "SV203")
+
+
+class TestUnicode17Identifiers(unittest.TestCase):
+    """GRAMMAR §2.2: Unicode 17.0.0 XID, NFC identity, 255-byte cap,
+    ASCII digits only -- mirroring src/oracle/lexer.py. The generated
+    ranges (tools/gen_unicode17_xid_ranges.pl) are copied into
+    checker/lexer.py from src/oracle/unicode17_ranges.py."""
+
+    def test_tai_yo_identifier_accepted(self):
+        # U+1E6C0 TAI YO LETTER LOW KO, new in Unicode 17 (unassigned in
+        # Python's Unicode 16 unicodedata, so the old isalpha() rejected it).
+        tai_yo = "\U0001E6C0"
+        toks = tokenize(tai_yo + "x")
+        self.assertEqual((toks[0].kind, toks[0].text), ("IDENT", tai_yo + "x"))
+        src = f"fn main() -> i64 !{{}} {{ let {tai_yo} = 41; {tai_yo} + 1 }}"
+        self.assertEqual(diags(src), [])
+
+    def test_emoji_rejected(self):
+        for src in ("\U0001F600", "x\U0001F600"):
+            with self.assertRaises(ParseError, msg=repr(src)):
+                tokenize(src)
+        with self.assertRaises(ParseError):
+            check_source("fn main() -> i64 !{} { let \U0001F600 = 1; 0 }")
+
+    def test_decomposed_equals_composed(self):
+        decomposed = "e\u0301"   # e + COMBINING ACUTE ACCENT
+        composed = "\u00e9"      # precomposed é
+        self.assertEqual(tokenize(decomposed)[0].text, composed)
+        self.assertEqual(tokenize(decomposed)[0].text,
+                         tokenize(composed)[0].text)
+        # Downstream identity: bind decomposed, use the composed spelling.
+        src = (f"fn main() -> i64 !{{}} {{ let {decomposed}: i64 = 1; "
+               f"{composed} }}")
+        self.assertEqual(diags(src), [])
+
+    def test_non_xid_continue_rejected(self):
+        # U+00B2 SUPERSCRIPT TWO is alnum but not XID_Continue (the old
+        # isalnum() approximation accepted it inside identifiers).
+        with self.assertRaises(ParseError):
+            tokenize("x\u00b2")
+
+    def test_ascii_digits_only_for_literals(self):
+        # U+0663 ARABIC-INDIC DIGIT THREE is XID_Continue but cannot start
+        # a literal (old isdigit() lexed it as INT); it may continue an ident.
+        with self.assertRaises(ParseError):
+            tokenize("\u0663")
+        self.assertEqual(tokenize("x\u0663")[0].text, "x\u0663")
+
+    def test_identifier_byte_cap(self):
+        self.assertEqual(tokenize("a" * 255)[0].kind, "IDENT")
+        with self.assertRaises(ParseError):
+            tokenize("a" * 256)
+        with self.assertRaises(ParseError):  # 128 x 2 UTF-8 bytes = 256
+            tokenize("\u00e9" * 128)
 
 
 class TestCli(unittest.TestCase):

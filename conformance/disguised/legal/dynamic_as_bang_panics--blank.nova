@@ -2,8 +2,8 @@
 
 // CL-2 legal. Pins DY-CAST 4.3: failed as! traps (panic, exit 101), never a wrong-typed value.
 // expect: panic
-struct Rect { w: i64, }
-struct Circle { r: i64, }
+struct Rect { w: i64 }
+struct Circle { r: i64 }
 fn main() !{panic} {
     let e: Erased = Circle { r: 7 }.erased();
     let r = e as! Rect;

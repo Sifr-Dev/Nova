@@ -7,6 +7,7 @@ pub mod cst;
 pub mod error;
 pub mod lexer;
 pub mod parser;
+pub mod unicode17_tables;
 
 pub use error::{ParseError, Result};
 pub use parser::parse;

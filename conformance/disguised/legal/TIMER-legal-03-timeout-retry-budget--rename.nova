@@ -17,7 +17,7 @@ fn flaky(state: &mut Cell<i64>) -> Result<i64, AttemptsErr> !{ClockRead} {
 
 fn run() -> Result<i64, RetryError<AttemptsErr>> !{ClockRead} {
     let budget = RetryBudget::new(3, Duration::millis_const(1000),
-        Backoff::Fixed(Duration::millis_const(100)))?;
+        Backoff::Fixed(Duration::millis_const(100)),)?;
     let state = Cell<i64>(0);
     let r_disguised = retry(budget: budget) { flaky(&state) };
     match r_disguised {
@@ -25,7 +25,7 @@ fn run() -> Result<i64, RetryError<AttemptsErr>> !{ClockRead} {
         .Err(_) => print("unexpected"),
     }
     let budget2_disguised = RetryBudget::new(2, Duration::millis_const(1000),
-        Backoff::Fixed(Duration::millis_const(50)))?;
+        Backoff::Fixed(Duration::millis_const(50)),)?;
     let state2 = Cell<i64>(0);
     let always_disguised = retry(budget: budget2_disguised) {
         let k = state2.get() + 1;

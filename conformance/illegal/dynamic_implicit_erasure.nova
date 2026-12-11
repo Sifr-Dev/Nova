@@ -1,6 +1,6 @@
 // CL-1 illegal. Pins DY-ERASED, E-DYN003: erasure to Erased is explicit .erased() only.
 // EXPECT: illegal primary=E-DYN003 (implicit Erased conversion)
-struct Rect { w: i64, }
+struct Rect { w: i64 }
 fn main() {
     let rect = Rect { w: 3 };
     let e: Erased = rect;

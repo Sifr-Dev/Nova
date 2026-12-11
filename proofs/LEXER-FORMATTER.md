@@ -13,7 +13,7 @@ than hidden.
 | `src/oracle/lexer.py` | Python oracle lexer. **Not** a losslessness witness (see §1.3). |
 | `tools/nova_fmt.py` | Formatter/checker. `format_text` at l.740, `is_idempotent` at l.784. Explicitly a *heuristic line checker*, not the lossless CST formatter (docstring ll.40–60). |
 | `tools/lsp_server.py` | LSP server formatter. `format_text` at l.525. Also line-based, never inserts `;`. |
-| `tests/test_lexer_formatter_props.py` | Executable property tests for everything below (15 tests). |
+| `tests/test_lexer_formatter_props.py` | Executable property tests for everything below (16 tests). |
 
 Corpus (recursive, `*.nova`, excluding `target/`): **137 files** =
 `examples/` 13 (10 in `examples/first10/` + 3 top-level),
@@ -24,8 +24,8 @@ Reproduce:
 
 ```sh
 cd /home/sifr/sifr-dev/Nova
-python3 -m pytest tests/test_lexer_formatter_props.py -v   # 15 passed
-python3 -m unittest tests.test_lexer_formatter_props        # 15 OK
+python3 -m pytest tests/test_lexer_formatter_props.py -v   # 16 passed
+python3 -m unittest tests.test_lexer_formatter_props        # 16 OK
 (cd src/lexer && cargo test)                                # 29 + 3 passed
 ```
 
@@ -105,9 +105,9 @@ whitespace/comment tokens (ll.50–61 `continue`), sets string token
 `text` to `""` (l.117), and strips *all* leading BOMs via `lstrip`
 (l.32). Measured: token-text concatenation over
 `examples/first10/01-result-propagation.nova` is 144 chars vs 269
-source chars, and the oracle rejects 9/137 fixtures outright
-(closure `|` params, char literals — its documented non-goals,
-ll.3–4). The property tests pin both facts as negative tests
+source chars. (Earlier the oracle also rejected closure-`|`/char-literal
+fixtures; it now tokenises all repo `.nova` files but remains lossy.)
+The property tests pin both facts as negative tests
 (`TestOracleLexerIsNotLossless`).
 
 ---
@@ -206,7 +206,7 @@ asserts the first-10 examples are LSP fixed points with no diagnostics.
 | `F_n`, `F_l` on all fixtures (137) | idempotent, both; `F_n` identity on all 137; `F_l` changes 19 (non-examples) |
 | Mutations of examples (9 × 13) + synthetic edges (16) | idempotent under both formatters, all cases |
 | Double-BOM boundary | `F_n` non-idempotent (1 BOM/pass, LEX002-invalid input); `F_l` idempotent |
-| `tests/test_lexer_formatter_props.py` | **15 passed** (pytest; also 15 OK under `unittest`) |
+| `tests/test_lexer_formatter_props.py` | **16 passed** (pytest; also 16 OK under `unittest`) |
 
 Test-to-theorem map: `TestRustLexerLosslessness` → T1 (premise: all
 fixtures lex; conclusion: `reconstruct == source`, both configs;

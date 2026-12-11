@@ -38,6 +38,18 @@ Gates:
      or the ``NOVA_SIGN_PUBKEY_FILE`` / ``NOVA_SIGN_KEY_FILE`` env
      vars that this runner inherits); that exit 3 fails this gate
      truthfully -- the embedded manifest public key is never trusted.
+     Convenience fallback (this gate only): if neither env var is
+     set but the documented trusted key file
+     ``~/.config/nova/signing.key.pub`` exists (spec/CONFORMANCE.md
+     CR-3 signing note), the runner sets ``NOVA_SIGN_PUBKEY_FILE``
+     to it in this gate's subprocess env only -- and only after
+     verifying that file's SHA-256 fingerprint (over the raw
+     32-byte key) matches the pinned fingerprint, and that the
+     manifest's embedded Ed25519 ``public_key`` (when present)
+     matches the same pin.  A mismatch fails the gate without
+     running the subprocess.  If neither an env var nor the
+     default file is present, the env is left unchanged and the
+     subprocess's exit 3 fails the gate (fail-closed).
  10. ``disguise_verify`` -- ``python3 tools/disguise_gen.py --verify
      --root ROOT``.  Passes iff it exits 0.
 
@@ -57,11 +69,14 @@ Usage:
     python3 tools/ci_gates.py [--root DIR] [--timeout SECONDS]
                               [--only NAME[,NAME...]]
 
-Exit status: 0 = every selected gate passed, 1 = at least one failed.
+Exit status: 0 = every selected gate passed or was skipped,
+1 = at least one failed.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -71,6 +86,27 @@ from pathlib import Path
 
 BIN_TRUE = "/bin/true"
 DEFAULT_TIMEOUT = 600  # seconds per gate
+
+# --- conformance_verify signing-key fallback (gate 9 only) -------------
+# Documented trusted Ed25519 public key for the signed corpus manifest
+# (spec/CONFORMANCE.md CR-3 signing note; docs/CONFORMANCE.md):
+#   public key (32-byte hex): d857ec6a...119fa8
+#   fingerprint (SHA-256 of the raw 32-byte public key, hex): 65d3f9c1...
+# Rotating the signing key requires re-signing the manifest, updating
+# the spec/docs notes AND the two pins below.
+PINNED_SIGN_PUBKEY_HEX = (
+    "d857ec6afef749d6bef5ff1b9931661e2e8c9eaad8ce5ac6c11c0b2823119fa8"
+)
+PINNED_SIGN_PUBKEY_FINGERPRINT = (
+    "65d3f9c1f3fe442c868f3bb948e0a592c86bd92a52f2f4962a1b3c53a3d03b85"
+)
+SIGN_PUBKEY_ENV = "NOVA_SIGN_PUBKEY_FILE"
+SIGN_KEY_ENV = "NOVA_SIGN_KEY_FILE"
+# Default trusted-key location relative to $HOME.  The module-level
+# override is None by default, meaning "resolve Path.home() at call
+# time" (so a $HOME override is honoured); tests may pin it to a path.
+DEFAULT_SIGN_PUBKEY_FILE: Path | None = None
+DEFAULT_SIGN_PUBKEY_RELPATH = Path(".config") / "nova" / "signing.key.pub"
 
 # (gate name, crate directory under src/) for the conditional cargo gates.
 CARGO_CRATES = (
@@ -210,6 +246,130 @@ def _cargo_precheck(gate: Gate, root: Path) -> GateResult | None:
     return None
 
 
+def _pubkey_fingerprint(raw: bytes) -> str:
+    """Spec fingerprint: SHA-256 of the raw 32-byte public key, hex."""
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _parse_raw_pubkey(data: bytes) -> bytes | None:
+    """32-byte raw Ed25519 public key from genkey-style file bytes.
+
+    Accepted forms match the documented ``.pub`` file produced by
+    ``tools/sign_manifest.py genkey``: 64-char hex text (optional
+    surrounding whitespace) or exactly 32 raw bytes.  Anything else
+    (e.g. PEM, which needs the ``cryptography`` package) returns None
+    so callers fail closed instead of trusting unverifiable bytes.
+    """
+    if len(data) == 32:
+        return bytes(data)
+    stripped = data.strip()
+    if len(stripped) != 64:
+        return None
+    try:
+        return bytes.fromhex(stripped.decode("ascii"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+def _default_sign_pubkey_file() -> Path:
+    """``~/.config/nova/signing.key.pub`` (resolved at call time)."""
+    if DEFAULT_SIGN_PUBKEY_FILE is not None:
+        return Path(DEFAULT_SIGN_PUBKEY_FILE)
+    try:
+        return Path.home() / DEFAULT_SIGN_PUBKEY_RELPATH
+    except RuntimeError:
+        return Path("~") / DEFAULT_SIGN_PUBKEY_RELPATH
+
+
+def _manifest_signature(root: Path) -> dict | None:
+    """The manifest's ``signature`` object, or None if unavailable.
+
+    Best effort only (for the embedded-key pin check): a missing or
+    unparsable manifest yields None and the subprocess remains the
+    authority that reports the corpus error.
+    """
+    try:
+        obj = json.loads(
+            (root / "conformance" / "manifest.json").read_text(
+                encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    sig = obj.get("signature") if isinstance(obj, dict) else None
+    return sig if isinstance(sig, dict) else None
+
+
+def _prepare_conformance_verify_env(
+    env: dict[str, str],
+    root: Path,
+    default_pubkey: Path | None = None,
+) -> tuple[dict[str, str], str | None]:
+    """Env for the conformance_verify subprocess, plus a fail detail.
+
+    Returns ``(prepared_env, error)``; ``prepared_env`` is a copy --
+    the caller's environment is never mutated.  ``error`` is None to
+    proceed, else a detail string and the gate must FAIL without
+    running the subprocess.
+
+    Rules, in order:
+
+    * Embedded-key pin: an Ed25519 manifest whose embedded
+      ``public_key`` is present must fingerprint-match
+      ``PINNED_SIGN_PUBKEY_FINGERPRINT`` -- regardless of how the
+      trusted key was supplied -- else fail closed here.
+    * Explicit trust anchor wins: if ``NOVA_SIGN_PUBKEY_FILE`` is
+      set, it is left untouched; likewise ``NOVA_SIGN_KEY_FILE``
+      (the CLI derives the public key from that private key).
+    * Implicit fallback: if neither is set and the default
+      ``~/.config/nova/signing.key.pub`` exists, it is trusted
+      (``NOVA_SIGN_PUBKEY_FILE`` set in the copy) only if its
+      fingerprint matches the pin; a present-but-unparseable or
+      mismatching file fails closed with an error.
+    * Neither env nor default file: env left unchanged, no error --
+      the subprocess then fails truthfully (exit 3 for a signed
+      manifest).  The embedded manifest key is never trusted.
+    """
+    prepared = dict(env)
+    sig = _manifest_signature(root)
+    if sig is not None and sig.get("alg") == "ed25519" \
+            and sig.get("public_key"):
+        try:
+            embedded_bytes = str(sig["public_key"]).encode("ascii")
+        except UnicodeEncodeError:
+            embedded_bytes = b""
+        embedded_raw = _parse_raw_pubkey(embedded_bytes)
+        embedded_fp = (_pubkey_fingerprint(embedded_raw)
+                       if embedded_raw is not None else None)
+        if embedded_fp != PINNED_SIGN_PUBKEY_FINGERPRINT:
+            got = embedded_fp if embedded_fp is not None else "unparseable"
+            return prepared, (
+                f"embedded manifest public key fingerprint mismatch "
+                f"(got {got}, expected pinned "
+                f"{PINNED_SIGN_PUBKEY_FINGERPRINT}); refusing to trust "
+                f"the signed manifest"
+            )
+    if prepared.get(SIGN_PUBKEY_ENV) or prepared.get(SIGN_KEY_ENV):
+        return prepared, None
+    pubkey_path = (Path(default_pubkey) if default_pubkey is not None
+                   else _default_sign_pubkey_file())
+    if not pubkey_path.is_file():
+        return prepared, None
+    try:
+        raw = _parse_raw_pubkey(pubkey_path.read_bytes())
+    except OSError:
+        raw = None
+    fp = _pubkey_fingerprint(raw) if raw is not None else None
+    if fp != PINNED_SIGN_PUBKEY_FINGERPRINT:
+        got = fp if fp is not None else "unparseable"
+        return prepared, (
+            f"default signing public key {pubkey_path} fingerprint "
+            f"mismatch (got {got}, expected pinned "
+            f"{PINNED_SIGN_PUBKEY_FINGERPRINT}); refusing to trust it "
+            f"(set {SIGN_PUBKEY_ENV} explicitly to override)"
+        )
+    prepared[SIGN_PUBKEY_ENV] = str(pubkey_path)
+    return prepared, None
+
+
 def run_gate(gate: Gate, root: Path, timeout: float | None) -> GateResult:
     if gate.manifest is not None:
         precheck = _cargo_precheck(gate, root)
@@ -219,6 +379,15 @@ def run_gate(gate: Gate, root: Path, timeout: float | None) -> GateResult:
     src = str(root / "src")
     env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"]
                                 if env.get("PYTHONPATH") else "")
+    if gate.name == "conformance_verify":
+        env, pubkey_error = _prepare_conformance_verify_env(env, root)
+        if pubkey_error is not None:
+            return GateResult(
+                name=gate.name, passed=False, returncode=None,
+                output=f"ci_gates: {gate.name}: FAIL: {pubkey_error}\n",
+                duration=0.0, detail=pubkey_error,
+                expect_fail=gate.expect_fail,
+            )
     start = time.monotonic()
     try:
         proc = subprocess.run(
@@ -294,7 +463,11 @@ def main(argv: list[str] | None = None) -> int:
         description="Run the Nova CI gates (unittest discover, "
                     "run_conformance, elf_check on /bin/true expecting "
                     "rejection, nova_fmt --check on examples, "
-                    "migrate_lint on conformance), print a gate "
+                    "migrate_lint on conformance, cargo test for the "
+                    "lexer/parser/s0seed crates when present (SKIP "
+                    "when a crate directory is absent, FAIL when it "
+                    "exists without its Cargo.toml), nova_conformance "
+                    "verify, disguise_gen --verify), print a gate "
                     "table, and exit nonzero if any gate fails.")
     parser.add_argument("--root", type=Path, default=None,
                         help="repo root (default: parent of tools/)")
@@ -323,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(result.output)
         if result.output and not result.output.endswith("\n"):
             sys.stdout.write("\n")
-        status = "PASS" if result.passed else "FAIL"
+        status = "SKIP" if result.skipped else ("PASS" if result.passed else "FAIL")
         print(f"--- {gate.name}: {status} ({result.detail}, "
               f"{result.duration:.1f}s) ---", flush=True)
         results.append(result)

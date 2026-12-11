@@ -9,11 +9,13 @@ Run from <Nova>/:
     python3 -m unittest discover -s tests -v
 """
 import importlib.util
+import json
 import os
 import stat
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -390,6 +392,93 @@ class TestReplEval(ReplCase):
         self.assertIn("loop", printed)
         self.assertEqual(self.session.bindings["x"], 20)
         self.assertTrue(self.session.closed)
+
+
+class TestTransientBindings(ReplCase):
+    """Non-JSON bindings (ChanValue/HandleValue) are transient: usable
+    live, excluded from persisted bindings on save (never crashing it),
+    and reported unavailable on reload with other bindings intact."""
+
+    def test_chan_binding_eval_save_reload_reports_unavailable(self):
+        s = self.session
+        s.eval_line("let mut keep = 41;")
+        s.eval_line("let c = chan(capacity: 2);")  # auto-save must not crash
+        self.assertIn("c", s.bindings)
+        self.assertEqual(type(s.bindings["c"]).__name__, "ChanValue")
+        self.assertIn("c", s.transient_bindings)
+        s.save()  # explicit save must not crash either
+        state = json.loads(s.state_path.read_text(encoding="utf-8"))
+        self.assertNotIn("c", state["bindings"])
+        self.assertEqual(state["bindings"]["keep"]["value"], 41)
+        markers = {e["name"]: e for e in state["transient_bindings"]}
+        self.assertEqual(markers["c"]["type"], "ChanValue")
+        s.close()
+
+        with self.assertWarns(UserWarning) as cm:
+            s2 = Session(self.sess_dir)
+        self.assertIn("transient", str(cm.warning))
+        self.assertIn("c", str(cm.warning))
+        self.assertEqual(s2.bindings, {"keep": 41})  # intact; c unavailable
+        self.assertIn("c", s2.transient_bindings)
+        self.assertIn("c", s2.unavailable_bindings)
+        self.assertTrue(any("transient" in w and "c" in w
+                            for w in s2.load_warnings))
+
+        # :load reports the same warning in its output
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            loaded = s2.eval_line(":load")
+        self.assertTrue(any("transient" in ln and "c" in ln
+                            for ln in loaded.output))
+
+        # the marker survives a re-save in the reloaded session
+        s2.eval_line("let y = 2;")
+        s2.close()
+        with self.assertWarns(UserWarning):
+            s3 = Session(self.sess_dir)
+        self.assertEqual(s3.bindings, {"keep": 41, "y": 2})
+        self.assertIn("c", s3.unavailable_bindings)
+
+    def test_chan_identity_shared_across_alias_and_lines(self):
+        s = self.session
+        s.eval_line("let c = chan(capacity: 1);")
+        s.eval_line("let d = c;")
+        s.bind("c2", s.bindings["c"])  # programmatic transient bind
+        s.eval_line("send(c2, 7);")
+        self.assertEqual(s.eval_line("recv(c)").value, 7)
+
+    def test_handle_binding_is_transient(self):
+        s = self.session
+        s.eval_line("let keep = 3;")
+        s.eval_line("let h = scope { spawn { 1 } };")
+        self.assertEqual(type(s.bindings["h"]).__name__, "HandleValue")
+        s.save()
+        s.close()
+        with self.assertWarns(UserWarning) as cm:
+            s2 = Session(self.sess_dir)
+        self.assertIn("h", str(cm.warning))
+        self.assertIn("HandleValue", str(cm.warning))
+        self.assertEqual(s2.bindings, {"keep": 3})
+        self.assertIn("h", s2.unavailable_bindings)
+
+    def test_checkpoint_with_chan_survives_save_and_reload(self):
+        s = self.session
+        s.eval_line("let mut keep = 1;")
+        s.eval_line("let c = chan(capacity: 1);")
+        s.checkpoint("withchan")  # checkpoint's save must not crash
+        s.eval_line("keep = 2;")
+        self.assertEqual(s.rollback("withchan"), "withchan")
+        self.assertEqual(s.bindings["keep"], 1)
+        self.assertIn("c", s.bindings)  # same process: channel still live
+        s.close()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            s2 = Session(self.sess_dir)
+            with self.assertWarns(UserWarning):
+                s2.rollback("withchan")
+        self.assertEqual(s2.bindings, {"keep": 1})
+        self.assertNotIn("c", s2.bindings)
+        self.assertIn("c", s2.unavailable_bindings)
 
 
 if __name__ == "__main__":

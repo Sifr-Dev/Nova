@@ -1,0 +1,9 @@
+fn main() {
+    let s: str = "hi";
+    print(s);
+    print(s + "ab");
+    print(len(s));
+    print(s == "hi");
+    print(s[1]);
+    print(s[0..1]);
+}

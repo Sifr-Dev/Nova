@@ -3,7 +3,7 @@
 // TC-R1). Dynamic zero is Err(.InvalidBudget); constant zero is this error.
 fn run() -> i64 !{ClockRead} {
     let budget = RetryBudget::new(0, Duration::millis_const(1000),
-        Backoff::Fixed(Duration::millis_const(10)));
+        Backoff::Fixed(Duration::millis_const(10)),);
     let r = retry(budget: budget) { return Err(UnitErr.Stop); };
     return 0;
 }

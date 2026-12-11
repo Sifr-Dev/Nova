@@ -1,6 +1,6 @@
 // CL-0 illegal. Pins DY-UNSAFE, E-DYN011: unsafe_cast unavailable in v1; every downcast is checked.
 // EXPECT: illegal primary=E-DYN011 (unsafe_cast unavailable v1)
-struct Rect { w: i64, }
+struct Rect { w: i64 }
 fn main() {
     let e: Erased = Rect { w: 3 }.erased();
     let r = unsafe_cast<Rect>(e);

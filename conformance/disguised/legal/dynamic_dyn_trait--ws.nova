@@ -6,8 +6,8 @@
 //   10
 //   7
 trait Shape { fn area(&self) -> i64; }
-struct Rect { w: i64, h: i64, }
-struct Circle { r: i64, }
+struct Rect { w: i64, h: i64 }
+struct Circle { r: i64 }
 impl Shape for Rect {
  fn area(&self) -> i64 { return self.w * self.h; }
 }

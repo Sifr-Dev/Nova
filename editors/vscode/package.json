@@ -1,0 +1,46 @@
+{
+    "name": "nova",
+    "displayName": "Nova",
+    "description": "Nova language support: syntax highlighting, snippets, and language configuration.",
+    "version": "0.1.0",
+    "publisher": "sifr-dev",
+    "engines": {
+        "vscode": "^1.85.0"
+    },
+    "categories": [
+        "Programming Languages"
+    ],
+    "keywords": [
+        "nova",
+        "language",
+        "syntax-highlighting"
+    ],
+    "contributes": {
+        "languages": [
+            {
+                "id": "nova",
+                "aliases": [
+                    "Nova",
+                    "nova"
+                ],
+                "extensions": [
+                    ".nova"
+                ],
+                "configuration": "./language-configuration.json"
+            }
+        ],
+        "grammars": [
+            {
+                "language": "nova",
+                "scopeName": "source.nova",
+                "path": "./syntaxes/nova.tmLanguage.json"
+            }
+        ],
+        "snippets": [
+            {
+                "language": "nova",
+                "path": "./snippets.json"
+            }
+        ]
+    }
+}

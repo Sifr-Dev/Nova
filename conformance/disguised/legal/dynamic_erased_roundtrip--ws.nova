@@ -6,8 +6,8 @@
 //   0
 //   3
 //   7
-struct Rect { w: i64, h: i64, }
-struct Circle { r: i64, }
+struct Rect { w: i64, h: i64 }
+struct Circle { r: i64 }
 fn main() {
  let e: Erased = Rect { w: 3, h: 4 }.erased();
  if e is Rect { print(1); } else { print(0); }

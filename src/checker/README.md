@@ -25,19 +25,30 @@ raises `ParseError` for inputs that never reach the checker.
 ## Subset
 
 - Declarations: `fn name([mut] p: T, ...) [-> T] [!{atoms}] { block }`
-  (no generics/traits/structs/receivers in this skeleton).
+  (plain fns may carry simple `<T, ...>` params; bounds parsed, see
+  Limits), `struct Name { f: T, ... }`, `enum Name { .Variant(T, ...),
+  .Pair { f: T }, .Unit }`, `trait Name { type Assoc; fn m(&self) -> T; }`,
+  `impl [Trait<Args> for] Type { items }` (inherent and trait impls;
+  methods take `self` / `&self` / `&mut self` receivers).
 - Types: integers (all `i*`/`u*` spellings form the one `i64` kind —
-  width/range checking deferred), `Bool`, `str`, `Unit`, tuples,
-  `Result<T,E>`, `&T` / `&mut T`, `Handle<T>`. Unknown/error recovery
-  uses a wildcard type that unifies with anything, so one bad node
-  yields one diagnostic, not a cascade.
-- Expressions: literals, vars, `+ - * / %`, comparisons, `&&`/`||`,
-  unary `- ! *`, borrows `&x`/`&mut x`, calls, `Ok(..)`/`Err(..)`,
-  postfix `?`, `.join()`, `if`/`while`, bare blocks, `scope {}` /
-  `spawn {}`.
-- Statements: `let [mut] x [: T] = e;`, `x = e;`, `*r = e;`, expression
-  statements, `return [e];`, `fail e;`, `break;`, `continue;`, plus a
-  block tail expression (no `;`) as the block value.
+  width/range checking deferred), `Bool`, `str`, `char`, floats (names
+  only), `Unit`, tuples, `Result<T,E>`, `Option<T>`, `&T` / `&mut T`,
+  `Handle<T>`, `Chan<T>` (name only), user struct/enum types with type
+  arguments, generic parameters, and associated-type projections
+  `<T as Trait<Args>>::Assoc` / `T::Assoc` / `Self::Assoc`. Unknown/error
+  recovery uses a wildcard type that unifies with anything, so one bad
+  node yields one diagnostic, not a cascade.
+- Expressions: literals, vars, `+ - * / % << >>`, comparisons, `&&`/`||`,
+  unary `- ! *`, borrows `&x`/`&mut x`/`&x.f`, calls and method calls
+  `v.m(..)`, `Ok(..)`/`Err(..)`/`Some(..)`/`None`, `.Ctor(..)` enum
+  construction, struct literals `Name { f: e }` (shorthand `{ f }` too),
+  field access `v.f`, postfix `?`, `.join()`, `if`/`while`, `match`,
+  bare blocks, `scope {}` / `spawn {}`.
+- Statements: `let [mut] pattern [: T] = e;` (patterns: binding, tuple,
+  struct), `x = e;`, `x.f = e;`, `*r = e;`, expression statements,
+  `return [e];`, `fail e;`, `break;`, `continue;`, plus a block tail
+  expression (no `;`) as the block value. `match` is a block statement
+  (a following `;` is SV203).
 
 ## Missing `;` is a parse-level concern (not a checker diagnostic)
 
@@ -54,6 +65,14 @@ The checker proper assumes a well-terminated AST.
 
 - Binary/unary operand kinds, `let` annotations, call arity and
   argument types, `if`/`while` conditions (`Bool`), branch agreement.
+- Shifts `<<`/`>>` need i64 operands and yield i64. A literal-constant
+  amount outside `[0, 64)` is `BAD_SHIFT` (skeleton alias for spec
+  `NOVA-OP004`; SEMANTICS.md §4 -- constant bad shifts never reach the
+  runtime operator). The skeleton only const-evaluates literal amounts
+  (literals, unary `-`, `+ - * << >>` over literals; widths all collapse
+  to i64): a dynamic amount is type-checked only and traps `bad-shift`
+  (exit 101) in the oracle when out of range. `<<` value overflow
+  (e.g. `1 << 63`) is a runtime trap, not diagnosed here.
 - `Ok(e)` : `Result<type(e), _>`, `Err(e)` : `Result<_, type(e)>`
   (`_` unifies with any component).
 - `e?`: `e` must be `Result<T,E1>`, the enclosing fn must return
@@ -61,6 +80,60 @@ The checker proper assumes a well-terminated AST.
   direct-`From` rule as equality; no transitive closure), result is `T`.
 - `fail e;`: enclosing fn must return `Result<_,E>` and `e : E`.
 - Discarding a `Result` as an expression statement is `MUST_USE_RESULT`.
+
+## Structs, enums, `match` (GRAMMAR.md §3.4/§5.1)
+
+- Struct literals require exactly the declared fields (`MISSING_FIELD`,
+  `UNKNOWN_FIELD`, `DUPLICATE_FIELD`, value types checked); field access
+  on structs (through `&T` too) yields the declared type with generic
+  substitution. Enum construction is `.Variant(..)` / `.Variant { .. }`
+  resolved against the *expected* type (threaded through `let`
+  annotations, `return`, call arguments, struct fields, match arms,
+  assignments); with no expected type a uniquely-named variant resolves,
+  an ambiguous one is `UNKNOWN_VARIANT`.
+- `match` pattern forms: `.Ctor(..)`, `.Ctor { f: p, .. }`, `Name { .. }`
+  (struct), tuples/`()`, literals (int/str/bool), `_`, bindings,
+  `|` alternatives (arm level), `name @ pattern`, and `&`/`inout`/`move`
+  mode prefixes (only `&` has an effect here: it dereferences).
+  Alternatives must bind the same names at the same types.
+- Exhaustiveness is a real pattern-matrix check (specialization/default
+  matrices). Finite constructors (user enums — nested payloads included,
+  `Result`, `Option`, `Bool`, tuples, structs) plus literal defaults for
+  `int`/`str` are covered; a missing case is `NON_EXHAUSTIVE_MATCH` whose
+  message carries one concrete witness pattern (e.g. `` `.Rect(_, _)` ``,
+  `` `.Wrap(.B)` ``, `` `P { .. }` ``). `when` guards are `Bool`-checked
+  (`GUARD_NOT_BOOL`) and **never** count toward coverage. An arm whose
+  patterns are all covered by earlier *unguarded* arms is
+  `REDUNDANT_MATCH_ARM` (spec `NOVA-TYPE011` for both codes). `fail e`
+  arms diverge like `fail` statements.
+
+## Traits and impls — basic coherence (GRAMMAR.md §3.5)
+
+- Every associated type declared in a trait (`type Item;`) must be bound
+  by a trait impl: missing bindings are `MISSING_ASSOC_TYPE`, bindings
+  the trait does not declare are `UNKNOWN_ASSOC_TYPE`. Associated-type
+  defaults (`type Item = T;`) are `ASSOC_DEFAULT_NOT_ALLOWED` and GATs
+  (generic parameters on the declaration/binding) are `GAT_NOT_ALLOWED`
+  (spec `NOVA-TYPE009`) — neither exists in v1.
+- Trait methods must all be implemented (`MISSING_TRAIT_METHOD`), impl
+  methods the trait does not declare are `UNKNOWN_TRAIT_METHOD`, and an
+  impl method whose parameters/return type differ from the trait head
+  (after `Self`/trait-argument substitution) is
+  `METHOD_SIGNATURE_MISMATCH`. Duplicate `(Trait, Self)` impls are
+  `DUPLICATE_IMPL` (coherence; spec `NOVA-TYPE007`).
+- Orphan rule: a trait impl is legal only when the trait is local **or**
+  the `Self` head is a local struct/enum (`ORPHAN_RULE`, spec
+  `NOVA-TYPE007`). This is a single-file checker: items declared in the
+  file are local, so `impl LocalTrait for i64` passes, while
+  `impl ExternalTrait for i64` fails with `ORPHAN_RULE` and
+  `impl ExternalTrait for LocalStruct` fails with `UNKNOWN_TRAIT`
+  (no external-trait registry exists here — see Limits). Inherent impls
+  require a local head.
+- Method bodies (trait and inherent) are checked like `fn` bodies against
+  their own effect sets, with `self` bound per the receiver spelling.
+  Calls `v.m(..)` dispatch on the receiver's static head type and charge
+  the method's declared effects; projections `<T as Trait>::Assoc` and
+  unambiguous `T::Assoc`/`Self::Assoc` resolve against impl bindings.
 
 ## Effects (`!{...}`, closed atom set — GRAMMAR.md §3.2)
 
@@ -71,6 +144,7 @@ Inferred ⊆ declared is required; over-declaration is allowed
 | construct | charged atoms |
 |---|---|
 | call to user fn | that fn's *declared* set |
+| method call `v.m(..)` (trait/inherent impl) | that method's *declared* set |
 | `sleep(..)` / `suspend(..)` | `Suspend` |
 | `recv(..)` / `send(..)` | `Suspend`, `sync` |
 | `h.join()` | `Suspend`, `sync` |
@@ -97,7 +171,10 @@ a documented over-approximation:
 - `&mut x` and `x = e` require `x` to be `let mut` (params: `mut p: T`);
   `*r = e` requires `r : &mut T`. Assigning `*r` uses the borrow, it
   does not conflict with it.
-- Places are only `x` and `*r` — field/index places are outside the subset.
+- Places are `x`, field chains `x.f.g`, and `*r` (index places are
+  outside the subset). `&x.f` / `&mut x.f` register a borrow of the root
+  `x` (conservative); field assignment through a `let mut` root or an
+  `&mut` holder is allowed, otherwise `IMMUTABLE_ASSIGN`.
 
 ## Diagnostic codes
 
@@ -106,7 +183,21 @@ a documented over-approximation:
 `TRY_NOT_RESULT_FN`, `TRY_ERROR_MISMATCH`, `FAIL_NOT_RESULT`,
 `FAIL_TYPE_MISMATCH`, `MISSING_EFFECT`, `UNKNOWN_EFFECT`,
 `BORROW_CONFLICT`, `IMMUTABLE_ASSIGN`, `NON_PLACE_BORROW`,
-`BREAK_OUTSIDE_LOOP`, `CONTINUE_OUTSIDE_LOOP`, `DUPLICATE_FN`.
+`BREAK_OUTSIDE_LOOP`, `CONTINUE_OUTSIDE_LOOP`, `DUPLICATE_FN`,
+`BAD_SHIFT` (literal-constant shift amount outside `[0, 64)`;
+spec `NOVA-OP004`),
+struct/enum/match: `DUPLICATE_DECL`, `DUPLICATE_FIELD`,
+`DUPLICATE_VARIANT`, `UNKNOWN_FIELD`, `MISSING_FIELD`,
+`UNKNOWN_VARIANT`, `NON_EXHAUSTIVE_MATCH` (message carries the missing
+witness pattern; spec `NOVA-TYPE011`), `REDUNDANT_MATCH_ARM` (spec
+`NOVA-TYPE011`), `GUARD_NOT_BOOL` (spec `NOVA-TYPE012`),
+`PATTERN_BINDING_MISMATCH`,
+trait/impl: `DUPLICATE_ASSOC_TYPE`, `MISSING_ASSOC_TYPE`,
+`UNKNOWN_ASSOC_TYPE`, `ASSOC_DEFAULT_NOT_ALLOWED`, `GAT_NOT_ALLOWED`
+(spec `NOVA-TYPE009`), `UNKNOWN_TRAIT`, `MISSING_TRAIT_METHOD`,
+`UNKNOWN_TRAIT_METHOD`, `METHOD_SIGNATURE_MISMATCH`, `DUPLICATE_METHOD`,
+`DUPLICATE_IMPL`, `ORPHAN_RULE` (spec `NOVA-TYPE007`),
+`AMBIGUOUS_PROJECTION` (spec `NOVA-TYPE008`).
 
 Parse-level (raised, not returned): `SV201` missing `;`, `SV202` empty
 `;`, `SV203` forbidden `;`, `SV205` other expectation/subset errors.
@@ -118,14 +209,50 @@ Parse-level (raised, not returned): `SV201` missing `;`, `SV202` empty
 | `lexer.py` | tokens; `ParseError` with SV codes |
 | `ast_nodes.py` | typed AST (types/effects/borrows kept) |
 | `parser.py` | recursive descent; strict `;` (SV201/SV202/SV203) |
-| `checker.py` | types + effects + borrows; `Diagnostic`, `Ty` |
+| `checker.py` | types + effects + borrows + structs/enums/match + trait/impl coherence; `Diagnostic`, `Ty` |
 | `__main__.py` | CLI; exit 0 ok / 1 diagnostics / 2 parse error |
-| `tests/test_checker.py` | valid, borrow conflict, missing Suspend, SV201, CLI |
+| `tests/test_checker.py` | valid, borrow conflict, missing Suspend, shifts, SV201, CLI |
+| `tests/test_checker_structs_traits.py` | structs/enums/match witness, trait/impl coherence legal+illegal, first10 enum/option examples |
+
+## Subset limits (structs/enums/match/traits)
+
+- **Single file only.** No `mod`/`use`/`type` alias/top-level `const`
+  (parser `SV205`); `pub` is parsed and dropped (no visibility checks).
+  Every top-level item in the file counts as *local* for the orphan
+  rule, and there is no external/prelude trait registry — a foreign
+  trait on a local `Self` is therefore `UNKNOWN_TRAIT`, not legal.
+- **Generics are shallow.** `<T>` params on fn/struct/enum/trait/impl
+  parse and capture at calls/constructions (a repeated `T` is enforced
+  there), and named types check argument *count*; but bounds
+  (`T: Trait`), `where` clauses, and supertraits are parsed and **not
+  enforced** (no unsatisfied-bound checking, spec `NOVA-TYPE010`), and
+  const type arguments (`Array<T, 4>`, the indexed `[...]` spellings)
+  are a parse error. Unbound parameters degrade to the wildcard type.
+- **Traits:** no `dyn`, no trait-object/bound dispatch (a `T: Trait`
+  parameter has no methods this checker can dispatch on), no default
+  method bodies (a trait `fn` with a body is a parse error, SV201),
+  trait `const` values are type-converted but not value-checked, and
+  impl-vs-trait *effect* compatibility is not enforced (each impl body
+  is checked against its own declared set). Method dispatch keys on the
+  dereferenced head name, so an `impl Tr for &T` conflates with `T`, and
+  receiver borrow modes (`&self` vs `&mut self`) are not enforced at
+  call sites. Orphan locality of the `Self` head means a *bare* local
+  struct/enum name; `&Local`, tuple, and projection heads are non-local.
+- **Match:** `|` alternatives only at arm level (nested or-patterns in
+  payloads are a parse error), no range patterns, float/char literal
+  patterns unsupported (no lexer literals for them), `inout`/`move`
+  modes parsed but semantically ignored, coverage skipped for
+  `unknown`/generic-parameter scrutinees, and the witness names one
+  missing pattern, not every missing case.
+- **Ctors:** `.Ctor` with no expected type falls back to a unique
+  variant by name (grammar says expected-type resolution — the lenient
+  fallback is a subset convenience). No tuple/unit structs, no
+  per-field visibility, no move/`Copy`/drop field semantics.
 
 ## Non-goals
 
-Generics/traits/impls, structs/enums/match, closures/first-class fns,
-integer widths and literal ranges per-width, full `Handle<T>` payload
-tracking through `spawn` (its result type is `unknown`; `.join()`
-unwraps a declared `Handle<T>`), channels/`select`/`shield`,
-move/drop analysis, and unused-effect warnings.
+Closures/first-class fns, integer widths and literal ranges per-width,
+full `Handle<T>` payload tracking through `spawn` (its result type is
+`unknown`; `.join()` unwraps a declared `Handle<T>`),
+channels/`select`/`shield`, move/drop analysis, and unused-effect
+warnings.

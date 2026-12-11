@@ -14,7 +14,7 @@
 fn run() -> i64 !{ClockRead, Suspend} {
     let n_disguised = Cell<i64>(0);
     let a_disguised = every(start: now(), period: Duration::millis_const(10),
-        policy: .CatchUp(2)) { |tick|
+        policy: .CatchUp(2),) { |tick|
         if tick.index == 4 {
             print("catch tick=4 missed_before={tick.missed_before}");
             return Err(UnitErr.Stop);
@@ -28,7 +28,7 @@ fn run() -> i64 !{ClockRead, Suspend} {
         return Ok(());
     };
     let b_disguised = every(start: now(), period: Duration::millis_const(10),
-        policy: .Fail) { |tick|
+        policy: .Fail,) { |tick|
         print("fail tick={tick.index}");
         advance_fake_clock(Duration::millis_const(15));
         return Ok(());

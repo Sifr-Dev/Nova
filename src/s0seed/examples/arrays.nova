@@ -1,0 +1,20 @@
+fn total(a: Array[i64]) -> i64 {
+    let mut s: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(a) {
+        s += a[i];
+        i += 1;
+    }
+    return s;
+}
+
+fn main() {
+    let mut a: Array[i64, 3] = [10, 20, 30];
+    print(len(a));
+    print(total(a));
+    a[1] = 99;
+    print(total(a));
+    let b: Array[i64] = a[1..];
+    print(len(b));
+    print(b[0]);
+}

@@ -687,8 +687,7 @@ fn comments_and_trivia_roundtrip() {
 
 // -- dyn Trait types + casts (spec/dynamic.md DY-DYN/DY-CAST/DY-GRAMMAR) --
 
-const DYN_TRAIT_FIXTURE: &str =
-    include_str!("../../../conformance/legal/dynamic_dyn_trait.nova");
+const DYN_TRAIT_FIXTURE: &str = include_str!("../../../conformance/legal/dynamic_dyn_trait.nova");
 
 #[test]
 fn dyn_trait_conformance_fixture_parses() {
@@ -716,10 +715,7 @@ fn dyn_trait_conformance_fixture_parses() {
     assert!(mutable.is_none());
     assert_eq!(dyn_trait_segments(inner)[0].text, "Shape");
     assert_eq!(inner.span().slice(DYN_TRAIT_FIXTURE), "dyn Shape");
-    assert_eq!(
-        value.span().slice(DYN_TRAIT_FIXTURE),
-        "&rect as dyn Shape"
-    );
+    assert_eq!(value.span().slice(DYN_TRAIT_FIXTURE), "&rect as dyn Shape");
     let (op, src_expr, cast_ty) = cast_parts(value);
     assert_eq!(op, CastOp::As);
     assert!(
@@ -779,10 +775,7 @@ fn boxed(v: Vec<dyn Shape>) -> (dyn Shape, i64) { fail .Todo; }
         panic!("expected struct")
     };
     assert_eq!(dyn_trait_segments(&fields[0].ty)[0].text, "Shape");
-    let TypeExpr::Ref {
-        inner, mutable, ..
-    } = &fields[1].ty
-    else {
+    let TypeExpr::Ref { inner, mutable, .. } = &fields[1].ty else {
         panic!("expected &mut dyn field, got {:?}", fields[1].ty)
     };
     assert!(mutable.is_some());
@@ -795,9 +788,7 @@ fn boxed(v: Vec<dyn Shape>) -> (dyn Shape, i64) { fail .Todo; }
     };
     assert_eq!(segments[0].text, "Store");
     assert_eq!(args.len(), 1);
-    assert!(
-        matches!(&args[0], TypeArg::Type(t) if path_type_name(t) == "i64")
-    );
+    assert!(matches!(&args[0], TypeArg::Type(t) if path_type_name(t) == "i64"));
     // type alias
     let Decl::TypeAlias { ty, .. } = &f.items[1] else {
         panic!("expected type alias")
@@ -814,7 +805,9 @@ fn boxed(v: Vec<dyn Shape>) -> (dyn Shape, i64) { fail .Todo; }
         panic!("param 1")
     };
     assert_eq!(dyn_trait_segments(p0)[0].text, "Shape");
-    assert!(matches!(p1, TypeExpr::Ref { inner, .. } if matches!(inner.as_ref(), TypeExpr::Dyn { .. })));
+    assert!(
+        matches!(p1, TypeExpr::Ref { inner, .. } if matches!(inner.as_ref(), TypeExpr::Dyn { .. }))
+    );
     assert_eq!(
         dyn_trait_segments(take.ret.as_ref().unwrap())[0].text,
         "Shape"
@@ -835,6 +828,9 @@ fn boxed(v: Vec<dyn Shape>) -> (dyn Shape, i64) { fail .Todo; }
     };
     assert!(matches!(&elems[0], TypeExpr::Dyn { .. }));
     assert_eq!(f.reconstruct(), src);
+    // Nested generic args closing on split `>>` inside a dyn trait ref.
+    let nested = ok("fn f(x: dyn Trait<Vec<Vec<i64>>>) {}");
+    assert_eq!(nested.reconstruct(), "fn f(x: dyn Trait<Vec<Vec<i64>>>) {}");
 }
 
 #[test]
@@ -933,7 +929,13 @@ fn cast_forms_and_precedence() {
     let (_, value) = let_parts(&func.body.stmts[4]);
     let (op, src_expr, _) = cast_parts(value);
     assert_eq!(op, CastOp::As);
-    assert!(matches!(src_expr, Expr::Unary { mutable: Some(_), .. }));
+    assert!(matches!(
+        src_expr,
+        Expr::Unary {
+            mutable: Some(_),
+            ..
+        }
+    ));
 
     // Cast is a multiplicative operand: `(e is Rect) == true`.
     let (_, value) = let_parts(&func.body.stmts[5]);
@@ -983,14 +985,82 @@ fn as_question_and_as_bang_are_single_tokens() {
         .filter(|t| matches!(t.kind, TokenKind::AsQuestion | TokenKind::AsBang))
         .collect();
     assert_eq!(casts.len(), 2);
-    assert_eq!((casts[0].kind, casts[0].text.as_str()), (TokenKind::AsQuestion, "as?"));
-    assert_eq!((casts[1].kind, casts[1].text.as_str()), (TokenKind::AsBang, "as!"));
+    assert_eq!(
+        (casts[0].kind, casts[0].text.as_str()),
+        (TokenKind::AsQuestion, "as?")
+    );
+    assert_eq!(
+        (casts[1].kind, casts[1].text.as_str()),
+        (TokenKind::AsBang, "as!")
+    );
     // Spaced `as ?` stays two tokens (plain `as` + postfix `?`).
     let spaced = tokenize("e as ?").unwrap();
-    assert!(
-        spaced
-            .iter()
-            .any(|t| t.kind == TokenKind::As && t.text == "as")
-    );
+    assert!(spaced
+        .iter()
+        .any(|t| t.kind == TokenKind::As && t.text == "as"));
     assert!(spaced.iter().any(|t| t.kind == TokenKind::Question));
+}
+
+// ---------------------------------------------------------------------------
+// Unicode 17.0.0 XID identifiers (GRAMMAR section 2.2). The tables are
+// generated (Perl 17.0.0 UCD, tools/gen_unicode17_xid_ranges.pl) and must
+// agree with the Python oracle and nova-lexer tables; U+1E6C0 TAI YO,
+// new in Unicode 17, must lex as an identifier in all three lexers.
+
+#[test]
+fn unicode17_tai_yo_u1e6c0_is_identifier_in_parser_lexer() {
+    use nova_parser::lexer::{is_xid_continue, is_xid_start_strict, tokenize, TokenKind};
+    let tai_yo = '\u{1E6C0}';
+    assert!(is_xid_start_strict(tai_yo));
+    assert!(is_xid_continue(tai_yo));
+    let toks = tokenize("\u{1E6C0}x").unwrap();
+    assert_eq!(toks[0].kind, TokenKind::Ident);
+    assert_eq!(toks[0].text, "\u{1E6C0}x");
+    ok("fn f() -> i64 { let \u{1E6C0} = 41; \u{1E6C0} + 1 }");
+}
+
+#[test]
+fn unicode17_emoji_rejected_in_parser_lexer() {
+    use nova_parser::lexer::{is_xid_continue, is_xid_start, tokenize};
+    assert!(!is_xid_start('\u{1F600}'));
+    assert!(!is_xid_continue('\u{1F600}'));
+    assert!(tokenize("\u{1F600}").is_err());
+    assert!(tokenize("x\u{1F600}").is_err());
+    assert!(parse("\u{1F600}").is_err());
+}
+
+#[test]
+fn unicode17_xid_table_shape_and_edges() {
+    use nova_parser::lexer::{
+        is_xid_continue, is_xid_start, is_xid_start_strict, tokenize, TokenKind,
+    };
+    use nova_parser::unicode17_tables::{
+        XID_CONTINUE_CODEPOINT_COUNT, XID_CONTINUE_RANGES, XID_START_CODEPOINT_COUNT,
+        XID_START_RANGES,
+    };
+    // Exact generated-table sizes for Unicode 17.0.0 (Perl UCD), matching
+    // the oracle and nova-lexer tables.
+    assert_eq!(XID_START_RANGES.len(), 691);
+    assert_eq!(XID_START_CODEPOINT_COUNT, 145_893);
+    assert_eq!(XID_CONTINUE_RANGES.len(), 806);
+    assert_eq!(XID_CONTINUE_CODEPOINT_COUNT, 149_221);
+    for ranges in [XID_START_RANGES, XID_CONTINUE_RANGES] {
+        assert!(ranges.windows(2).all(|w| w[0].1 < w[1].0));
+    }
+    // '_' is the Nova start extension; strict XID_Start excludes it,
+    // XID_Continue includes it.
+    assert!(!is_xid_start_strict('_'));
+    assert!(is_xid_start('_'));
+    assert!(is_xid_continue('_'));
+    let toks = tokenize("_x1").unwrap();
+    assert_eq!(toks[0].kind, TokenKind::Ident);
+    // Non-ASCII decimal digits and combining marks continue but do not
+    // start; U+00B2 SUPERSCRIPT TWO (No) is not XID_Continue (the old
+    // is_alphanumeric approximation accepted it).
+    for c in ['\u{0663}', '\u{0301}'] {
+        assert!(!is_xid_start(c), "U+{:04X}", c as u32);
+        assert!(is_xid_continue(c), "U+{:04X}", c as u32);
+    }
+    assert!(!is_xid_continue('\u{00B2}'));
+    assert!(tokenize("a\u{00B2}").is_err());
 }

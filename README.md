@@ -77,8 +77,10 @@ channel/stdlib details.)
   target is a static x86-64 Linux ELF at base `0x400000`: no interpreter, no
   dynamic linking, no build-id, zero padding — identical input should produce
   identical bytes, which is what would make the S1 fixpoint checkable at all.
-  Evidenced today only for the tiny hand-assembled ELF emitter/stub (see
-  Status), not for any Nova compiler output.
+  Evidenced today for the tiny hand-assembled ELF emitter/stub and,
+  for narrowed subsets only, the Python subset codegen and the Rust
+  pre-freeze `s0seed` skeleton at [`src/s0seed/`](src/s0seed/README.md)
+  (see Status) — not for any production Nova compiler output.
 - **Runs leave hash-chained evidence.** NVIF traces
   ([`spec/NVIF.md`](spec/NVIF.md), guide: [`docs/NVIF.md`](docs/NVIF.md))
   are canonical text whose SHA-256 is the trace digest; the binary form
@@ -100,7 +102,7 @@ forms of Model B, the `Suspend` atom, and `pub`-only visibility).
 | Formatter | Indent **4**, width **100** scalars, trailing comma always in multiline lists / never single-line, LF, lossless CST, idempotent `F(F(x)) == F(x)`, sorted grouped imports (requirements; current `nova_fmt` tool checks only a subset — see SPEC-0001 Formatter row) | Indent 2, width 120 |
 | Visibility | **Module-boundary `pub` only**: `pub` = exported from the containing module, absence = unexported (reachable only in the defining module subtree); a `pub use` facade is capped by module reach. No `pub(crate)`, no `pub(super)`, no other tier | Tiered visibility |
 | Statements & ownership | Braces mandatory on all blocks; `;` required after simple statements, forbidden after block statements, newline insignificant, no ASI, empty `;` invalid (SV201/SV202/SV203). `let` immutable / `let mut` mutable place, `&T`/`&mut T`, no user-facing lifetime syntax (region inference), move semantics for non-`Copy`, unified LIFO drop + `defer` stack per scope | Braceless bodies, optional/newline termination, lifetime annotations, GC |
-| Bootstrap / ELF | **Direct deterministic ELF only** (v0/v1 target, planned — not yet built): O0 transient C seed → S0 ELF seed (frozen subset F0) → S1 self-hosted → target fixpoint S1 == S2 == S3 by SHA-256 (planned, not achieved; no generation produced). Static x86-64 Linux ELF at base `0x400000`, no interp/dynamic linking/build-id, zero padding. Evidenced today: direct-ELF emission for literal-print programs only. LLVM is rejected as an artifact (offline differential use only, never the shipped artifact) | LLVM stage / normative artifact output |
+| Bootstrap / ELF | **Direct deterministic ELF only** (v0/v1 target, planned — not yet built): O0 transient C seed → S0 ELF seed (frozen subset F0) → S1 self-hosted → target fixpoint S1 == S2 == S3 by SHA-256 (planned, not achieved; no generation produced). Static x86-64 Linux ELF at base `0x400000`, no interp/dynamic linking/build-id, zero padding. Evidenced today: direct-ELF emission for literal-print programs and the narrowed i64 subsets (Python codegen general-i64 path; Rust `s0seed` pre-freeze skeleton). LLVM is rejected as an artifact (offline differential use only, never the shipped artifact) | LLVM stage / normative artifact output |
 | Stdlib & performance | No FFI in v1 (no `extern`, no raw pointers); every fallible API returns `Result<T, E>` with effects declared per signature. PERF budget IDs are reserved; numeric ceilings are unpublished in spec, so every measurement is UNVERIFIED (cite PERF IDs, never bare ms); `UnknownHeap = 0` allocation sites and bytes is a gate requirement for a future compiler audit, not a measured property of this tree | FFI surface, bare-ms performance claims |
 
 Provisional points still labelled as such in SPEC-0001 DLOG-0002 (the
@@ -201,9 +203,43 @@ docs/          User guides: NVIF.md, book.md, reference.md
 
 Build artifacts (`src/lexer/target/`, `src/parser/target/`,
 `src/s0seed/target/`, `__pycache__/`) are generated output, not source. The Python parts target
-Python 3.11+ with no third-party dependencies (`PYTHONPATH=src` is the
-only setup); the Rust crates have zero dependencies and `cargo test`
-works offline.
+Python 3.11+ with no third-party dependencies (`PYTHONPATH=src` works
+with no installation, and `pip install .` provides the `nova` CLI — see
+[Install](#install)); the Rust crates have zero dependencies and
+`cargo test` works offline.
+
+## Install
+
+Requires Python 3.11+; no third-party dependencies. From a checkout:
+
+```bash
+python3 -m pip install .        # installs the `nova` console script
+# or, isolated:
+python3 -m venv .venv && .venv/bin/pip install .
+```
+
+This installs the `nova` console script (`tools/nova_cli.py:main`)
+plus the top-level Python packages under `src/` (`checker`, `oracle`,
+`codegen`, `mir`, `nvif`, `nova_conformance`, `runtime`) and the
+`tools/` modules. Then, from anywhere:
+
+```bash
+nova run src/oracle/examples/hello.nova                # prints: hello
+nova run examples/first10/01-result-propagation.nova   # prints: 42
+nova check path/to/prog.nova
+nova --help
+```
+
+Notes:
+
+- No-install usage is unchanged: `PYTHONPATH=src python3 -m oracle ...`
+  and `python3 tools/nova_cli.py ...` keep working (see Commands).
+- `nova test`, `nova conformance`, and `nova gate` operate on a repo
+  checkout tree (`tests/`, `conformance/`, and the manifest are not in
+  the wheel): pass `--root <checkout>` or set `NOVA_ROOT`.
+- `pip install --target DIR .` also works, but a `--target` install is
+  not self-contained on `PATH`: run it with `PYTHONPATH=DIR DIR/bin/nova`.
+  Prefer a venv or a regular `pip install .` for normal use.
 
 ## Commands
 
@@ -428,8 +464,9 @@ Verified 2026-12-11 by running the commands above from the repo root.
   SPEC-0001/GRAMMAR.md.
 - Some `tools/` entries (debugger, LSP server, formatter, package tool,
   bench harness, REPL, migration lint) are skeletons/tooling experiments,
-  not finished user-facing tools. There is no package-manager release, no
-  installer, and no published binary.
+  not finished user-facing tools. A local `pip install .` provides the
+  `nova` console script (see [Install](#install)), but there is no
+  package-manager release and no published binary.
 
 If a claim anywhere in this repository is not backed by a command in
 [Commands](#commands) or a fixture under `conformance/`, treat it as

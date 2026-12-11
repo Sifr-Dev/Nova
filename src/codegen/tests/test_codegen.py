@@ -32,13 +32,15 @@ from codegen import (  # noqa: E402
     lower_source,
 )
 from codegen import compiler as _compiler  # noqa: E402
+from checker import ast_nodes as _A  # noqa: E402
+from codegen.folding import fold_expr, wrap_i64  # noqa: E402
 
 EXAMPLES = CODEGEN_DIR / "examples"
 RUN_OK = sys.platform.startswith("linux") \
     and platform.machine() in ("x86_64", "AMD64")
 __all__ = ["TestElfProfile", "TestExamples", "TestRunBinary",
            "TestSubsetRejection", "TestCli", "TestFibEndToEnd",
-           "TestGeneralSubset"]
+           "TestGeneralSubset", "TestConstantFolding", "TestOptLevelRun"]
 
 
 def _load_tool(name, filename):
@@ -129,10 +131,12 @@ class TestRunBinary(unittest.TestCase):
             b"55\n", 0)
 
     def test_arithmetic_comparison_and_logic_exprs(self):
+        # Computed Bool values print true/false (oracle Display), not
+        # the internal 0/1 i64 payload (see test_differential_codegen).
         self.assert_run(
             "fn main() { print(3 - 10); print(6 * 7); print(17 % 5); "
             "print(17 / 5); print(1 < 2); print(1 && 0); }",
-            b"-7\n42\n2\n3\n1\n0\n", 0)
+            b"-7\n42\n2\n3\ntrue\nfalse\n", 0)
 
     def test_print_computed_negative_zero_and_intmin(self):
         self.assert_run("fn main() { print(0); print(0 - 5); }",
@@ -500,6 +504,325 @@ class TestFibEndToEnd(unittest.TestCase):
             run = subprocess.run([str(out)], capture_output=True,
                                  timeout=10)
             self.assertEqual((run.stdout, run.returncode), (b"55\n", 0))
+
+
+class TestConstantFolding(unittest.TestCase):
+    """fold_expr unit tests (no execution): -O1 literal folding rules,
+    including the cases that must NOT fold (trapping division) and
+    must NOT drop side effects."""
+
+    INT64_MIN = -(2**63)
+
+    def test_overflowing_results_left_unfolded(self):
+        # Checked arithmetic: results that overflow i64 must NOT
+        # fold to a wrapped value -- the runtime trap (exit 101)
+        # has to fire exactly as at -O0.
+        for expr in (_A.Binary("+", _A.IntLit(2**63 - 1), _A.IntLit(1)),
+                     _A.Binary("*", _A.IntLit(2**62), _A.IntLit(4)),
+                     _A.Binary("-", _A.IntLit(self.INT64_MIN), _A.IntLit(1)),
+                     _A.Binary("-", _A.IntLit(-(2**63) + 1), _A.IntLit(2))):
+            self.assertIsInstance(fold_expr(expr), _A.Binary, expr)
+
+    def test_in_range_boundary_results_fold(self):
+        folded = fold_expr(
+            _A.Binary("-", _A.IntLit(-(2**63) + 1), _A.IntLit(1)))
+        self.assertEqual(folded.value, self.INT64_MIN)
+        folded = fold_expr(_A.Unary("-", _A.IntLit(2**63 - 1)))
+        self.assertEqual(folded.value, -(2**63 - 1))
+
+    def test_truncating_division_not_floor(self):
+        # Hardware idiv truncates toward zero; Python // floors (-4).
+        self.assertEqual(
+            fold_expr(_A.Binary("/", _A.IntLit(-7), _A.IntLit(2))).value, -3)
+        self.assertEqual(
+            fold_expr(_A.Binary("%", _A.IntLit(-7), _A.IntLit(2))).value, -1)
+        self.assertEqual(
+            fold_expr(_A.Binary("/", _A.IntLit(7), _A.IntLit(-2))).value, -3)
+        self.assertEqual(
+            fold_expr(_A.Binary("%", _A.IntLit(7), _A.IntLit(-2))).value, 1)
+
+    def test_trapping_divisions_left_unfolded(self):
+        for op in ("/", "%"):
+            folded = fold_expr(_A.Binary(op, _A.IntLit(1), _A.IntLit(0)))
+            self.assertIsInstance(folded, _A.Binary, op)
+            folded = fold_expr(_A.Binary(
+                op, _A.IntLit(self.INT64_MIN), _A.IntLit(-1)))
+            self.assertIsInstance(folded, _A.Binary, op)
+        # -INT64_MIN traps; neither the negation nor an enclosing
+        # fold may use its wrapped bits or drop the trap.
+        neg = _A.Unary("-", _A.IntLit(self.INT64_MIN))
+        self.assertIsInstance(fold_expr(neg), _A.Unary)
+        self.assertIsInstance(
+            fold_expr(_A.Binary("+", neg, _A.IntLit(1))), _A.Binary)
+        # No -(-x) -> x either: the inner negation traps at INT64_MIN.
+        self.assertIsInstance(
+            fold_expr(_A.Unary("-", _A.Unary("-", _A.Var("x")))), _A.Unary)
+
+    def test_unknown_operator_left_unfolded(self):
+        folded = fold_expr(_A.Binary("<<", _A.IntLit(1), _A.IntLit(2)))
+        self.assertIsInstance(folded, _A.Binary)
+
+    def test_identities_keep_operand(self):
+        x = _A.Var("x")
+        self.assertIs(fold_expr(_A.Binary("+", x, _A.IntLit(0))), x)
+        self.assertIs(fold_expr(_A.Binary("+", _A.IntLit(0), x)), x)
+        self.assertIs(fold_expr(_A.Binary("-", x, _A.IntLit(0))), x)
+        self.assertIs(fold_expr(_A.Binary("*", x, _A.IntLit(1))), x)
+        self.assertIs(fold_expr(_A.Binary("/", x, _A.IntLit(1))), x)
+
+    def test_mul_zero_drops_only_pure_operands(self):
+        folded = fold_expr(_A.Binary("*", _A.Var("x"), _A.IntLit(0)))
+        self.assertIsInstance(folded, _A.IntLit)
+        self.assertEqual(folded.value, 0)
+        call = _A.Call(_A.Var("f"), [])
+        folded = fold_expr(_A.Binary("*", call, _A.IntLit(0)))
+        self.assertIsInstance(folded, _A.Binary)  # call kept (side effects)
+        folded = fold_expr(_A.Binary("*", _A.IntLit(0), call))
+        self.assertIsInstance(folded, _A.Binary)
+
+    def test_logic_folding_and_normalisation_guard(self):
+        # Both literals: plain boolean result.
+        folded = fold_expr(_A.Binary("&&", _A.IntLit(1), _A.IntLit(0)))
+        self.assertEqual((type(folded), folded.value), (_A.BoolLit, False))
+        # Deciding literal drops the RHS (runtime never evaluates it).
+        call = _A.Call(_A.Var("f"), [])
+        folded = fold_expr(_A.Binary("||", _A.BoolLit(True), call))
+        self.assertEqual((type(folded), folded.value), (_A.BoolLit, True))
+        folded = fold_expr(_A.Binary("&&", _A.BoolLit(False), call))
+        self.assertEqual((type(folded), folded.value), (_A.BoolLit, False))
+        # Non-deciding literal with a non-bool RHS must NOT drop the
+        # normalisation: `true && x` is bool(x), not x.
+        folded = fold_expr(_A.Binary("&&", _A.BoolLit(True), _A.Var("x")))
+        self.assertIsInstance(folded, _A.Binary)
+        # ...but with an already-0/1 RHS it may.
+        folded = fold_expr(_A.Binary(
+            "&&", _A.BoolLit(True), _A.Binary("<", _A.IntLit(1), _A.IntLit(2))))
+        self.assertEqual((type(folded), folded.value), (_A.BoolLit, True))
+
+    def test_if_literal_selects_branch(self):
+        then_b = _A.BlockStmt([], _A.IntLit(1))
+        else_b = _A.BlockStmt([], _A.IntLit(2))
+        folded = fold_expr(_A.If(_A.BoolLit(False), then_b, else_b))
+        self.assertIsInstance(folded, _A.BlockExpr)
+        self.assertIs(folded.block, else_b)
+        folded = fold_expr(_A.If(_A.IntLit(0), then_b, None))
+        self.assertIsInstance(folded, _A.UnitLit)
+
+    def test_wrap_i64(self):
+        self.assertEqual(wrap_i64(2**63), self.INT64_MIN)
+        self.assertEqual(wrap_i64(-1), -1)
+        self.assertEqual(wrap_i64(2**64 + 5), 5)
+
+
+def _run_opt(source, opt_level):
+    with tempfile.TemporaryDirectory() as d:
+        exe = Path(d, "prog")
+        exe.write_bytes(compile_source(source, opt_level=opt_level))
+        exe.chmod(0o755)
+        return subprocess.run([str(exe)], capture_output=True, timeout=10)
+
+
+class TestOptLevelRun(unittest.TestCase):
+    """-O1 vs -O0 end-to-end: same runtime behaviour (stdout + exit /
+    trap), smaller code for foldable/peephole-able programs."""
+
+    LOOPSUM_SRC = (
+        "fn main() {\n"
+        "    let mut s: i64 = 0;\n"
+        "    let mut i: i64 = 1;\n"
+        "    while i <= 50000 {\n"
+        "        s = s + i;\n"
+        "        i = i + 1;\n"
+        "    }\n"
+        "    print(s);\n"
+        "}\n")
+
+    def assert_same_at_both_levels(self, source, stdout, code=0):
+        for lvl in (0, 1):
+            r = _run_opt(source, lvl)
+            self.assertEqual(r.stdout, stdout, f"O{lvl}: {r.stderr}")
+            self.assertEqual(r.returncode, code, f"O{lvl}")
+        return
+
+    def test_invalid_opt_level_rejected(self):
+        for bad in (-1, 2, 99):
+            with self.assertRaises(CodegenError):
+                compile_source("fn main() { }", opt_level=bad)
+            with self.assertRaises(CodegenError):
+                lower_source("fn main() { }", opt_level=bad)
+
+    def test_o1_loop_smaller_than_o0_and_deterministic(self):
+        # -O1 must shrink this loop (imm/simple-RHS peepholes kill
+        # the push/pop spills) and stay deterministic. No exact O0
+        # byte pin here: the extended-subset work legitimately
+        # changes -O0 emission; bench/CODEGEN-RESULTS.md records the
+        # hashes per run instead.
+        o0 = compile_source(self.LOOPSUM_SRC)
+        o1 = compile_source(self.LOOPSUM_SRC, opt_level=1)
+        self.assertLess(len(o1), len(o0))
+        self.assertEqual(o0, compile_source(self.LOOPSUM_SRC))
+        self.assertEqual(o1, compile_source(self.LOOPSUM_SRC, opt_level=1))
+
+    def test_o1_legacy_path_unchanged(self):
+        src = 'fn main() { print("hi"); print(42); }'
+        self.assertEqual(compile_source(src, opt_level=1),
+                         compile_source(src, opt_level=0))
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o1_loopsum_and_fib_correct(self):
+        self.assert_same_at_both_levels(self.LOOPSUM_SRC, b"1250025000\n")
+        self.assert_same_at_both_levels(
+            "fn fib(n: i64) -> i64 { if n < 2 { return n; } "
+            "return fib(n - 1) + fib(n - 2); } "
+            "fn main() { print(fib(15)); }", b"610\n")
+        self.assert_same_at_both_levels(
+            "fn main() { let mut s: i64 = 0; let mut i: i64 = 1; "
+            "while i <= 10 { s = s + i; i = i + 1; } print(s); }", b"55\n")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o1_literal_arithmetic_folds(self):
+        self.assert_same_at_both_levels(
+            "fn main() { print((1 + 2) * (3 + 4) - 5); }", b"16\n")
+        self.assertLess(
+            len(compile_source("fn main() { print((1 + 2) * (3 + 4)); }",
+                               opt_level=1)),
+            len(compile_source("fn main() { print((1 + 2) * (3 + 4)); }")))
+        self.assert_same_at_both_levels(
+            "fn main() { print(-7 / 2); print(-7 % 2); "
+            "print(7 / -2); print(7 % -2); }", b"-3\n-1\n-3\n1\n")
+        # In-range boundary folds; overflowing results trap at both
+        # levels (checked arithmetic, never a wrapped print).
+        self.assert_same_at_both_levels(
+            "fn main() { print(-9223372036854775807 - 1); }",
+            b"-9223372036854775808\n")
+        for src in ("fn main() { print(9223372036854775807 + 1); }",
+                    "fn main() { print(-(-9223372036854775807 - 1)); }",
+                    "fn main() { let x: i64 = -9223372036854775807 - 1; "
+                    "print(-x); }"):
+            for lvl in (0, 1):
+                r = _run_opt(src, lvl)
+                self.assertEqual(r.stdout, b"", f"O{lvl} {src}")
+                self.assertNotEqual(r.returncode, 0, f"O{lvl} {src}")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o1_trapping_divisions_still_trap(self):
+        # Neither /0 nor INT64_MIN / -1 may be folded away: at both
+        # levels the program must trap (signal death, or the codegen's
+        # deliberate trap exit) without printing a result -- folding
+        # them to a wrapped value would print one and exit 0.
+        for src in ("fn main() { print(1 / 0); }",
+                    "fn main() { print(1 % 0); }",
+                    "fn main() { print((-9223372036854775807 - 1) / -1); }",
+                    "fn main() { print((-9223372036854775807 - 1) % -1); }"):
+            for lvl in (0, 1):
+                r = _run_opt(src, lvl)
+                self.assertEqual(r.stdout, b"", f"O{lvl} {src}")
+                self.assertNotEqual(r.returncode, 0, f"O{lvl} {src}")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_or_short_circuit_matches_oracle_at_both_levels(self):
+        # Pins the || bugfix: truthy-left `||` is 1 (oracle semantics)
+        # at -O0 as well as -O1. (Table was 0,1,0,0 before the fix.)
+        self.assert_same_at_both_levels(
+            "fn main() { print(1 || 0); print(0 || 1); "
+            "print(1 || 1); print(0 || 0); }",
+            b"true\ntrue\ntrue\nfalse\n")
+        self.assert_same_at_both_levels(
+            "fn main() { print(1 && 0); print(0 && 1); "
+            "print(1 && 1); print(0 && 0); }",
+            b"false\nfalse\ntrue\nfalse\n")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o1_short_circuit_skips_trapping_rhs(self):
+        self.assert_same_at_both_levels(
+            "fn main() { print(0 && (1 / 0)); print(1 || (1 / 0)); }",
+            b"false\ntrue\n")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o1_mul_zero_keeps_call_side_effects(self):
+        self.assert_same_at_both_levels(
+            "fn f() -> i64 { print(9); return 5; } "
+            "fn main() { print(f() * 0); print(0 * f()); }",
+            b"9\n0\n9\n0\n")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o1_identities_operand_order_and_normalisation(self):
+        self.assert_same_at_both_levels(
+            "fn main() { let x: i64 = 41; print(x + 0); print(0 + x); "
+            "print(x * 1); print(1 * x); print(x / 1); print(-(-x)); }",
+            b"41\n41\n41\n41\n41\n41\n")
+        self.assert_same_at_both_levels(
+            "fn main() { let x: i64 = 3; print(10 - x); print(10 / x); "
+            "print(10 % x); print(x - 10); }", b"7\n3\n1\n-7\n")
+        # `1 && x` is bool-valued (true), it is not x (5); `x || 0`
+        # with truthy x is true (this is the corrected || semantics).
+        self.assert_same_at_both_levels(
+            "fn main() { let x: i64 = 5; print(1 && x); print(0 || x); "
+            "print(x && 1); print(x || 0); }",
+            b"true\ntrue\ntrue\ntrue\n")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o1_peephole_complex_left_simple_right(self):
+        # Left operand calls (clobbers caller-saved regs); the simple
+        # variable RHS must still be loaded *after* the call.
+        self.assert_same_at_both_levels(
+            "fn f() -> i64 { return 6; } "
+            "fn main() { let x: i64 = 7; print(f() * x); print(f() + x); "
+            "print(x * f()); print(x + f()); }", b"42\n13\n42\n13\n")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o1_if_literal_branch_keeps_block_effects(self):
+        self.assert_same_at_both_levels(
+            "fn main() { let y: i64 = if true { print(3); 4 } "
+            "else { 5 }; print(y); "
+            "let z: i64 = if 0 { 1 } else { 2 }; print(z); }",
+            b"3\n4\n2\n")
+
+    def test_o1_fallback_assembler_and_strict_profile(self):
+        src = ("fn main() { let mut s: i64 = 0; let mut i: i64 = 1; "
+               "while i <= 10 { s = s + i; i = i + 1; } print(s); }")
+        prog = lower_source(src, opt_level=1)
+        self.assertIsInstance(prog, MachineProgram)
+        self.assertEqual(prog.opt_level, 1)
+        via_fallback = _compiler._generate_general_elf(
+            prog.decls, use_tools=False, opt_level=1)
+        self.assertEqual(via_fallback, prog.to_bytes())
+        self.assertTrue(
+            elf_check.validate_bytes(via_fallback, strict=True).ok)
+        self.assertLess(len(prog.to_bytes()), len(compile_source(src)))
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_cli_o1(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d, "loop.nova")
+            src.write_text(
+                "fn main() -> i64 { let mut s: i64 = 0; let mut i: i64 = 1; "
+                "while i <= 10 { s = s + i; i = i + 1; } print(s); "
+                "return 1 + 2 * 3; }", encoding="utf-8")
+            out = Path(d, "loop")
+            env = {**os.environ, "PYTHONPATH": str(SRC_DIR)}
+            r = subprocess.run(
+                [sys.executable, "-m", "codegen", str(src), "-O1",
+                 "-o", str(out)],
+                capture_output=True, text=True, env=env, timeout=30,
+                cwd=ROOT)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([str(out)], capture_output=True, timeout=10)
+            self.assertEqual((run.stdout, run.returncode), (b"55\n", 7))
+
+
+# Extended-subset tests (structs, enums + match, arrays + for) live in
+# test_extended_subset.py; re-exported here so the root-suite shim
+# (tests/test_codegen.py, which mirrors Test* names from this module)
+# finds them too.
+from codegen.tests.test_extended_subset import (  # noqa: E402,F401
+    TestArraysFor,
+    TestEnumsMatch,
+    TestExtendedExamples,
+    TestExtendedFallback,
+    TestExtendedRejection,
+    TestStructs,
+)
 
 
 if __name__ == "__main__":

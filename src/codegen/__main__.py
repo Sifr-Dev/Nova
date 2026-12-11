@@ -1,7 +1,9 @@
-"""CLI: python3 -m codegen INPUT.nova [-o OUTPUT]   (PYTHONPATH=<Nova>/src)
+"""CLI: python3 -m codegen INPUT.nova [-o OUTPUT] [-O {0,1}]
+(PYTHONPATH=<Nova>/src)
 
 INPUT `-` (or omitted) reads stdin; then -o is required. Without -o the
-output defaults to the input name minus its `.nova` suffix.
+output defaults to the input name minus its `.nova` suffix. `-O1`
+enables constant folding + binary-op peepholes (default `-O0`).
 
 Exit codes: 0 compiled (prints `ok: <output>`); 2 parse error,
 undecodable input, unsupported subset construct, or I/O error
@@ -36,17 +38,24 @@ def main(argv=None) -> int:
     ap.add_argument("-o", "--output", metavar="FILE",
                     help="output executable (default: input name with "
                          "the .nova suffix removed)")
+    ap.add_argument("-O", "--opt-level", type=int, choices=[0, 1],
+                    default=0, metavar="LEVEL",
+                    help="optimisation level: 0 = naive codegen "
+                         "(default), 1 = constant folding + binary-op "
+                         "peepholes (see compiler.py docstring)")
     args = ap.parse_args(argv)
 
     try:
         if args.input == "-":
             if not args.output:
                 ap.error("-o/--output is required when reading from stdin")
-            data = compile_source(sys.stdin.read())
+            data = compile_source(sys.stdin.read(),
+                                  opt_level=args.opt_level)
             out = Path(args.output)
             _write_executable(out, data)
         else:
-            out = compile_file(args.input, args.output)
+            out = compile_file(args.input, args.output,
+                               opt_level=args.opt_level)
     except ParseError as e:
         print(f"parse error: {e}", file=sys.stderr)
         return 2

@@ -13,27 +13,27 @@ and every bare i64 operation ``+ - * / %``, unary ``-`` and shifts ``<<`/`>>``:
   result (truncating division/remainder, arithmetic right shift), which is
   inside ``[MIN, MAX]`` -- never a wrapped/truncated-to-width result.
 
-How it verifies it (two tiers, kept apart in the report)
---------------------------------------------------------
-1. ``+ - * / %`` and unary ``-`` are executed by the *real* Python oracle
-   (``src/oracle/interpreter.py``) through ``run_source`` on generated Nova
-   programs binding operands via ``let a: i64 = ...``.  The observed Trap
-   kind / printed value is compared against an independent spec model
-   computed with unbounded integers.  Oracle mirroring:
-   ``_checked`` (interpreter.py:303-307) for ``+ - *`` (740-742) and unary
-   ``-`` (692); div-by-zero and ``MIN / -1`` / ``MIN % -1`` guards plus
-   truncating division (743-749).
-2. Shifts ``<<``/``>>`` are **not implemented by the oracle** (its parser
-   has no shift level; a probe program is run and recorded).  Shift rows
-   therefore verify a local mirror that extrapolates the oracle's
-   ``_checked`` discipline to the spec's shift rule
-   (``spec/SEMANTICS.md`` section 4, ``delta<<``/``delta>>``), and are
-   reported separately as model-only.  They are not oracle evidence.
+How it verifies it (one oracle tier; shifts also reported as a subset)
+-----------------------------------------------------------------------
+Every operation -- ``+ - * / %``, unary ``-``, and shifts ``<<``/``>>`` --
+is executed by the *real* Python oracle (``src/oracle/interpreter.py``)
+through ``run_source`` on generated Nova programs binding operands via
+``let a: i64 = ...`` (shift amounts via ``let s: i64 = ...``, so the
+runtime/delta path of SEMANTICS.md section 4 is exercised).  The observed
+Trap kind / printed value is compared against an independent spec model
+computed with unbounded integers.  Oracle behaviour mirrored:
+``_checked`` for ``+ - *`` and unary ``-``; div-by-zero and
+``MIN / -1`` / ``MIN % -1`` guards plus truncating division in the
+``/``/``%`` branch; shift amount outside ``[0, 64)`` traps
+``bad-shift`` and ``<<`` goes through ``_checked`` while ``>>`` is
+arithmetic, in the shift branch of ``_eval_binary``.  (No line numbers
+are cited: this tree is edited concurrently and they drift.)
 
 Limits (also stated in the generated NUMERIC-TRAPS.md): this is an
 executable proof for the oracle i64 subset over the boundary corpus only.
 It says nothing about other widths, floats, conversions, constant-folded
-overflow / constant bad shifts (compile errors in the full spec), explicit
+overflow / constant bad shifts (compile errors in the full spec; the
+oracle skeleton itself does no const folding), explicit
 ``wrapping_*``/``checked_*``/``saturating_*`` forms, or codegen/optimizer
 lowering of the checks.
 
@@ -132,7 +132,7 @@ class Case:
     s: int | None = None           # shift amount (shifts only)
     spec: Outcome = field(default_factory=lambda: Outcome("value"))
     observed: Outcome = field(default_factory=lambda: Outcome("trap"))
-    tier: str = "oracle"           # "oracle" | "shift-model"
+    tier: str = "oracle"           # every case is executed by the real oracle
     failures: tuple = ()
 
     @property
@@ -205,7 +205,7 @@ def spec_shift(direction: str, a: int, s: int) -> Outcome:
 
 
 # --------------------------------------------------------------------------
-# Oracle execution (tier 1) and shift mirror (tier 2)
+# Oracle execution (all operations, shifts included)
 # --------------------------------------------------------------------------
 def _nova_lit(v: int) -> str:
     # MIN is written via the oracle parser's special-case unary-minus
@@ -264,27 +264,39 @@ def oracle_neg(a: int) -> Outcome:
         return Outcome("trap", trap_kind="unparsable-output")
 
 
-def mirror_checked(v: int) -> Outcome:
-    """Mirror of oracle ``Interpreter._checked`` (interpreter.py:303-307)."""
-    if not in_range(v):
-        return Outcome.trap("overflow", f"mirror _checked rejected exact {v}")
-    return Outcome.val(v)
+def oracle_shift(direction: str, a: int, s: int) -> Outcome:
+    """Execute one shift on the real oracle with runtime-bound operands.
 
-
-def mirror_shift(direction: str, a: int, s: int) -> Outcome:
-    """Shift mirror: oracle-style checked ops extended per SEMANTICS s4.
-
-    The amount is validated first (bad shift), then the exact shifted
-    value goes through the same range test as ``_checked``.
+    Both operands are ``let`` variables (``let a`` / ``let s``), so the
+    amount reaches the interpreter's delta check (SEMANTICS.md section 4)
+    rather than the full-spec CL-0 constant-bad-shift diagnostic
+    ``NOVA-OP004`` -- which the oracle skeleton, having no const folding,
+    would in any case report as a runtime ``bad-shift`` trap for literals.
     """
-    if not (0 <= s < WIDTH):
-        return Outcome.trap("bad-shift", f"mirror amount {s} outside [0, {WIDTH})")
-    exact = (a << s) if direction == "<<" else (a >> s)
-    return mirror_checked(exact)
+    world = FakeWorld()
+    src = (
+        "fn main() {\n"
+        f"  let a: i64 = {_nova_lit(a)};\n"
+        f"  let s: i64 = {_nova_lit(s)};\n"
+        f"  print(a {direction} s);\n"
+        "}\n"
+    )
+    try:
+        run_source(src, world=world)
+    except Trap as t:
+        if world.lines:
+            return Outcome("trap", trap_kind=f"printed-before-trap:{t.kind}")
+        return Outcome.trap(t.kind, f"oracle Trap({t.kind!r}) exit {t.exit_code}")
+    if len(world.lines) != 1:
+        return Outcome("trap", trap_kind=f"arity:{len(world.lines)}-outputs")
+    try:
+        return Outcome.val(_parse_observed_int(world.lines[0].strip()))
+    except ValueError:
+        return Outcome("trap", trap_kind="unparsable-output")
 
 
 def oracle_shift_probe() -> str:
-    """Empirically record whether the oracle implements shifts at all."""
+    """Empirically record the oracle's shift behaviour at generation time."""
     notes = []
     for direction, expr in (("<<", "1 << 1"), (">>", "8 >> 1")):
         src = f"fn main() {{ print({expr}); }}\n"
@@ -293,7 +305,7 @@ def oracle_shift_probe() -> str:
             notes.append(f"`print({expr})` -> value lines {result.world.lines!r}")
         except Trap as t:
             notes.append(f"`print({expr})` -> Trap({t.kind!r})")
-        except Exception as e:  # ParseError today; record whatever it is
+        except Exception as e:  # record whatever the oracle does
             notes.append(f"`print({expr})` -> {type(e).__name__}: {e}")
     return "; ".join(notes)
 
@@ -361,8 +373,8 @@ def run_all() -> tuple[list[Case], str]:
         for a in BOUNDARY:
             for s in SHIFT_AMOUNTS:
                 cases.append(check(
-                    mirror_shift(direction, a, s), spec_shift(direction, a, s),
-                    {"group": direction, "a": a, "s": s, "tier": "shift-model"},
+                    oracle_shift(direction, a, s), spec_shift(direction, a, s),
+                    {"group": direction, "a": a, "s": s, "tier": "oracle"},
                 ))
     return cases, oracle_shift_probe()
 
@@ -410,7 +422,7 @@ def render_markdown(cases: list[Case], probe_note: str) -> str:
     failures = [c for c in cases if not c.passed]
     pct = (100.0 * passed / total) if total else 0.0
     oracle_cases = [c for c in cases if c.tier == "oracle"]
-    shift_cases = [c for c in cases if c.tier == "shift-model"]
+    shift_cases = [c for c in cases if c.group in SHIFT_DIRS]
     shl_overflow = [c for c in shift_cases
                     if c.group == "<<" and c.spec.trap_kind == "overflow"]
 
@@ -425,9 +437,10 @@ def render_markdown(cases: list[Case], probe_note: str) -> str:
     w("")
     w("| Artifact | Role |")
     w("|---|---|")
-    w("| `proofs/numeric_traps.py` | Verifier: independent unbounded spec model vs. real oracle runs (+,-,*,/,%,neg) and vs. a spec-model shift mirror (`<<`/`>>`, oracle-unimplemented). |")
-    w("| `src/oracle/interpreter.py` | Oracle under test. `_checked` l.303-307 (range test -> `Trap(\"overflow\")`, exit 101); `+ - *` via `_checked` l.740-742; `/ %` div0 + `MIN/-1` guard + truncating division l.743-749; unary `-` via `_checked` l.692. |")
-    w("| `src/oracle/parser.py` | i64 bounds l.7; literal overflow is a `ParseError` (compile time), l.264-269; `-2**63` magnitude special case l.172-175. No shift production in `_LEVELS` l.158-159. |")
+    w("| `proofs/numeric_traps.py` | Verifier: independent unbounded spec model vs. real oracle runs for every operation (+,-,*,/,%,neg,`<<`,`>>`). |")
+    w("| `src/oracle/interpreter.py` | Oracle under test. `_checked` (range test -> `Trap(\"overflow\")`, exit 101) backs `+ - *` and unary `-`; `/ %` branch does div0 + `MIN/-1` guard + truncating division; shift branch of `_eval_binary` (amount outside `[0,64)` -> `Trap(\"bad-shift\")`, `<<` via `_checked`, `>>` arithmetic). |")
+    w("| `src/oracle/parser.py` | i64 bounds (`I64_MIN`/`I64_MAX`); literal overflow is a `ParseError` (compile time) in `_int_value`; `-2**63` magnitude special case in `_unary`; shift level (`<<`,`>>` between comparison and additive) in `_LEVELS`. |")
+    w("| `src/checker/checker.py` | Not exercised by this proof (amounts here are runtime variables). The checker skeleton parses/types shifts as i64 and diagnoses a literal-constant bad amount as `BAD_SHIFT` (spec `NOVA-OP004`); see *Limits*. |")
     w("| `spec/SEMANTICS.md` §4 | Normative trap table: `+`/`-`/`*` exact-in-range; unary `-` iff `MIN`; `/`/`%` iff `b=0` or quotient unrepresentable (`MIN/-1` traps on both); `<<`/`>>` defined only for `0 <= s < width`, dynamic bad shift traps (constant bad shift is CL-0 `NOVA-OP004`, never reaches the operator). |")
     w("| `spec/SPEC-0001.md` Numerics row; `spec/GRAMMAR.md` §5 | Runtime overflow/div0/bad shift trap exit 101, **never wrap**; literal overflow is a compile error. |")
     w("| `proofs/SOUNDNESS.md` SN-4 | Theorem this corpus exercises (`i64` fragment only); its gaps are restated under *Limits*. |")
@@ -447,20 +460,15 @@ def render_markdown(cases: list[Case], probe_note: str) -> str:
     w(f"- Shifts use every boundary value as the shifted operand and shift "
       f"amounts = boundary corpus union [-1..64] ({len(SHIFT_AMOUNTS)} amounts: "
       "all valid amounts 0..63, first bad amount 64, -1, and the boundary "
-      "extremes), i.e. 7 x 70 x 2 = 980 shift cases. Shift amounts are "
-      "plain integers fed to the runtime mirror, not Nova constant "
-      "expressions, so the CL-0 constant-bad-shift diagnostic "
-      "`NOVA-OP004` is out of scope.")
-    w("- For `+ - * / %` and unary `-` the system under test is the real "
-      "oracle: each case is a generated Nova program executed with "
+      "extremes), i.e. 7 x 70 x 2 = 980 shift cases. Operands and amounts "
+      "are bound via `let a: i64 = ...` / `let s: i64 = ...` and printed as "
+      "`a << s` / `a >> s`, so the runtime delta path is exercised; the "
+      "CL-0 constant-bad-shift diagnostic `NOVA-OP004` is out of scope.")
+    w("- For every operation the system under test is the real oracle: "
+      "each case is a generated Nova program executed with "
       "`oracle.run_source`; the printed value or `Trap.kind` (exit 101) is "
       "compared with the spec model.")
-    w("- For `<<`/`>>` the system under test is the local mirror "
-      "(`mirror_shift` in the script), which extrapolates the oracle's "
-      "`_checked` range discipline to the `SEMANTICS.md` §4 shift rule. "
-      f"The oracle has no shift implementation; probe at generation time: "
-      f"{probe_note}. Shift rows are therefore model-vs-model consistency "
-      "checks, counted separately below.")
+    w(f"- Shift probe at generation time: {probe_note}.")
     w("- Per case the verifier asserts: trap **iff** the spec condition "
       "holds (with matching trap kind `overflow`/`div0`/`bad-shift`), and "
       "value **iff** not, with the value equal to the exact unbounded "
@@ -473,8 +481,9 @@ def render_markdown(cases: list[Case], probe_note: str) -> str:
     w("")
     w("| Tier | Cases | Values | trap-overflow | trap-div0 | trap-bad-shift | Pass |")
     w("|---|---|---|---|---|---|---|")
-    for tier_name, sel in (("oracle (+,-,*,/,%,neg)", oracle_cases),
-                           ("shift-model (<<,>>)", shift_cases)):
+    non_shift_cases = [c for c in oracle_cases if c.group not in SHIFT_DIRS]
+    for tier_name, sel in (("oracle (+,-,*,/,%,neg)", non_shift_cases),
+                           ("oracle (<<,>>)", shift_cases)):
         vals = sum(1 for c in sel if c.spec.kind == "value")
         ov = sum(1 for c in sel if c.spec.trap_kind == "overflow")
         d0 = sum(1 for c in sel if c.spec.trap_kind == "div0")
@@ -518,7 +527,7 @@ def render_markdown(cases: list[Case], probe_note: str) -> str:
             w(f"| {label(a)} | " + " | ".join(row) + " |")
         w("")
 
-    w("## Tables (spec outcome; oracle/mirror agreed on every cell)")
+    w("## Tables (spec outcome; oracle agreed on every cell)")
     w("")
     w("Cell = exact value if defined, else the trap kind. Row/column "
       "headers are boundary labels; `MIN=-9223372036854775808`, "
@@ -603,22 +612,23 @@ def render_markdown(cases: list[Case], probe_note: str) -> str:
       "shift-amount sweep). It does not enumerate 2^128 operand pairs; "
       "generalisation to arbitrary operands rests on the spec predicates "
       "(exact-result range tests), not on this enumeration.")
-    w("- **Shifts are model-only.** The oracle parser has no shift "
-      "production (probe above), so `<<`/`>>` rows check the script's "
-      "`mirror_shift` against the script's spec model — both written from "
-      "`SEMANTICS.md` §4 — not executed oracle semantics. Inherited "
-      "certainty for shifts is exactly that of the spec text plus the "
-      "`_checked` discipline extrapolation.")
+    w("- **Shifts are oracle-executed, dynamic amounts only.** Each shift "
+      "case binds the amount with `let s: i64 = ...`, so the runtime "
+      "delta (bad amount / overflow traps) is executed by the real oracle "
+      "(probe above); the full-spec CL-0 constant-bad-shift error "
+      "(`NOVA-OP004`) is not exercised here. The oracle skeleton performs "
+      "no constant folding, so a literal bad amount also traps there.")
     w(f"- **Left-shift value overflow is an interpretation, flagged.** "
       f"`SEMANTICS.md` §4 defines `delta<<` by amount range and \"result "
       f"in width\" without explicitly naming value overflow; SN-4's "
       f"statement (exact result if in range, else trap) and the "
-      f"never-wrap rule are read here as: exact `a*2**s` out of range "
+      f"never-wrap rule are read here -- and implemented in the oracle "
+      f"via `_checked(left << right)` -- as: exact `a*2**s` out of range "
       f"traps `overflow` ({len(shl_overflow)} sweep cases). If a future "
-      f"DLOG chose truncating `<<`, exactly those cells would change; "
-      f"every other row is unaffected.")
+      f"DLOG chose truncating `<<`, exactly those cells (and the oracle's "
+      f"`<<` branch) would change; every other row is unaffected.")
     w("- **`MIN % -1` is oracle-pinned.** The oracle traps both `/` and `%` "
-      "(`interpreter.py` l.745-746) and `SEMANTICS.md` §4 says "
+      "(interpreter `/`/`%` branch) and `SEMANTICS.md` §4 says "
       "`MIN/-1` traps on both; `proofs/SOUNDNESS.md` SN-4 gap 3 notes "
       "the `%`-alone choice is not separately pinned in spec text found. "
       "The mathematical remainder would be 0, but the quotient is "
@@ -632,7 +642,9 @@ def render_markdown(cases: list[Case], probe_note: str) -> str:
       "and `saturating_*` are outside the bare-op claim.")
     w("- **Skeleton, not a compiler.** The oracle is a Python tree-walk "
       "subset (types/effects parsed and discarded); nothing here exercises "
-      "`src/checker/`, MIR/optimizer trap preservation (assumption G4 in "
+      "`src/checker/` (including its literal-constant `BAD_SHIFT`/`NOVA-OP004` "
+      "diagnostic, which let-bound amounts bypass), MIR/optimizer trap "
+      "preservation (assumption G4 in "
       "`proofs/SOUNDNESS.md`), or `src/codegen/` ELF lowering (G5). Trap "
       "means oracle `Trap` kind with exit 101, mirroring the spec's exit "
       "code; no native trap instruction is executed.")
@@ -647,10 +659,9 @@ def render_markdown(cases: list[Case], probe_note: str) -> str:
           f"above; see *Result*. ({passed}/{total} pass, {pct:.1f}%)")
     else:
         w(f"**PASS (100%)** — {passed}/{total} cases. On the boundary "
-          f"corpus, oracle i64 `+ - * / %` and unary `-` trap iff the spec "
-          f"condition holds and otherwise produce the exact result (never "
-          f"a wrap); `<<`/`>>` satisfy the same property against the "
-          f"spec-model mirror. Scope is the i64 subset only, per *Limits*.")
+          f"corpus, oracle i64 `+ - * / %`, unary `-`, and `<<`/`>>` trap "
+          f"iff the spec condition holds and otherwise produce the exact "
+          f"result (never a wrap). Scope is the i64 subset only, per *Limits*.")
     w("")
     return "\n".join(lines)
 
@@ -677,8 +688,8 @@ def main(argv=None) -> int:
     passed = sum(1 for c in cases if c.passed)
     oracle_passed = sum(1 for c in cases if c.tier == "oracle" and c.passed)
     oracle_total = sum(1 for c in cases if c.tier == "oracle")
-    shift_passed = sum(1 for c in cases if c.tier == "shift-model" and c.passed)
-    shift_total = sum(1 for c in cases if c.tier == "shift-model")
+    shift_passed = sum(1 for c in cases if c.group in SHIFT_DIRS and c.passed)
+    shift_total = sum(1 for c in cases if c.group in SHIFT_DIRS)
 
     ok = passed == total
     if args.check:
@@ -693,8 +704,8 @@ def main(argv=None) -> int:
         args.output.write_text(document, encoding="utf-8")
         print(f"wrote {args.output}")
 
-    print(f"oracle tier (+,-,*,/,%,neg): {oracle_passed}/{oracle_total} pass")
-    print(f"shift-model tier (<<,>>):    {shift_passed}/{shift_total} pass")
+    print(f"oracle tier (+,-,*,/,%,neg,<<,>>): {oracle_passed}/{oracle_total} pass")
+    print(f"shift subset via oracle (<<,>>):  {shift_passed}/{shift_total} pass")
     print(f"total: {passed}/{total} pass ({(100.0*passed/total) if total else 0:.1f}%)")
     print("shift oracle probe:", probe_note)
     if passed == total:

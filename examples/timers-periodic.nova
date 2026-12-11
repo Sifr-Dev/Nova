@@ -21,7 +21,7 @@ fn run() -> i64 !{ClockRead, Suspend} {
         let mut wd = watchdog(slot: SLOT_0, timeout: Duration::millis_const(50))?;
         let r = timeout(Duration::millis_const(1000)) {
             return every(start: now(), period: Duration::millis_const(10),
-                policy: .SkipMissed) { |tick| sample(tick, &mut wd) };
+                policy: .SkipMissed,) { |tick| sample(tick, &mut wd) };
         };
         wd.disarm();
         return 0;

@@ -15,7 +15,7 @@
 fn run() -> i64 !{ClockRead, Suspend} {
     let n = Cell<i64>(0);
     let a = every(start: now(), period: Duration::millis_const(10),
-        policy: .SkipMissed) { |tick|
+        policy: .SkipMissed,) { |tick|
         print("skip tick={tick.index} missed_before={tick.missed_before}");
         if tick.index == 0 {
             advance_fake_clock(Duration::millis_const(25));
@@ -28,7 +28,7 @@ fn run() -> i64 !{ClockRead, Suspend} {
         return Ok(());
     };
     let b = every(start: now(), period: Duration::millis_const(10),
-        policy: .Coalesce) { |tick|
+        policy: .Coalesce,) { |tick|
         print("coal tick={tick.index} missed_before={tick.missed_before}");
         if tick.index == 0 {
             advance_fake_clock(Duration::millis_const(25));

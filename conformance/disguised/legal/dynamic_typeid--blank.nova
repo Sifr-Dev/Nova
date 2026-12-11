@@ -6,8 +6,8 @@
 //   1
 //   1
 //   1
-struct Rect { w: i64, }
-struct Circle { r: i64, }
+struct Rect { w: i64 }
+struct Circle { r: i64 }
 type RectAlias = Rect;
 fn main() {
     let e: Erased = Rect { w: 1 }.erased();

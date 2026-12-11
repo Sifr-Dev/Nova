@@ -10,6 +10,17 @@ class IntLit:
 class StrLit:
     value: str
 @dataclass
+class InterpStr:
+    # String literal with `{expr}` holes (TX-INTERP): parts are StrLit
+    # segments alternating with hole expressions, evaluated L-to-R.
+    parts: list = field(default_factory=list)
+@dataclass
+class Range:
+    # `a..b` / `a..=b` (open ends are None; only closed ranges evaluate).
+    start: object = None
+    end: object = None
+    inclusive: bool = False
+@dataclass
 class BoolLit:
     value: bool
 @dataclass
@@ -25,9 +36,40 @@ class Binary:
     left: object
     right: object
 @dataclass
+class UnitLit:
+    pass
+@dataclass
+class CtorExpr:
+    variant: str  # leading-dot constructor: .Circle(5), .None, .Move { .. }
+    args: object = None  # None => no parens written; else list of exprs/labels
+    struct_inits: object = None  # None => tuple/unpayload ctor; else [(field, expr)]
+@dataclass
+class StructLit:
+    name: str
+    inits: list = field(default_factory=list)  # [(field, expr)] in source order
+@dataclass
+class ListLit:
+    items: list = field(default_factory=list)
+@dataclass
+class TupleLit:
+    items: list = field(default_factory=list)
+@dataclass
+class Index:
+    obj: object = None
+    indices: list = field(default_factory=list)
+@dataclass
+class Try:
+    expr: object = None  # postfix `?` on a Result value
+@dataclass
+class Fail:
+    value: object = None  # `fail e;` statement, or a match `fail e` arm result
+@dataclass
 class Call:
     callee: object  # Var in the subset; evaluated generically
     args: list = field(default_factory=list)  # exprs, optionally Labelled
+    # Captured generic type arguments (mostly dropped; consts kept for the
+    # indexed builtins, e.g. reshape_checked[Array[i64, 3]] -> 3).
+    type_args: list = field(default_factory=list)
 @dataclass
 class Labelled:
     label: str
@@ -37,6 +79,7 @@ class MethodCall:
     obj: object
     name: str
     args: list = field(default_factory=list)  # exprs, optionally Labelled
+    type_args: list = field(default_factory=list)
 @dataclass
 class Field:
     obj: object
@@ -61,6 +104,51 @@ class Select:
 class Defer:
     body: object = None  # expr | Block
 
+# --- match expressions + patterns (GRAMMAR.md section 5.1) ---
+@dataclass
+class WildcardPat:
+    pass
+@dataclass
+class BindPat:
+    name: str
+@dataclass
+class LitPat:
+    value: object = None  # int | str | bool | None (`()` unit pattern)
+@dataclass
+class CtorPat:
+    variant: str
+    subpatterns: object = None  # None => `.Ctor`; else [pattern]
+    struct_fields: object = None  # None => tuple/unit ctor; else [(field, pattern)]
+    rest: bool = False  # `..` present in a struct pattern
+@dataclass
+class StructPat:
+    type_name: str
+    fields: list = field(default_factory=list)  # [(field, pattern)]
+    rest: bool = False
+@dataclass
+class TuplePat:
+    subpatterns: list = field(default_factory=list)
+@dataclass
+class OrPat:
+    alternatives: list = field(default_factory=list)
+@dataclass
+class AtPat:
+    name: str
+    subpattern: object = None
+@dataclass
+class ModePat:
+    mode: str  # '&' | 'move' | 'inout' (parsed, dropped -- no borrow checker)
+    subpattern: object = None
+@dataclass
+class MatchArm:
+    alternatives: list = field(default_factory=list)  # [pattern] (`|`-joined flat)
+    guard: object = None  # `when` expr or None
+    result: object = None  # expr | Block | Fail
+@dataclass
+class Match:
+    scrutinee: object = None
+    arms: list = field(default_factory=list)
+
 # --- statements ---
 @dataclass
 class Let:
@@ -70,6 +158,16 @@ class Let:
 @dataclass
 class Assign:
     name: str
+    value: object
+@dataclass
+class FieldAssign:
+    obj: object
+    name: str
+    value: object
+@dataclass
+class IndexAssign:
+    obj: object
+    indices: list
     value: object
 @dataclass
 class ExprStmt:
@@ -87,6 +185,12 @@ class While:
     cond: object
     body: object  # Block
 @dataclass
+class For:
+    pattern: object = None
+    iterable: object = None
+    body: object = None  # Block
+    mutable: bool = False  # `for mut x in ...` (off by default: SC-LP)
+@dataclass
 class Break:
     pass
 @dataclass
@@ -100,3 +204,17 @@ class FnDecl:
     name: str
     params: list = field(default_factory=list)  # list[str]; types parsed & dropped
     body: object = None  # Block
+    param_mutable: list = field(default_factory=list)  # parallel `mut` flags
+@dataclass
+class StructDecl:
+    name: str
+    fields: list = field(default_factory=list)  # list[str]; types parsed & dropped
+@dataclass
+class EnumVariant:
+    name: str
+    arity: object = 0  # None => struct-body variant (struct_fields set)
+    struct_fields: object = None  # None => tuple/unit variant; else list[str]
+@dataclass
+class EnumDecl:
+    name: str
+    variants: list = field(default_factory=list)  # list[EnumVariant]

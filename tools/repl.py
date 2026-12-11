@@ -18,6 +18,18 @@ Session persistence
     mutability), function sources, grants, and the checkpoint stack.
     Effects/output are *not* persisted -- they already happened.
 
+    Bindings whose value is not JSON-persistable (e.g. an oracle
+    ``ChanValue`` or ``HandleValue`` bound at the top level -- live
+    scheduler objects with no JSON form) are *transient*: usable for
+    the rest of the process, excluded from the persisted ``bindings``
+    on save (recorded by name/type under ``transient_bindings``), and
+    unavailable after a reload.  Saving never fails because of them;
+    reloading reports them (``transient_bindings`` /
+    ``unavailable_bindings`` / ``load_warnings``, a ``UserWarning``,
+    and the ``:load`` output line) while every persistable binding is
+    restored intact.  The marker is re-saved until the name is bound
+    again to a persistable value.
+
     Default location: ``$NOVA_REPL_DIR/<name>``, else
     ``$XDG_STATE_HOME/nova-repl/<name>``, else
     ``~/.local/state/nova-repl/<name>`` (default name ``main``).
@@ -111,6 +123,7 @@ import shlex
 import stat
 import sys
 import tempfile
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -197,6 +210,152 @@ def _validate_json_value(value, what: str = "value") -> None:
     raise TypeError(
         f"{what}: {type(value).__name__} is not persistable "
         "(allowed: None/bool/int/str/list/dict with str keys)")
+
+
+# Oracle live-object values: no JSON form, and identity is their
+# semantics (two names for one channel must share its buffer), so
+# they are never deep-copied -- they are transient bindings.
+_TRANSIENT_LEAF_TYPES = frozenset({"ChanValue", "HandleValue"})
+
+
+def _is_json_persistable(value) -> bool:
+    try:
+        _validate_json_value(value)
+    except (TypeError, RecursionError):
+        return False
+    return True
+
+
+def _is_transient_leaf(value) -> bool:
+    return type(value).__name__ in _TRANSIENT_LEAF_TYPES
+
+
+def _offending_type_name(value, _seen=None) -> str:
+    """Type name of the non-persistable part of ``value`` (for markers)."""
+    if type(value) in (list, tuple):
+        if _seen is None:
+            _seen = set()
+        if id(value) in _seen:
+            return type(value).__name__
+        _seen.add(id(value))
+        for item in value:
+            if not _is_json_persistable(item):
+                return _offending_type_name(item, _seen)
+        return type(value).__name__
+    if type(value) is dict:
+        if _seen is None:
+            _seen = set()
+        if id(value) in _seen:
+            return "dict"
+        _seen.add(id(value))
+        for k, v in value.items():
+            if type(k) is not str:
+                return "dict"
+            if not _is_json_persistable(v):
+                return _offending_type_name(v, _seen)
+        return "dict"
+    return type(value).__name__
+
+
+def _copy_value(value, _memo=None):
+    """Copy a binding value for storage/snapshotting.
+
+    JSON containers are copied recursively; transient live objects
+    (ChanValue/HandleValue) keep their identity -- deep-copying a
+    channel would fork its buffer/waiters, and a handle may not be
+    copyable at all (its task generator).  Other objects are
+    deep-copied when possible, falling back to the object itself.
+    """
+    if _memo is None:
+        _memo = {}
+    if type(value) is list:
+        oid = id(value)
+        if oid in _memo:
+            return _memo[oid]
+        out: list = []
+        _memo[oid] = out
+        out.extend(_copy_value(item, _memo) for item in value)
+        return out
+    if type(value) is tuple:
+        oid = id(value)
+        if oid in _memo:
+            return _memo[oid]
+        out_t = tuple(_copy_value(item, _memo) for item in value)
+        _memo[oid] = out_t
+        return out_t
+    if type(value) is dict:
+        oid = id(value)
+        if oid in _memo:
+            return _memo[oid]
+        out_d: dict = {}
+        _memo[oid] = out_d
+        for k, v in value.items():
+            out_d[k] = _copy_value(v, _memo)
+        return out_d
+    if _is_transient_leaf(value):
+        return value
+    if value is None or type(value) in (bool, int, str, float):
+        return value
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return value
+
+
+def _normalize_transient_entries(data) -> list:
+    """Tolerantly normalize persisted transient markers to entry dicts."""
+    out = []
+    if not isinstance(data, list):
+        return out
+    for entry in data:
+        if isinstance(entry, str) and entry:
+            out.append({"name": entry, "type": "non-JSON", "mutable": False})
+        elif isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]:
+            out.append({
+                "name": entry["name"],
+                "type": entry.get("type") if isinstance(entry.get("type"), str) and entry.get("type") else "non-JSON",
+                "mutable": bool(entry.get("mutable", False)),
+            })
+    return out
+
+
+def _partition_bindings(bindings, mutable=None, extra_transient=()):
+    """Split ``bindings`` into (persistable, transient markers).
+
+    Persistable entries keep the ``{"value": ..., "mutable": ...}``
+    shape; transient ones become ``{"name", "type", "mutable"}``
+    markers.  ``extra_transient`` markers (e.g. unavailable after a
+    reload) are preserved for names not currently bound.
+    """
+    mutable = mutable or {}
+    persistent: dict = {}
+    transient: list = []
+    seen: set = set()
+    for name in sorted(bindings):
+        value = bindings[name]
+        if _is_json_persistable(value):
+            persistent[name] = {"value": _copy_value(value),
+                                "mutable": bool(mutable.get(name, False))}
+        else:
+            transient.append({"name": name,
+                              "type": _offending_type_name(value),
+                              "mutable": bool(mutable.get(name, False))})
+            seen.add(name)
+    for entry in _normalize_transient_entries(list(extra_transient)):
+        name = entry["name"]
+        if name in bindings or name in seen:
+            continue
+        transient.append(entry)
+        seen.add(name)
+    transient.sort(key=lambda e: e["name"])
+    return persistent, transient
+
+
+def _transient_warning(entries, context: str = "reload") -> str:
+    listing = ", ".join(f"{e['name']} ({e.get('type', 'non-JSON')})"
+                        for e in sorted(entries, key=lambda x: x["name"]))
+    return (f"warning: transient binding(s) unavailable after {context} "
+            f"(not persisted): {listing}")
 
 
 def _canonical(path) -> Path:
@@ -362,18 +521,25 @@ Grants = GrantSet  # alias
 
 @dataclass
 class Checkpoint:
-    """A bindings-only snapshot. Deliberately excludes grants/effects."""
+    """A bindings-only snapshot. Deliberately excludes grants/effects.
+
+    Non-persistable bindings (e.g. channels) live in ``bindings`` only
+    in-process; on disk they are recorded under ``transient_bindings``
+    and are unavailable after a reload+rollback.
+    """
     label: str
     bindings: dict = field(default_factory=dict)            # name -> plain value
     mutable: dict = field(default_factory=dict)             # name -> bool
     function_sources: dict = field(default_factory=dict)    # name -> source text
+    transient_bindings: list = field(default_factory=list)  # persisted markers
 
     def to_dict(self) -> dict:
+        persistent, transient = _partition_bindings(
+            self.bindings, self.mutable, self.transient_bindings)
         return {
             "label": self.label,
-            "bindings": {k: {"value": copy.deepcopy(v),
-                             "mutable": bool(self.mutable.get(k, False))}
-                         for k, v in self.bindings.items()},
+            "bindings": persistent,
+            "transient_bindings": transient,
             "function_sources": dict(self.function_sources),
         }
 
@@ -393,7 +559,9 @@ class Checkpoint:
         if not isinstance(sources, dict):
             raise ValueError(f"checkpoint {data['label']!r}: bad function_sources")
         return cls(label=data["label"], bindings=bindings, mutable=mutable,
-                   function_sources=dict(sources))
+                   function_sources=dict(sources),
+                   transient_bindings=_normalize_transient_entries(
+                       data.get("transient_bindings")))
 
 
 @dataclass
@@ -598,6 +766,10 @@ class Session:
         self._checkpoints: list = []
         self._cp_counter = 0
         self.closed = False
+        # name -> {"type": str, "mutable": bool}: transient bindings
+        # recorded on disk but not restored by the last load.
+        self._unavailable_transient: dict = {}
+        self.load_warnings: list = []
         if load:
             self.load()
 
@@ -644,20 +816,45 @@ class Session:
 
     # -- persistence --------------------------------------------------------
     def _state_dict(self) -> dict:
+        persistent, transient = _partition_bindings(
+            self.bindings, self._mutable,
+            extra_transient=[{"name": n, **e}
+                             for n, e in self._unavailable_transient.items()])
         return {
             "format": FORMAT,
             "version": VERSION,
-            "bindings": {k: {"value": copy.deepcopy(v),
-                             "mutable": bool(self._mutable.get(k, False))}
-                         for k, v in self.bindings.items()},
+            "bindings": persistent,
+            "transient_bindings": transient,
             "function_sources": dict(self.function_sources),
             "grants": self.grants.to_list(),
             "checkpoints": [cp.to_dict() for cp in self._checkpoints],
             "checkpoint_counter": self._cp_counter,
         }
 
+    @property
+    def transient_bindings(self) -> list:
+        """Sorted names of transient (non-persistable) bindings: those
+        bound live in this process (e.g. a channel) plus those recorded
+        on disk but unavailable after the last reload."""
+        return sorted(set(self._live_transient_names())
+                      | set(self.unavailable_bindings))
+
+    @property
+    def unavailable_bindings(self) -> list:
+        """Sorted names a reload could not restore (transient on disk)."""
+        return sorted(
+            n for n in self._unavailable_transient
+            if not (n in self.bindings and _is_json_persistable(self.bindings[n])))
+
+    def _live_transient_names(self) -> list:
+        return [k for k, v in self.bindings.items()
+                if not _is_json_persistable(v)]
+
     def save(self) -> Path:
-        """Persist bindings+functions+grants+checkpoints (atomic, 0600)."""
+        """Persist bindings+functions+grants+checkpoints (atomic, 0600).
+
+        Transient (non-JSON) bindings are recorded as markers, not
+        values, and never make the save fail."""
         self._check_open()
         _atomic_write_json(self.state_path, self._state_dict())
         return self.state_path
@@ -669,9 +866,14 @@ class Session:
 
         Corrupt state raises ``ValueError`` rather than silently wiping
         the session.  A loaded state file is tightened back to 0600.
+        Transient bindings recorded on disk are reported, not restored:
+        they appear in ``unavailable_bindings``/``transient_bindings``,
+        in ``load_warnings``, and as a ``UserWarning``.
         """
         state = self.state_path
         if not state.exists():
+            self._unavailable_transient = {}
+            self.load_warnings = []
             return False
         if state.is_symlink():
             raise ValueError(f"state file {state} is a symlink; refusing to follow it")
@@ -682,7 +884,17 @@ class Session:
         if not isinstance(payload, dict) or payload.get("format") != FORMAT:
             raise ValueError(f"corrupt session state {state}: bad format header")
         bindings, mutable = {}, {}
+        unavailable: dict = {}
         for key, entry in (payload.get("bindings") or {}).items():
+            if isinstance(entry, dict) and entry.get("transient"):
+                # marker-style entry: recorded but not restorable
+                unavailable[key] = {
+                    "type": entry.get("type")
+                    if isinstance(entry.get("type"), str) and entry.get("type")
+                    else "non-JSON",
+                    "mutable": bool(entry.get("mutable", False)),
+                }
+                continue
             if isinstance(entry, dict) and "value" in entry:
                 bindings[key] = entry["value"]
                 mutable[key] = bool(entry.get("mutable", False))
@@ -690,6 +902,10 @@ class Session:
                 bindings[key] = entry
                 mutable[key] = False
             _validate_json_value(bindings[key], f"binding {key!r}")
+        for marker in _normalize_transient_entries(payload.get("transient_bindings")):
+            if marker["name"] not in bindings:
+                unavailable[marker["name"]] = {
+                    "type": marker["type"], "mutable": marker["mutable"]}
         sources = payload.get("function_sources") or {}
         if not isinstance(sources, dict) or not all(
                 isinstance(k, str) and isinstance(v, str) for k, v in sources.items()):
@@ -709,6 +925,14 @@ class Session:
             self._build_functions(cp.function_sources, state)  # validate now
         self.grants = GrantSet.from_list(payload.get("grants") or [])
         self._checkpoints = checkpoints
+        self._unavailable_transient = unavailable
+        if unavailable:
+            msg = _transient_warning(
+                [{"name": n, "type": e["type"]} for n, e in unavailable.items()])
+            self.load_warnings = [msg]
+            warnings.warn(msg, UserWarning, stacklevel=2)
+        else:
+            self.load_warnings = []
         counter = payload.get("checkpoint_counter", len(checkpoints))
         self._cp_counter = counter if type(counter) is int and counter >= 0 else len(checkpoints)
         try:
@@ -758,13 +982,19 @@ class Session:
 
     # -- bindings (programmatic) --------------------------------------------
     def bind(self, name: str, value, mutable: bool = False):
-        """Set a binding directly (validated, persisted). Returns value."""
+        """Set a binding directly (persisted). Returns value.
+
+        Non-JSON values (e.g. ChanValue/HandleValue) are accepted as
+        transient bindings: live in this process, recorded as markers
+        on save, unavailable after a reload (see module docstring).
+        """
         self._check_open()
         if not isinstance(name, str) or not _IDENT_RE.match(name):
             raise ValueError(f"bad binding name {name!r}")
-        _validate_json_value(value, f"binding {name!r}")
-        self.bindings[name] = copy.deepcopy(value)
+        self.bindings[name] = _copy_value(value)
         self._mutable[name] = bool(mutable)
+        if _is_json_persistable(value):
+            self._unavailable_transient.pop(name, None)
         self.save()
         return value
 
@@ -876,7 +1106,7 @@ class Session:
             self._checkpoints = [c for c in self._checkpoints if c.label != label]
         self._checkpoints.append(Checkpoint(
             label=label,
-            bindings=copy.deepcopy(self.bindings),
+            bindings={k: _copy_value(v) for k, v in self.bindings.items()},
             mutable=dict(self._mutable),
             function_sources=dict(self.function_sources)))
         self.save()
@@ -910,11 +1140,21 @@ class Session:
         cp = self._checkpoints[idx]
         # rebuild functions first: a failure here leaves the session intact
         functions = self._build_functions(cp.function_sources, f"checkpoint {cp.label!r}")
-        self.bindings = copy.deepcopy(cp.bindings)
+        self.bindings = {k: _copy_value(v) for k, v in cp.bindings.items()}
         self._mutable = dict(cp.mutable)
         self.function_sources = dict(cp.function_sources)
         self.functions = functions
         del self._checkpoints[idx + 1:]
+        dropped = []
+        for marker in _normalize_transient_entries(cp.transient_bindings):
+            name = marker["name"]
+            if name not in self.bindings:
+                self._unavailable_transient[name] = {
+                    "type": marker["type"], "mutable": marker["mutable"]}
+                dropped.append(marker)
+        if dropped:
+            warnings.warn(_transient_warning(dropped, context="rollback"),
+                          UserWarning, stacklevel=2)
         self.save()
         return cp.label
 
@@ -950,8 +1190,12 @@ class Session:
         return interp
 
     def _adopt_scope(self, scope) -> None:
-        self.bindings = {k: copy.deepcopy(b.value) for k, b in scope.items()}
+        self.bindings = {k: _copy_value(b.value) for k, b in scope.items()}
         self._mutable = {k: bool(b.mutable) for k, b in scope.items()}
+        for name in list(self._unavailable_transient):
+            if (name in self.bindings
+                    and _is_json_persistable(self.bindings[name])):
+                del self._unavailable_transient[name]
 
     def _execute(self, oracle, work):
         """Run generator ``work(interp, env)`` over a scope seeded from
@@ -964,7 +1208,7 @@ class Session:
         propagate unchanged; other scheduler-boundary errors are mapped
         to ``Trap`` exactly as ``Interpreter._drive`` does.
         """
-        scope = {k: oracle.Binding(copy.deepcopy(v), bool(self._mutable.get(k, False)))
+        scope = {k: oracle.Binding(_copy_value(v), bool(self._mutable.get(k, False)))
                  for k, v in self.bindings.items()}
         interp = self._make_interpreter(oracle, scope)
 
@@ -1159,6 +1403,7 @@ class Session:
         if cmd in ("bindings", "vars"):
             rows = [f"{k} = {_display(self.bindings[k])}"
                     + ("" if self.is_mutable(k) else "  (immutable)")
+                    + ("" if _is_json_persistable(self.bindings[k]) else "  (transient)")
                     for k in sorted(self.bindings)]
             return EvalResult(dict(self.bindings), rows or ["(no bindings)"], "meta")
         if cmd == "functions":
@@ -1170,10 +1415,15 @@ class Session:
                               "meta")
         if cmd == "save":
             self.save()
-            return EvalResult(True, [f"saved {self.state_path}"], "meta")
+            _p, live_transient = _partition_bindings(self.bindings, self._mutable)
+            rows = [f"saved {self.state_path}"]
+            rows += [f"warning: binding {e['name']!r} ({e['type']}) is transient "
+                     f"and will be unavailable after reload" for e in live_transient]
+            return EvalResult(True, rows, "meta")
         if cmd == "load":
             self.load()
-            return EvalResult(True, [f"loaded {self.state_path}"], "meta")
+            rows = [f"loaded {self.state_path}"] + list(self.load_warnings)
+            return EvalResult(True, rows, "meta")
         raise ValueError(f"unknown meta-command :{cmd} (try :help)")
 
     # -- public eval entry points -----------------------------------------------

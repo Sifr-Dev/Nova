@@ -1,0 +1,51 @@
+# Nova packaging: installable `nova` console script.
+#
+# Layout notes (minimal, deliberately preserves the existing tree):
+# - The Python packages under src/ (checker, codegen, mir,
+#   nova_conformance, nvif, oracle, runtime) are top-level packages,
+#   exactly as they are used today via PYTHONPATH=src.  The Rust
+#   crates under src/ (lexer/, parser/, s0seed/) and src/s1/ have no
+#   __init__.py and are not Python packages, so they are not listed.
+# - tools/ has no __init__.py: its scripts are invoked by file path
+#   (python3 tools/nova_cli.py, tests load them via
+#   importlib.util.spec_from_file_location).  It is mapped as the
+#   `tools` package so the console script can import
+#   tools.nova_cli:main, without changing any existing import path.
+# - Only the top-level packages are listed.  (setuptools also picks
+#   up their subpackages -- src/*/tests -- and package-local data
+#   files such as src/*/examples/*.nova; harmless, and the examples
+#   are useful payload.  The repo-level tests/ tree, conformance/
+#   corpus and manifest are NOT in the wheel: `nova test`,
+#   `nova conformance` and `nova gate` operate on a checkout tree
+#   via --root / $NOVA_ROOT.)
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nova"
+version = "0.1"
+description = "Nova toolchain (bootstrap): oracle, checker, subset codegen, NVIF and tools behind one `nova` CLI"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+nova = "tools.nova_cli:main"
+
+[tool.setuptools.package-dir]
+"" = "src"
+tools = "tools"
+
+[tool.setuptools]
+packages = [
+    "checker",
+    "codegen",
+    "mir",
+    "nova_conformance",
+    "nvif",
+    "oracle",
+    "runtime",
+    "tools",
+]

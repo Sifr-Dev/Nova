@@ -1,6 +1,6 @@
 // CL-1 illegal. Pins DY-ERASED, E-DYN005: Erased has no fields/methods; downcast first.
 // EXPECT: illegal primary=E-DYN005 (field access on Erased)
-struct Rect { w: i64, }
+struct Rect { w: i64 }
 fn main() {
     let e: Erased = Rect { w: 3 }.erased();
     print(e.w);

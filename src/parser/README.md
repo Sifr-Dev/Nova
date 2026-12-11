@@ -69,6 +69,17 @@ Newlines are insignificant: the same statement split across lines
 still needs exactly one `;`, and two statements on one line need
 their `;` separators.
 
+## Identifiers: Unicode 17.0.0 XID
+
+Identifiers use strict Unicode 17.0.0 XID_Start/XID_Continue
+(generated `unicode17_tables.rs`; regenerate with
+`perl tools/gen_unicode17_xid_ranges.pl src/oracle/unicode17_ranges.py src/parser/src/unicode17_tables.rs`),
+plus the Nova leading-`_` extension, capped at 255 bytes. NFC is not
+checked here (Rust std has no normalization; the CST preserves source
+text verbatim): nova-lexer rejects non-NFC identifiers (LEX004) and
+the Python oracle folds them to NFC, so parser/oracle/nova-lexer
+diverge on decomposed spellings by design.
+
 ## Not covered (minimal subset, rejected with SV200/SV205)
 
 trailing closures, string-interpolation hole

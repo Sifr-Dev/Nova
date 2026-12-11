@@ -1199,56 +1199,57 @@ impl Parser {
     /// trait) is semantic (CL-1, E-DYN005), not checked here.
     fn parse_dyn_type(&mut self) -> Result<TypeExpr> {
         let kw = self.bump(); // `dyn` (contextual identifier)
-        let trait_ref: Box<TraitRef> =
-            if self.at_ident("Fn") && self.peek_at(1).kind == TokenKind::LParen {
-                Box::new(self.parse_trait_ref()?)
-            } else {
-                if !self.at(TokenKind::Ident) {
-                    return Err(self.err(
+        let trait_ref: Box<TraitRef> = if self.at_ident("Fn")
+            && self.peek_at(1).kind == TokenKind::LParen
+        {
+            Box::new(self.parse_trait_ref()?)
+        } else {
+            if !self.at(TokenKind::Ident) {
+                return Err(self.err(
                         "E-DYN004",
                         "malformed `dyn` type (E-DYN004): `dyn` must be followed by exactly one trait reference (e.g. `dyn Shape`)",
                     ));
-                }
-                let mut segments = vec![self.expect_ident("a trait name after `dyn`")?];
-                while self.eat(TokenKind::DoubleColon) {
-                    segments.push(self.expect_ident("a trait path segment after `::`")?);
-                }
-                let mut args = Vec::new();
-                let mut end = segments.last().unwrap().span.end;
-                if self.eat(TokenKind::Lt) {
-                    loop {
-                        if self.at(TokenKind::Ident) && self.peek_at(1).kind == TokenKind::Eq {
-                            return Err(self.err(
+            }
+            let mut segments = vec![self.expect_ident("a trait name after `dyn`")?];
+            while self.eat(TokenKind::DoubleColon) {
+                segments.push(self.expect_ident("a trait path segment after `::`")?);
+            }
+            let mut args = Vec::new();
+            let mut end = segments.last().unwrap().span.end;
+            if self.eat(TokenKind::Lt) {
+                loop {
+                    if self.at(TokenKind::Ident) && self.peek_at(1).kind == TokenKind::Eq {
+                        return Err(self.err(
                                 "E-DYN004",
                                 "malformed `dyn` type (E-DYN004): associated-type bindings do not appear in a `dyn` type",
                             ));
-                        }
-                        args.push(self.parse_type_arg()?);
-                        if self.at(TokenKind::Eq) {
-                            return Err(self.err(
-                                "E-DYN004",
-                                "malformed `dyn` type (E-DYN004): associated-type bindings do not appear in a `dyn` type",
-                            ));
-                        }
-                        if !self.eat(TokenKind::Comma) {
-                            break;
-                        }
-                        if self.at(TokenKind::Gt) || self.at(TokenKind::Shr) {
-                            break;
-                        }
                     }
-                    let gt = self.eat_close_angle()?;
-                    end = gt.span.end;
+                    args.push(self.parse_type_arg()?);
+                    if self.at(TokenKind::Eq) {
+                        return Err(self.err(
+                                "E-DYN004",
+                                "malformed `dyn` type (E-DYN004): associated-type bindings do not appear in a `dyn` type",
+                            ));
+                    }
+                    if !self.eat(TokenKind::Comma) {
+                        break;
+                    }
+                    if self.at(TokenKind::Gt) || self.at(TokenKind::Shr) {
+                        break;
+                    }
                 }
-                Box::new(TraitRef::Path {
-                    span: Span {
-                        start: segments[0].span.start,
-                        end,
-                    },
-                    segments,
-                    args,
-                })
-            };
+                let gt = self.eat_close_angle()?;
+                end = gt.span.end;
+            }
+            Box::new(TraitRef::Path {
+                span: Span {
+                    start: segments[0].span.start,
+                    end,
+                },
+                segments,
+                args,
+            })
+        };
         if self.at(TokenKind::Plus) {
             return Err(self.err(
                 "E-DYN004",

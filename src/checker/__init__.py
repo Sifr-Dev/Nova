@@ -2,7 +2,10 @@
 
 Subset: ints, Bool/str/Unit/tuples, Result<T,E> with Ok/Err/`?`/`fail`,
 trailing `!{...}` effects incl. Suspend, `let`/`let mut`, `&T`/`&mut T`
-with a simple lexical borrow model. Missing `;` is a parse error
+with a simple lexical borrow model, structs/enums with `.Ctor`
+construction and field access, `match` with exhaustiveness witnesses,
+and basic trait/impl coherence (associated types, orphan rule).
+Missing `;` is a parse error
 (SV201/SV203), never a checker diagnostic -- see README.md.
 Parse with `parse()`, then `check_program()`; or one-shot `check_source()`.
 """

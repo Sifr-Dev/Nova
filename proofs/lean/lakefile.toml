@@ -1,0 +1,6 @@
+name = "NumericTraps"
+version = "0.1.0"
+defaultTargets = ["NumericTraps"]
+
+[[lean_lib]]
+name = "NumericTraps"

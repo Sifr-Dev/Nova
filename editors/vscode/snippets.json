@@ -1,0 +1,39 @@
+{
+    "Function": {
+        "prefix": "fn",
+        "body": [
+            "fn ${1:name}(${2:x: i64}) -> ${3:i64} !{$4} {",
+            "\t$0",
+            "}"
+        ],
+        "description": "Nova function with trailing effect set !{}"
+    },
+    "Scope": {
+        "prefix": "scope",
+        "body": [
+            "scope {",
+            "\t$0",
+            "}"
+        ],
+        "description": "Structured concurrency scope (the only context spawn may appear in)"
+    },
+    "Spawn": {
+        "prefix": "spawn",
+        "body": [
+            "let ${1:handle}: Handle<${2:T}> = spawn {",
+            "\t$0",
+            "};"
+        ],
+        "description": "Spawn a scope-bound task, producing a Handle<T> to join"
+    },
+    "Match": {
+        "prefix": "match",
+        "body": [
+            "match ${1:expr} {",
+            "\t.${2:Ctor}(${3:pattern}) => $0,",
+            "\t_ => ${4:fallback},",
+            "}"
+        ],
+        "description": "Match with leading-dot constructor pattern and => arms"
+    }
+}

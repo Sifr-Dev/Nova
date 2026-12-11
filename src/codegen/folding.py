@@ -8,18 +8,24 @@ Scope and honesty notes:
   MIR pass is wired into codegen here. The cost model that motivates
   the rules below is documented in ``OPTIMIZATIONS.md`` next to this
   file and in ``compiler.py``'s module docstring.
-* Folding is semantics-preserving for the codegen's hardware
-  arithmetic: results wrap to signed i64 (``wrap_i64``), division
-  truncates toward zero (like ``idiv``, *not* Python floor division),
-  and the two trapping cases -- division/modulo by zero and
-  ``INT64_MIN / -1`` (quotient overflow, ``#DE``) -- are deliberately
-  left unfolded so the emitted code still traps at runtime exactly
-  as the -O0 code does.
+* Folding is semantics-preserving for the codegen's *checked*
+  arithmetic (the oracle semantics: overflow, division by zero,
+  ``INT64_MIN / -1`` and ``-INT64_MIN`` trap with exit 101, never
+  wrap): a fold is only applied when the mathematical result fits
+  in i64, division truncates toward zero (like ``idiv``, *not*
+  Python floor division), and every trapping case -- overflowing
+  ``+``/``-``/``*``, ``/``/``%`` by zero, ``INT64_MIN / -1``,
+  ``-INT64_MIN`` -- is deliberately left unfolded so the emitted
+  code takes the same runtime trap as the -O0 code. (An earlier
+  draft wrapped results like raw hardware; that diverged from the
+  checked runtime and was corrected.)
 * A fold may only *drop* an evaluation when the runtime would not
   have evaluated it (short-circuit ``&&``/``||`` deciding literals)
   or when the dropped subexpression is pure (variable/literal load).
   Identity folds (``x + 0``, ``x * 1``, ...) keep the non-literal
-  operand, so calls and their traps/side effects are preserved.
+  operand, so calls and their traps/side effects are preserved, and
+  none of the kept identities can create or remove an overflow trap
+  (``x + 0``, ``x * 1``, ``x / 1``, ``x * 0`` never overflow).
 """
 from __future__ import annotations
 
@@ -66,7 +72,10 @@ def literal_value(expr):
         if v is None:
             return None
         if expr.op == "-":
-            return wrap_i64(-v)
+            # -INT64_MIN traps at runtime; it has no literal value
+            # a fold may use (using the wrapped bits would drop the
+            # trap). Callers therefore leave it unfolded.
+            return None if v == INT64_MIN else -v
         if expr.op == "!":
             return 1 if v == 0 else 0
     return None
@@ -101,24 +110,26 @@ def _trunc_div(a: int, b: int) -> int:
 def _fold_binop(op: str, a: int, b: int):
     """Fold literal `a op b`; None means "leave unfolded".
 
-    None is returned for the trapping divisions (see module docstring)
-    and for operators outside the codegen subset (codegen then raises
-    its usual unsupported-operator error, unchanged).
+    None is returned when the mathematical result overflows i64
+    (checked arithmetic: the runtime trap must fire instead of a
+    wrapped value -- see module docstring), for the trapping
+    divisions, and for operators outside the codegen subset
+    (codegen then raises its usual unsupported-operator error,
+    unchanged).
     """
-    if op == "+":
-        return ("int", wrap_i64(a + b))
-    if op == "-":
-        return ("int", wrap_i64(a - b))
-    if op == "*":
-        return ("int", wrap_i64(a * b))
+    if op in ("+", "-", "*"):
+        result = {"+": a + b, "-": a - b, "*": a * b}[op]
+        if not INT64_MIN <= result <= INT64_MAX:
+            return None
+        return ("int", result)
     if op == "/":
         if b == 0 or (a == INT64_MIN and b == -1):
             return None
-        return ("int", wrap_i64(_trunc_div(a, b)))
+        return ("int", _trunc_div(a, b))
     if op == "%":
         if b == 0 or (a == INT64_MIN and b == -1):
             return None
-        return ("int", wrap_i64(a - _trunc_div(a, b) * b))
+        return ("int", a - _trunc_div(a, b) * b)
     if op in _CMP_OPS:
         result = {"==": a == b, "!=": a != b, "<": a < b,
                   "<=": a <= b, ">": a > b, ">=": a >= b}[op]
@@ -142,14 +153,16 @@ def fold_expr(expr):
     if isinstance(expr, _A.Unary):
         operand = fold_expr(expr.operand)
         v = literal_value(operand)
-        if v is not None and expr.op == "-":
-            return _node(_A.IntLit, expr, wrap_i64(-v))
+        if v is not None and expr.op == "-" and v != INT64_MIN:
+            return _node(_A.IntLit, expr, -v)
+        # (v == INT64_MIN: -v traps at runtime -- leave unfolded.
+        # Note literal_value(IntLit(INT64_MIN)) is INT64_MIN itself,
+        # unlike literal_value(Unary('-', ...)) which is None.)
         if v is not None and expr.op == "!":
             return _node(_A.BoolLit, expr, v == 0)
-        if isinstance(operand, _A.Unary) and operand.op == "-" \
-                and expr.op == "-":
-            # -(-x) == x under wrapping arithmetic, for every x.
-            return operand.operand
+        # No -(-x) -> x fold: under checked arithmetic the inner
+        # negation traps for x == INT64_MIN, and dropping it would
+        # remove that trap.
         return _node(_A.Unary, expr, expr.op, operand)
 
     if isinstance(expr, _A.Binary):

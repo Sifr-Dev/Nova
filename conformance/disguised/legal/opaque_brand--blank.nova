@@ -7,8 +7,8 @@
 //   -1
 //   2041
 //   41
-struct UserId { raw: i64, }
-struct OrderId { raw: i64, }
+struct UserId { raw: i64 }
+struct OrderId { raw: i64 }
 impl UserId {
     fn mint(raw: i64) -> Option<UserId> !{} {
         if raw < 0 {

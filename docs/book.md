@@ -196,10 +196,10 @@ even it cannot silently diverge. (Chapters above were checked against
 the files when this book was written; the automated check is the gate
 below.)
 
-### Future extraction
+### Extraction
 
-If a rendered book ever inlines code, it must do so by extraction,
-never by hand. The convention reserved for that renderer is a marker
+If a rendered book inlines code, it must do so by extraction,
+never by hand. The convention for that renderer is a marker
 pair around the generated region, naming the source file relative to
 `docs/`:
 
@@ -209,16 +209,20 @@ pair around the generated region, naming the source file relative to
 ```
 
 The extractor replaces everything between the markers with the
-verbatim contents of the named file. No such markers are used in
-these two docs today, because the extractor does not exist yet (see
-[Missing / planned](#missing--planned) below) — links only.
+verbatim contents of the named file. The extractor exists as
+[`tools/extract_examples.py`](../tools/extract_examples.py)
+(check mode verifies the regions; `--write` renders them in place);
+no `extract:` markers outside fenced code blocks are used in these
+two docs today (the tool reports `extraction_sites=0`) — links only.
 
 ### Drift check (the gate)
 
-The gate is a documentation check, proposed as
-`tools/check_docs.py` (**planned — does not exist yet**; it is listed
-under [Missing / planned](#missing--planned), never linked). When it
-lands it must, for `docs/book.md` and `docs/reference.md`:
+The gate is a documentation check, implemented as the check mode of
+[`tools/extract_examples.py`](../tools/extract_examples.py) (the
+planned name `tools/check_docs.py` was never used; see
+[Missing / planned](#missing--planned)) and exercised against these
+two real docs by [`tests/test_docs_extract.py`](../tests/test_docs_extract.py)
+(`TestRepoDocs`). For `docs/book.md` and `docs/reference.md` it must:
 
 1. **Link existence.** Parse every Markdown link, resolve it relative
    to `docs/`, and fail listing each target that does not exist.
@@ -226,7 +230,7 @@ lands it must, for `docs/book.md` and `docs/reference.md`:
    same file.
 2. **Example coverage.** Fail if any `examples/first10/*.nova` file is
    not linked from both this book and `reference.md`, or if its
-   sibling `.out` file is missing or not linked from this book.
+   sibling `.out` file is missing or not linked from both docs.
 3. **Concept drift.** For each first-ten example, compare the quoted
    concept line in this book with the `// Concept:` first line of the
    `.nova` file; fail on any difference.
@@ -241,7 +245,8 @@ lands it must, for `docs/book.md` and `docs/reference.md`:
    (like the example above) are prose, not extraction sites, and a
    conforming checker must ignore them.
 6. **Spec coverage.** Fail if any file in `spec/` is not linked from
-   `reference.md`, so a new spec cannot go unindexed.
+   `reference.md`, so a new spec cannot go unindexed. *(Planned —
+   not yet implemented by `tools/extract_examples.py`; steps 1–5 are.)*
 
 Exit nonzero with **one line per problem** (`path: problem`), exit
 zero with counts (links checked, examples covered, specs covered).
@@ -249,17 +254,19 @@ The gate is deliberately documentation-only: it does not compile or
 run examples. Whether the examples run is a separate, currently open
 question — see the known gaps below.
 
-Run, once it exists:
+Run (check mode is the default; `--write` renders `extract:` regions
+instead of checking):
 
 ```text
-python3 tools/check_docs.py docs/book.md docs/reference.md
+python3 tools/extract_examples.py docs/book.md docs/reference.md
+python3 -m unittest tests.test_docs_extract
 ```
 
-Until then, the check performed for this book was manual: every link
-target in both docs was resolved against the tree on disk and every
-quoted concept line was diffed against its `.nova` file (see the
-accompanying report). Re-run that manual check whenever an example,
-an `.out` file, or a spec is added, renamed, or edited.
+The check originally performed for this book by hand — every link
+target in both docs resolved against the tree on disk and every
+quoted concept line diffed against its `.nova` file — is now automated
+by this gate. Re-run it whenever an example, an `.out` file, or a spec
+is added, renamed, or edited.
 
 ### Known gaps the gate does not hide
 
@@ -284,12 +291,18 @@ list as the expected-missing set: a path here that appears must be
 removed from this list, and a new missing path must be added here
 rather than linked.
 
-- `tools/check_docs.py` — the drift-check gate described above.
-- `tools/extract_examples.py` — the future renderer for `extract:` markers.
-- `tests/test_docs.py` — automated link/concept/gate tests.
+Now present (formerly listed here, hence removed): the
+[`tools/extract_examples.py`](../tools/extract_examples.py) renderer
+and drift-check gate, its tests in
+[`tests/test_docs_extract.py`](../tests/test_docs_extract.py)
+(superseding the planned `tests/test_docs.py`), and the Nova-root
+[`README.md`](../README.md).
+
+- `tools/check_docs.py` — no file at this planned name; the drift-check
+  gate described above is implemented in `tools/extract_examples.py`
+  instead (only its step 6, spec coverage, remains unimplemented).
 - `tests/test_first10.py` — an automated first-ten runner (needs a
   runner backend first; none can execute the examples today).
-- `README.md` — no Nova-root README exists.
 - `docs/README.md` — no docs index besides this book and `reference.md`.
 - `book.toml` — no book build configuration (no mdBook or equivalent exists).
 - `Makefile` — no build entry point at the Nova root.

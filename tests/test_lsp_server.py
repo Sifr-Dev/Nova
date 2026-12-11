@@ -15,11 +15,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "lsp_server.py"
+FMT_TOOL = ROOT / "tools" / "nova_fmt.py"
 
 _spec = importlib.util.spec_from_file_location("lsp_server", TOOL)
 lsp = importlib.util.module_from_spec(_spec)
 sys.modules[_spec.name] = lsp  # dataclasses need the registered module
 _spec.loader.exec_module(lsp)
+
+_fmt_spec = importlib.util.spec_from_file_location("nova_fmt", FMT_TOOL)
+fmt = importlib.util.module_from_spec(_fmt_spec)
+sys.modules[_fmt_spec.name] = fmt  # dataclasses need the registered module
+_fmt_spec.loader.exec_module(fmt)
 
 URI = "file:///nova-test.nova"
 GOOD_DOC = (
@@ -286,7 +292,27 @@ class TestFormattingLive(IntegrationBase):
         edits = self._format()
         self.assertEqual(len(edits), 1)
         self.assertEqual(edits[0]["newText"], GOOD_FIXED)
+        self.assertEqual(edits[0]["newText"], fmt.format_text(messy))
         self.assertNotIn("\r", edits[0]["newText"])
+        self.client.did_change(edits[0]["newText"])
+        self.assertEqual(self._format(), [])
+
+    def test_formatting_matches_nova_fmt_import_sort_and_wrap(self):
+        # Cases the old LSP heuristic got wrong: grouped import
+        # sorting and wrapping an over-width line at operators.
+        messy = (
+            "use zeta::thing;\n"
+            "use std::fs;\n"
+            "use apple::pie;\n"
+            "use std::env;\n"
+            "fn main() {\n"
+            "    let value = aaaaaaaaaaaaaaaaaaaa + bbbbbbbbbbbbbbbbbbbb"
+            " + cccccccccccccccccccc + dddddddddddddddddddd + eeee;\n"
+            "}\n")
+        self.client.did_open(messy)
+        edits = self._format()
+        self.assertEqual(len(edits), 1)
+        self.assertEqual(edits[0]["newText"], fmt.format_text(messy))
         self.client.did_change(edits[0]["newText"])
         self.assertEqual(self._format(), [])
 
@@ -310,13 +336,21 @@ class TestDiagnosticsUnit(unittest.TestCase):
                              f"{path.name}: unexpected diagnostics")
             self.assertEqual(lsp.format_text(text), text,
                              f"{path.name}: not formatter fixed-point")
+            self.assertEqual(lsp.format_text(text), fmt.format_text(text),
+                             f"{path.name}: LSP/CLI formatter divergence")
 
 
 class TestFormatterUnit(unittest.TestCase):
-    def test_reindent_and_blank_collapse(self):
+    # lsp.format_text delegates to tools/nova_fmt.format_text, so every
+    # expectation below is the CLI formatter's output, byte for byte.
+
+    def test_reindent_preserves_blank_lines(self):
+        # nova_fmt preserves blank lines (it collapses none); the old
+        # LSP heuristic collapsed runs to a single blank line.
         messy = "fn a() {\n\n\nx;\n}\n\n\nfn b() {\n}\n"
-        self.assertEqual(lsp.format_text(messy),
-                         "fn a() {\n\n    x;\n}\n\nfn b() {\n}\n")
+        expected = "fn a() {\n\n\n    x;\n}\n\n\nfn b() {\n}\n"
+        self.assertEqual(lsp.format_text(messy), expected)
+        self.assertEqual(lsp.format_text(messy), fmt.format_text(messy))
 
     def test_long_line_wrapped_within_100_and_idempotent(self):
         src = ("fn main() {\n"
@@ -326,6 +360,7 @@ class TestFormatterUnit(unittest.TestCase):
         out = lsp.format_text(src)
         self.assertTrue(all(len(ln) <= 100 for ln in out.splitlines()))
         self.assertIn("dddddddddddddddddddd,)", out)
+        self.assertEqual(out, fmt.format_text(src))
         self.assertEqual(lsp.format_text(out), out)
 
     def test_trailing_comma_rules(self):
@@ -338,11 +373,95 @@ class TestFormatterUnit(unittest.TestCase):
         out = lsp.format_text(src)
         self.assertIn("foo(a)", out)
         self.assertIn("bbbbbbbbbbbbbbbbbbbb,", out)
+        self.assertEqual(out, fmt.format_text(src))
         self.assertEqual(lsp.format_text(out), out)
 
     def test_crlf_and_tabs_normalized(self):
         out = lsp.format_text("fn m() {\r\n\tlet y = 1;\r\n}\r\n")
         self.assertEqual(out, "fn m() {\n    let y = 1;\n}\n")
+        self.assertEqual(out, fmt.format_text("fn m() {\r\n\tlet y = 1;\r\n}\r\n"))
+
+    def test_delegates_to_nova_fmt_module(self):
+        self.assertIsNotNone(lsp._nova_fmt_module)
+        self.assertEqual(Path(lsp._nova_fmt_module.__file__).resolve(),
+                         FMT_TOOL.resolve())
+        self.assertTrue(callable(lsp._nova_fmt_module.format_text))
+
+    def test_byte_identical_to_nova_fmt_on_divergent_cases(self):
+        # Each case diverged under the old heuristic: no import sort,
+        # no operator/dot wrap, no ';' fixes, no enum/match trailing
+        # commas, and ',}' mangling on single-line enum decls.
+        cases = {
+            "imports_sorted_grouped": (
+                "use zeta::thing;\nuse std::fs;\nuse apple::pie;\n"
+                "use std::env;\nuse .local::x;\nuse crate::y;\n"
+                "fn main() {\n}\n"),
+            "imports_group_blank_lines": (
+                "use std::env;\nuse std::fs;\nuse external::x;\n"
+                "use .local::y;\n"),
+            "operator_wrap_no_comma": (
+                "fn main() {\n"
+                "    let value = aaaaaaaaaaaaaaaaaaaa"
+                " + bbbbbbbbbbbbbbbbbbbb + cccccccccccccccccccc"
+                " + dddddddddddddddddddd + eeee;\n}\n"),
+            "method_chain_dot_wrap": (
+                "fn main() {\n"
+                "    let value = objectaaaaaaaaaaaaaaaaaaaa"
+                ".methodbbbbbbbbbbbbbbbbbbbb()"
+                ".methodcccccccccccccccccccc()"
+                ".methoddddddddddddddd();\n}\n"),
+            "missing_semicolon_added": (
+                "fn main() {\n    let y = 41\n    print(y);\n}\n"),
+            "stray_semicolon_after_block_removed": (
+                "fn main() {\n    if true {\n        foo();\n    };\n}\n"),
+            "match_arm_trailing_comma": (
+                "fn main() {\n    match x {\n        .A => 1,\n"
+                "        .B => 2\n    }\n}\n"),
+            "enum_multiline_trailing_comma": "enum E {\n    A,\n    B\n}\n",
+            "enum_singleline_trailing_comma_removed": "enum E { A, B, }\n",
+        }
+        for name, src in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(lsp.format_text(src), fmt.format_text(src))
+                self.assertEqual(lsp.format_text(src),
+                                 fmt.format_text(fmt.format_text(src)))
+
+    def test_import_sort_expected_output(self):
+        src = ("use zeta::thing;\nuse std::fs;\nuse apple::pie;\n"
+               "use std::env;\nuse .local::x;\nuse crate::y;\n")
+        self.assertEqual(
+            lsp.format_text(src),
+            "use std::env;\nuse std::fs;\n\n"
+            "use apple::pie;\nuse zeta::thing;\n\n"
+            "use .local::x;\nuse crate::y;\n")
+
+    def test_operator_wrap_expected_output(self):
+        src = ("fn main() {\n"
+               "    let value = aaaaaaaaaaaaaaaaaaaa"
+               " + bbbbbbbbbbbbbbbbbbbb + cccccccccccccccccccc"
+               " + dddddddddddddddddddd + eeee;\n}\n")
+        self.assertEqual(
+            lsp.format_text(src),
+            "fn main() {\n"
+            "    let value = aaaaaaaaaaaaaaaaaaaa"
+            " + bbbbbbbbbbbbbbbbbbbb + cccccccccccccccccccc +\n"
+            "        dddddddddddddddddddd + eeee;\n}\n")
+
+    def test_fallback_when_nova_fmt_unavailable(self):
+        saved = lsp._nova_fmt_module
+        try:
+            lsp._nova_fmt_module = None
+            out = lsp.format_text("fn m() {\r\n\tlet y = 1;\r\n}\r\n")
+            self.assertEqual(out, "fn m() {\n    let y = 1;\n}\n")
+            # Fallback is the old heuristic: imports left unsorted,
+            # unlike the delegated CLI formatter.
+            unsorted = "use zeta::thing;\nuse std::fs;\n"
+            self.assertEqual(lsp.format_text(unsorted), unsorted)
+            self.assertNotEqual(lsp.format_text(unsorted),
+                                fmt.format_text(unsorted))
+        finally:
+            lsp._nova_fmt_module = saved
+        self.assertIsNone(lsp._load_nova_fmt(Path("/nonexistent/nova_fmt.py")))
 
 
 if __name__ == "__main__":

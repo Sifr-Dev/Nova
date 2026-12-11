@@ -11,6 +11,18 @@ class Parser:
     def __init__(self, source: str):
         self.toks = tokenize(source)
         self.pos = 0
+        # Struct names are pre-scanned so `Rect { .. }` parses as a struct
+        # literal (not a Var followed by a block) anywhere, while an
+        # ordinary variable in `if x { .. }` condition position stays a Var.
+        self._struct_names = {
+            self.toks[i + 1].text
+            for i in range(len(self.toks) - 1)
+            if self.toks[i].kind == "struct" and self.toks[i + 1].kind == "IDENT"}
+        # Set while parsing an if/while/match condition: struct-literal
+        # recognition is suppressed for the condition's first primary, so
+        # `match None { .. }` / `if ready { .. }` keep their block braces
+        # (GRAMMAR.md section 4: conditions must not be brace-headed).
+        self._cond_first = False
 
     # -- token helpers --
     def peek(self, k=0):
@@ -46,20 +58,110 @@ class Parser:
 
     # -- program / declarations --
     def parse_program(self) -> list:
-        fns = []
+        decls = []
         while not self.at("EOF"):
             self.eat("pub")  # module visibility: parsed, dropped (oracle subset)
-            fns.append(self.parse_fn())
-        return fns
+            if self.at("struct"):
+                decls.append(self.parse_struct_decl())
+            elif self.at("enum"):
+                decls.append(self.parse_enum_decl())
+            else:
+                decls.append(self.parse_fn())
+        return decls
+
+    def _skip_generic_params(self):
+        """Consume an optional `<...>` generic-parameter list, dropped.
+        Nested `<`/`>` are depth-counted (`>>` splits like type args)."""
+        if not self.at("<"):
+            return
+        depth = 0
+        while not self.at("EOF"):
+            if self.at("<"):
+                depth += 1; self.pos += 1
+            elif self._at_gt():
+                depth -= 1; self._eat_gt()
+                if depth == 0:
+                    return
+            else:
+                self.pos += 1
+        self.error("unterminated generic parameter list")
+
+    def _skip_where(self):
+        """Consume an optional `where ...` clause up to the body `{`.
+        Bounds are not interpreted (oracle drops all type-level info); a
+        bound containing a bare `{` (effect set in an Fn bound) would end
+        the clause early -- accepted leniency, documented in the README."""
+        if not self.eat("where"):
+            return
+        while not self.at("{"):
+            if self.at("EOF"):
+                self.error("unterminated where clause")
+            self.pos += 1
+
+    def parse_struct_decl(self) -> A.StructDecl:
+        self.expect("struct")
+        name = self.expect("IDENT").text
+        self._skip_generic_params()
+        self._skip_where()
+        self.expect("{")
+        fields = []
+        while not self.at("}"):
+            if self.at("EOF"):
+                self.error("unterminated struct declaration")
+            fields.append(self.expect("IDENT").text)
+            self.expect(":")
+            self.parse_type()
+            self.eat(",")
+        self.expect("}")
+        return A.StructDecl(name, fields)
+
+    def parse_enum_decl(self) -> A.EnumDecl:
+        self.expect("enum")
+        name = self.expect("IDENT").text
+        self._skip_generic_params()
+        self._skip_where()
+        self.expect("{")
+        variants = []
+        while not self.at("}"):
+            if self.at("EOF"):
+                self.error("unterminated enum declaration")
+            self.expect(".")
+            vname = self.expect("IDENT").text
+            arity, sfields = 0, None
+            if self.eat("("):
+                arity = 0
+                if not self.at(")"):
+                    while True:
+                        self.parse_type(); arity += 1
+                        if not self.eat(","):
+                            break
+                self.expect(")")
+            elif self.at("{"):
+                self.pos += 1
+                sfields = []
+                while not self.at("}"):
+                    if self.at("EOF"):
+                        self.error("unterminated enum struct variant")
+                    sfields.append(self.expect("IDENT").text)
+                    self.expect(":")
+                    self.parse_type()
+                    self.eat(",")
+                self.expect("}")
+                arity = None
+            variants.append(A.EnumVariant(vname, arity, sfields))
+            self.eat(",")
+        self.expect("}")
+        return A.EnumDecl(name, variants)
 
     def parse_fn(self) -> A.FnDecl:
         self.expect("fn")
         name = self.expect("IDENT").text
+        self._skip_generic_params()
         self.expect("(")
-        params = []
+        params, muts = [], []
         if not self.at(")"):
             while True:
-                self.eat("mut")  # `mut x: T` params: parsed, mutability dropped
+                muts.append(self.eat("mut"))  # `mut x: T`: binding mutability
                 params.append(self.expect("IDENT").text)
                 if self.eat(":"): self.parse_type()
                 if not self.eat(","): break
@@ -72,14 +174,34 @@ class Parser:
                 if self.at("EOF"): self.error("unterminated effect set")
                 self.pos += 1
             self.expect("}")
-        return A.FnDecl(name, params, self.parse_block())
+        self._skip_where()
+        return A.FnDecl(name, params, self.parse_block(), muts)
 
     def parse_type(self):
         """Skip one type: IDENT [<type,...> | [type,...]] | '(' [type,...] ')' | IDENT '.' IDENT ..."""
-        if self.eat("("):
+        if self.at("fn"):  # fn-type: `fn(T, ...) -> T !{...}` (types dropped)
+            self.pos += 1
+            self.expect("(")
             if not self.at(")"):
                 while True:
                     self.parse_type()
+                    if not self.eat(","): break
+            self.expect(")")
+            if self.eat("->"):
+                self.parse_type()
+            if self.eat("!"):
+                self.expect("{")
+                while not self.at("}"):
+                    if self.at("EOF"):
+                        self.error("unterminated effect set")
+                    self.pos += 1
+                self.expect("}")
+            return
+        if self.eat("("):
+            if not self.at(")"):
+                while True:
+                    # _parse_type_arg also takes consts: shapes `(2, 3)`.
+                    self._parse_type_arg()
                     if not self.eat(","): break
             self.expect(")"); return
         if self.eat("&"):
@@ -139,26 +261,45 @@ class Parser:
         if self.eat("if"):
             return self._parse_if_tail()
         if self.eat("while"):
-            cond = self.parse_expr()
+            cond = self._parse_condition()
             return A.While(cond, self.parse_block())
+        if self.eat("for"):
+            mutable = self.eat("mut")
+            pat = self.parse_pattern()
+            self.expect("in")
+            iterable = self._parse_condition()
+            return A.For(pat, iterable, self.parse_block(), mutable)
         if self.eat("break"): self.eat(";"); return A.Break()
         if self.eat("continue"): self.eat(";"); return A.Continue()
+        if self.eat("fail"):
+            value = self.parse_expr(); self.eat(";")
+            return A.Fail(value)
+        if self.at("{"):
+            return self.parse_block()  # bare block statement
         if self.eat("defer"):
             if self.at("{"):
                 node = A.Defer(self.parse_block()); self.eat(";"); return node
             value = self.parse_expr(); self.eat(";")
             return A.Defer(value)
-        if self.at("IDENT") and self.peek(1).kind == "=":
-            name = self.expect("IDENT").text; self.expect("=")
-            value = self.parse_expr(); self.eat(";")
-            return A.Assign(name, value)
-        # expression statement (or tail expression without ';')
+        # Assignment to a place (`x =`, `p.f =`, `a[i] =`) or an expression
+        # statement (or tail expression without ';'). The target parses as
+        # an ordinary expression; a following single `=` (not `==`) makes
+        # it an assignment. Compound ops (`+=` ...) are not parsed.
         expr = self.parse_expr()
+        if self.eat("="):
+            value = self.parse_expr(); self.eat(";")
+            if isinstance(expr, A.Var):
+                return A.Assign(expr.name, value)
+            if isinstance(expr, A.Field):
+                return A.FieldAssign(expr.obj, expr.name, value)
+            if isinstance(expr, A.Index):
+                return A.IndexAssign(expr.obj, expr.indices, value)
+            self.error("invalid assignment target (need a name, field, or index place)")
         self.eat(";")
         return A.ExprStmt(expr)
 
     def _parse_if_tail(self) -> A.If:
-        cond = self.parse_expr()
+        cond = self._parse_condition()
         then = self.parse_block()
         els = None
         if self.eat("else"):
@@ -170,7 +311,22 @@ class Parser:
         return node.cond, node.then_body, node.else_body
 
     # -- expressions (precedence climbing; all left-assoc, eval order = parse order) --
-    def parse_expr(self): return self._binary(0)
+    def parse_expr(self):
+        # Range level (GRAMMAR.md §5, loosest): `logic-or [(".." | "..=")
+        # [logic-or]]`, non-associative -- a second range operator is left
+        # for the caller to reject. An absent right side stays None.
+        left = self._binary(0)
+        if self.at("..") or self.at("..="):
+            inclusive = self.at("..=")
+            self.pos += 1
+            right = self._binary(0) if self._starts_expr() else None
+            return A.Range(left, right, inclusive)
+        return left
+
+    def _starts_expr(self):
+        return self.peek().kind in (
+            "INT", "STRING", "IDENT", "(", "[", "-", "!", ".",
+            "scope", "shield", "spawn", "select", "match")
 
     # GRAMMAR.md §5 precedence, loosest first. Bitwise `| ^ &` sit between
     # comparison and shift in the grammar but are outside this subset, so
@@ -214,34 +370,134 @@ class Parser:
         self.expect(")")
         return args
 
+    # -- generic type-argument capture (for indexed builtins) --
+    # A capture is an int (const arg), None-ish ("&", inner), ("tuple", [...])
+    # for a shape, or (name, [args]) for a named type. Mostly dropped by the
+    # interpreter; `reshape_checked[Target]` mines it for the target length.
+    def _capture_type_args(self):
+        """At '<' or '[': consume one bracketed type-arg list, return captures."""
+        angle = self.at("<")
+        self.pos += 1
+        args = []
+        if angle:
+            if self._at_gt():
+                self._expect_gt(); return args
+        elif self.at("]"):
+            self.pos += 1; return args
+        while True:
+            args.append(self._capture_type_arg())
+            if not self.eat(","):
+                break
+            if self.at("]") or (angle and self._at_gt()):
+                break  # trailing comma
+        if angle:
+            self._expect_gt()
+        else:
+            self.expect("]")
+        return args
+
+    def _capture_type_arg(self):
+        t = self.peek()
+        if t.kind == "INT":
+            self.pos += 1; return t.value
+        if t.kind == "-" and self.peek(1).kind == "INT":
+            v = self.peek(1).value; self.pos += 2; return -v
+        if self.eat("("):
+            items = []
+            if not self.at(")"):
+                while True:
+                    items.append(self._capture_type_arg())
+                    if not self.eat(","):
+                        break
+            self.expect(")")
+            return ("tuple", items)
+        if self.eat("&"):
+            self.eat("mut")
+            return ("&", self._capture_type_arg())
+        if self.at("fn"):
+            self.pos += 1
+            if self.at("("):
+                depth = 0
+                while not self.at("EOF"):
+                    if self.eat("("):
+                        depth += 1
+                    elif self.eat(")"):
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    else:
+                        self.pos += 1
+            return ("fn", [])
+        if self.at("."):  # enum index term `.Ctor`
+            self.pos += 1
+            return ("." + self.expect("IDENT").text, [])
+        if self.at("IDENT"):
+            name = self.expect("IDENT").text
+            while self.eat("::"):
+                name += "." + self.expect("IDENT").text
+            nested = self._capture_type_args() if self.at("<") or self.at("[") else []
+            return (name, nested)
+        self.error(f"expected a type argument, got {t.kind!r}")
+
     def _postfix_tail(self, expr):
         while True:
             if self.at("("):
                 expr = A.Call(expr, self._parse_call_args())
                 continue
-            # chan<T>(...) / legacy chan[T](...): generic args parsed & dropped.
-            # Only for the literal name `chan`, so `<` stays a comparison elsewhere.
-            if isinstance(expr, A.Var) and expr.name == "chan" and self.at("<"):
+            # Generic call `name<T>(...)` / `name[T](...)` (Vec<i64>(...),
+            # reshape_checked[Array[i64, 3]](...), legacy chan[T](...)):
+            # speculative -- roll back unless `(` follows the closing
+            # bracket, so `<` comparisons and `[` indexing keep working.
+            if isinstance(expr, A.Var) and (self.at("<") or self.at("[")):
+                snapshot, save = self.toks[:], self.pos
+                try:
+                    targs = self._capture_type_args()
+                except ParseError:
+                    targs = None
+                if targs is not None and self.at("("):
+                    expr = A.Call(expr, self._parse_call_args(), targs)
+                    continue
+                self.toks, self.pos = snapshot, save
+            if self.at("["):
                 self.pos += 1
-                if not self._at_gt():
-                    while True:
-                        self._parse_type_arg()
-                        if not self.eat(","): break
-                self._expect_gt(); continue
-            if isinstance(expr, A.Var) and expr.name == "chan" and self.at("["):
-                self.pos += 1
-                if not self.at("]"):
-                    while True:
-                        self._parse_type_arg()
-                        if not self.eat(","): break
-                self.expect("]"); continue
+                if self.at("..") or self.at("..="):
+                    self.error("slice ranges are unsupported in the oracle subset")
+                indices = []
+                while True:
+                    ht = self.peek()
+                    ix = self.parse_expr()
+                    if isinstance(ix, A.Range):
+                        raise ParseError(
+                            "slice ranges are unsupported in the oracle subset",
+                            ht.line, ht.col)
+                    indices.append(ix)
+                    if not self.eat(","):
+                        break
+                    if self.at("]"):
+                        break
+                self.expect("]")
+                expr = A.Index(expr, indices)
+                continue
             if self.at("."):
                 self.pos += 1
                 name = self.expect("IDENT").text
+                targs = []
+                if self.at("<"):  # generic method `x.m<T>(...)`: args dropped
+                    snapshot, save = self.toks[:], self.pos
+                    try:
+                        targs = self._capture_type_args()
+                    except ParseError:
+                        targs = []
+                    if not self.at("("):
+                        self.toks, self.pos = snapshot, save
+                        targs = []
                 if self.at("("):
-                    expr = A.MethodCall(expr, name, self._parse_call_args())
+                    expr = A.MethodCall(expr, name, self._parse_call_args(), targs)
                 else:
                     expr = A.Field(expr, name)
+                continue
+            if self.eat("?"):
+                expr = A.Try(expr)
                 continue
             break
         return expr
@@ -262,25 +518,266 @@ class Parser:
         self.expect("}")
         return A.Select(arms)
 
+    def _parse_struct_inits(self):
+        """At '{': consume `{ field [: expr] {, ...} }` (bare field = shorthand)."""
+        self.expect("{")
+        inits = []
+        while not self.at("}"):
+            if self.at("EOF"):
+                self.error("unterminated struct literal")
+            fname = self.expect("IDENT").text
+            inits.append((fname, self.parse_expr() if self.eat(":") else A.Var(fname)))
+            if not self.eat(","):
+                break
+        self.expect("}")
+        return inits
+
+    def _parse_condition(self):
+        prev = self._cond_first
+        self._cond_first = True
+        try:
+            return self.parse_expr()
+        finally:
+            self._cond_first = prev
+
+    def _parse_match(self) -> A.Match:
+        scrutinee = self._parse_condition()
+        self.expect("{")
+        arms = []
+        while not self.at("}"):
+            if self.at("EOF"):
+                self.error("unterminated match")
+            pat = self.parse_pattern()
+            alternatives = pat.alternatives if isinstance(pat, A.OrPat) else [pat]
+            guard = self.parse_expr() if self.eat("when") else None
+            self.expect("=>")
+            if self.eat("fail"):
+                result = A.Fail(self.parse_expr())
+            elif self.at("{"):
+                result = self.parse_block()
+            else:
+                result = self.parse_expr()
+            self.eat(",")  # arm terminator (leniently optional, like `;`)
+            arms.append(A.MatchArm(alternatives, guard, result))
+        self.expect("}")
+        return A.Match(scrutinee, arms)
+
+    def parse_pattern(self):
+        """Pattern alternatives `p1 | p2 | ...` (GRAMMAR.md section 5.1)."""
+        first = self._parse_single_pattern()
+        if not self.at("|"):
+            return first
+        alternatives = [first]
+        while self.eat("|"):
+            alternatives.append(self._parse_single_pattern())
+        return A.OrPat(alternatives)
+
+    def _parse_single_pattern(self):
+        mode = None
+        if self.eat("&"):
+            mode = "&"
+        elif self.at("IDENT") and self.peek().text in ("move", "inout"):
+            mode = self.peek().text; self.pos += 1
+        core = self._pattern_core()
+        if self.eat("@"):
+            if not isinstance(core, A.BindPat):
+                self.error("'@' needs a plain binding name on its left")
+            core = A.AtPat(core.name, self._parse_single_pattern())
+        return A.ModePat(mode, core) if mode else core
+
+    def _pattern_core(self):
+        if self.eat("."):
+            variant = self.expect("IDENT").text
+            if self.eat("("):
+                subs = []
+                if not self.at(")"):
+                    while True:
+                        subs.append(self.parse_pattern())
+                        if not self.eat(","):
+                            break
+                        if self.at(")"):
+                            break
+                self.expect(")")
+                return A.CtorPat(variant, subs, None)
+            if self.at("{"):
+                fields, rest = self._parse_struct_pattern_fields()
+                return A.CtorPat(variant, None, fields, rest)
+            return A.CtorPat(variant, None, None)
+        t = self.peek()
+        if t.kind == "INT":
+            self.pos += 1
+            return A.LitPat(self._int_value(t))
+        if t.kind == "STRING":
+            if type(t.value) is not str:
+                self.error("string interpolation is not allowed in a pattern")
+            self.pos += 1; return A.LitPat(t.value)
+        if t.kind == "-" and self.peek(1).kind == "INT":
+            tok = self.peek(1); self.pos += 2
+            if tok.value == 2**63:
+                return A.LitPat(I64_MIN)
+            if tok.value > 2**63:
+                raise ParseError(f"integer literal {tok.text!r} overflows i64",
+                                 tok.line, tok.col)
+            return A.LitPat(-tok.value)
+        if self.eat("("):
+            if self.eat(")"):
+                return A.LitPat(None)
+            subs = [self.parse_pattern()]
+            while self.eat(","):
+                if self.at(")"):
+                    break
+                subs.append(self.parse_pattern())
+            self.expect(")")
+            return subs[0] if len(subs) == 1 else A.TuplePat(subs)
+        if t.kind == "IDENT":
+            self.pos += 1
+            if t.text == "true": return A.LitPat(True)
+            if t.text == "false": return A.LitPat(False)
+            if t.text == "_": return A.WildcardPat()
+            if self.at("{"):
+                fields, rest = self._parse_struct_pattern_fields()
+                return A.StructPat(t.text, fields, rest)
+            if self.at("<") and t.text in self._struct_names:
+                snapshot, save = self.toks[:], self.pos
+                try:
+                    self._capture_type_args()
+                except ParseError:
+                    self.toks, self.pos = snapshot, save
+                else:
+                    if self.at("{"):
+                        fields, rest = self._parse_struct_pattern_fields()
+                        return A.StructPat(t.text, fields, rest)
+                    self.toks, self.pos = snapshot, save
+            return A.BindPat(t.text)
+        self.error(f"expected a pattern, got {t.kind!r}")
+
+    def _parse_struct_pattern_fields(self):
+        """At '{': consume `{ [field [: pattern] {, ...}] [..] }`."""
+        self.expect("{")
+        fields, rest = [], False
+        while not self.at("}"):
+            if self.at("EOF"):
+                self.error("unterminated struct pattern")
+            if self.eat(".."):
+                rest = True
+                self.eat(",")
+                continue
+            fname = self.expect("IDENT").text
+            if self.eat(":"):
+                pat = self.parse_pattern()
+            else:
+                pat = A.WildcardPat() if fname == "_" else A.BindPat(fname)
+            fields.append((fname, pat))
+            if not self.eat(","):
+                break
+        self.expect("}")
+        return fields, rest
+
     def _primary(self):
+        cond_first = self._cond_first
+        self._cond_first = False
         if self.eat("scope"): return A.Scope(self.parse_block())
         if self.eat("shield"): return A.Shield(self.parse_block())
         if self.eat("spawn"): return A.Spawn(self.parse_block())
         if self.eat("select"): return self._parse_select()
+        if self.eat("match"): return self._parse_match()
         t = self.peek()
         if t.kind == "INT":
             self.pos += 1
             return A.IntLit(self._int_value(t))
         if t.kind == "STRING":
-            self.pos += 1; return A.StrLit(t.value)
+            self.pos += 1; return self._string_node(t)
+        if self.at("."):
+            self.pos += 1
+            variant = self.expect("IDENT").text
+            if self.at("("):
+                return A.CtorExpr(variant, self._parse_call_args(), None)
+            if self.at("{"):
+                return A.CtorExpr(variant, None, self._parse_struct_inits())
+            return A.CtorExpr(variant, None, None)
+        if self.at("["):
+            self.pos += 1
+            items = []
+            if not self.at("]"):
+                while True:
+                    items.append(self.parse_expr())
+                    if not self.eat(","):
+                        break
+                    if self.at("]"):
+                        break
+            self.expect("]")
+            return A.ListLit(items)
         if t.kind == "IDENT":
             self.pos += 1
             if t.text == "true": return A.BoolLit(True)
             if t.text == "false": return A.BoolLit(False)
+            # Declared structs anywhere in the file, plus any capitalised
+            # name (unknown types then trap dynamically as unbound structs,
+            # instead of misparsing as Var + block). Lowercase names stay
+            # Vars so `if ready { .. }` conditions keep parsing.
+            if not cond_first and (t.text in self._struct_names or t.text[:1].isupper()):
+                if self.at("{"):
+                    return A.StructLit(t.text, self._parse_struct_inits())
+                if self.at("<"):
+                    snapshot, save = self.toks[:], self.pos
+                    try:
+                        self._capture_type_args()
+                    except ParseError:
+                        self.toks, self.pos = snapshot, save
+                    else:
+                        if self.at("{"):
+                            return A.StructLit(t.text, self._parse_struct_inits())
+                        self.toks, self.pos = snapshot, save
             return A.Var(t.text)
         if self.eat("("):
-            inner = self.parse_expr(); self.expect(")"); return inner
+            if self.eat(")"):
+                return A.UnitLit()
+            first = self.parse_expr()
+            if self.eat(","):
+                items = [first]
+                while not self.at(")"):
+                    items.append(self.parse_expr())
+                    if not self.eat(","):
+                        break
+                self.expect(")")
+                return A.TupleLit(items)
+            self.expect(")")
+            return first
         self.error(f"expected expression, got {t.kind!r}")
+
+    def _string_node(self, tok):
+        """STRING token -> StrLit, or InterpStr when the lexer recorded
+        hole parts (each hole's raw source is sub-parsed as an expr)."""
+        v = tok.value
+        if type(v) is str:
+            return A.StrLit(v)
+        parts = []
+        for seg in v:
+            if type(seg) is str:
+                parts.append(A.StrLit(seg))
+            else:
+                parts.append(self._parse_hole(seg[1], tok))
+        return A.InterpStr(parts)
+
+    def _parse_hole(self, src: str, tok):
+        try:
+            sub = Parser(src)
+        except ParseError as e:
+            raise ParseError(f"bad interpolation hole {{{src}}}: {e.message}",
+                             tok.line, tok.col)
+        sub._struct_names = set(self._struct_names) | sub._struct_names
+        try:
+            expr = sub.parse_expr()
+        except ParseError as e:
+            raise ParseError(f"bad interpolation hole {{{src}}}: {e.message}",
+                             tok.line, tok.col)
+        if not sub.at("EOF"):
+            t = sub.peek()
+            raise ParseError(
+                f"bad interpolation hole {{{src}}}: unexpected {t.kind!r} "
+                "(format specifiers are not supported)",
+                tok.line, tok.col)
+        return expr
 
     @staticmethod
     def _int_value(tok) -> int:

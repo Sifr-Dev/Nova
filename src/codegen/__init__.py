@@ -38,5 +38,7 @@ __all__ = [
     "compile_program",
     "compile_source",
     "default_output_path",
+    "fold_expr",
     "lower_source",
+    "wrap_i64",
 ]

@@ -1,11 +1,14 @@
 //! S0 seed compiler (pre-freeze, narrowed subset).
 //!
 //! Rust std-only compiler for a deliberately small subset of Nova:
-//! `i64`/`Bool` functions, `if`/`else`, `while`/`break`/`continue`,
-//! `return`, `let`/`let mut`, assignment (incl. compound), calls and
-//! recursion, checked arithmetic, and `print` of an `i64`, a `Bool`,
-//! or a string literal. Output is a direct strict-profile x86-64
-//! Linux ELF (layout ported from `tools/elf_emitter.py`).
+//! `i64`/`Bool`/`str`/`Array[...]`/struct functions and records,
+//! `if`/`else`, `while`/`break`/`continue`, `return`,
+//! `let`/`let mut`, assignment (incl. compound, field and index
+//! places), calls and recursion, checked arithmetic, `print` of an
+//! `i64`, a `Bool`, or a `str`, and the `len`/`bump_alloc`/
+//! `read_file`/`write_file` intrinsics over a 256 KiB `mmap` bump
+//! arena. Output is a direct strict-profile x86-64 Linux ELF
+//! (layout ported from `tools/elf_emitter.py`).
 //!
 //! This is NOT the full frozen subset F0 of `spec/BOOTSTRAP.md` SS3:
 //! everything outside the subset above is rejected fail-closed.

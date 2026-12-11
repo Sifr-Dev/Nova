@@ -18,6 +18,16 @@ What is being measured (read this before quoting any number)
   (honest)" in ../README.md).  No result here is a claim about
   the performance of the Nova language or of a future Nova
   compiler; it measures this one naive subset codegen today.
+* "Nova codegen -O1" is the same compiler with ``opt_level=1``
+  (``codegen.compile_source(src, opt_level=1)``): constant folding
+  of literal expressions plus binary-op peepholes (immediate RHS
+  for ``+``/``-``/comparisons, simple RHS loaded straight into RCX
+  instead of the ``push``/``pop`` spill; see
+  ``src/codegen/OPTIMIZATIONS.md``).  It is still stack-slot based
+  with no register allocation, inlining, or loop transforms, and
+  the checked-arithmetic traps are preserved.  -O0 and -O1 Nova
+  binaries are timed interleaved with Rust in the same run, so
+  the -O1 vs -O0 comparison needs no cross-run caveat.
 * "Rust" is an equivalent Rust program compiled with
   ``rustc -C opt-level=2`` (the ``-O2`` class), a dynamically
   linked PIE executable.  Rust is an optimising-compiler
@@ -49,8 +59,10 @@ warmups; a mismatch aborts the script):
     startup contribution is inspectable.  Rust pins each call
     with ``std::hint::black_box`` so the optimiser cannot
     constant-fold fib(22) or hoist a loop-invariant call out
-    of the batch loop; the Nova side needs no such pin because
-    it has no optimiser (and no such folding).
+    of the batch loop; the Nova side needs no such pin: -O0 has
+    no optimiser at all, and -O1 folds only literal arithmetic
+    (never calls), so it cannot fold ``fib(22)`` /
+    ``loopsum(50000)`` or hoist them either.
   * Single-shot (SECONDARY rows): the literal one-workload
     program (``print(fib(22))`` / one 1..50000 loop, one
     ``print``), timed per invocation.  At these sizes raw
@@ -62,9 +74,10 @@ warmups; a mismatch aborts the script):
     mostly compare startup profiles, NOT compute speed, and
     must not be quoted as compute ratios.
 
-Samples for the two binaries of a workload are interleaved
-(Nova first on even rounds, Rust first on odd rounds) so slow
-machine drift does not systematically favour one side.
+Samples for the binaries of a workload are interleaved
+(the start position rotates each round through Nova -O0,
+Nova -O1, Rust) so slow machine drift does not systematically
+favour one side.
 
 Other caveats that affect interpretation:
   * At opt-level 2 the Rust compiler may inline, vectorise or
@@ -179,11 +192,15 @@ fn main() {{
 }}
 """
 
+# Note: the batch loopsum condition is parenthesised purely as a
+# parser workaround (the checker parser's type-argument lookahead
+# currently misparses an unparenthesised `while i <= n`); the AST
+# and semantics are identical to the unparenthesised spelling.
 NOVA_LOOP_BATCH_SRC = f"""\
 fn loopsum(n: i64) -> i64 {{
     let mut s: i64 = 0;
     let mut i: i64 = 1;
-    while i <= n {{
+    while (i <= n) {{
         s = s + i;
         i = i + 1;
     }}
@@ -302,11 +319,12 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def build_nova_binary(name: str, source: str, td: Path) -> dict:
+def build_nova_binary(name: str, source: str, td: Path,
+                      opt_level: int = 0) -> dict:
     """Compile `source` via src/codegen twice (determinism check),
     write+chmod the ELF, verify the strict ELF profile."""
-    data = compile_source(source)
-    data2 = compile_source(source)
+    data = compile_source(source, opt_level=opt_level)
+    data2 = compile_source(source, opt_level=opt_level)
     if data != data2:
         raise AssertionError(f"nova {name}: codegen output not deterministic")
     path = td / name
@@ -375,17 +393,20 @@ def run_once(argv: list[str], expected_stdout: bytes, label: str) -> int:
 def time_pair(jobs: dict, samples: int, warmup: int) -> dict:
     """jobs: label -> (argv, expected_stdout). Returns label ->
     raw wall samples (ns, sample order). Warmups are verified
-    but excluded; sampling interleaves the two jobs."""
+    but excluded; sampling interleaves the jobs by rotating the
+    start position each round (with two jobs this is the original
+    Nova-first/Rust-first alternation)."""
     labels = list(jobs)
-    if len(labels) != 2:
-        raise ValueError("time_pair expects exactly two jobs")
+    if len(labels) < 2:
+        raise ValueError("time_pair expects at least two jobs")
     for _ in range(warmup):
         for label in labels:
             argv, expected = jobs[label]
             run_once(argv, expected, label)
     wall: dict[str, list[int]] = {label: [] for label in labels}
     for i in range(samples):
-        order = labels if i % 2 == 0 else list(reversed(labels))
+        offset = i % len(labels)
+        order = labels[offset:] + labels[:offset]
         for label in order:
             argv, expected = jobs[label]
             wall[label].append(run_once(argv, expected, label))
@@ -440,7 +461,7 @@ def machine_info(rust_info: dict) -> dict:
 CAVEATS = """\
 ## Caveats -- read before quoting any number
 
-- **"Nova codegen" is a naive subset code generator**
+- **"Nova codegen" (-O0 rows) is a naive subset code generator**
   (`src/codegen`, general `MachineProgram` path), not a production
   Nova compiler and not the S0 seed compiler (see "Status (honest)"
   in `../README.md`). It emits real x86-64 machine code as a direct
@@ -452,6 +473,13 @@ CAVEATS = """\
   optimising compiler; the gap measures current codegen maturity,
   not Nova language performance. No claim of the form "Nova is
   faster/slower than Rust" in general is supported by this file.
+- **"Nova codegen -O1" rows** are the same compiler at
+  `opt_level=1`: literal constant folding plus binary-op peepholes
+  (immediate/simple RHS without the `push`/`pop` spill, overflow
+  trap checks preserved; see `../src/codegen/OPTIMIZATIONS.md`).
+  Still no register allocation, inlining, loop transforms, or
+  closed-form strength reduction, so the -O1 vs Rust gap remains
+  a maturity comparison, not a language property.
 - The codegen accepts only an i64 subset (functions of <= 6 i64
   params, `let`/`assign`/`while`/`break`/`continue`/`return`,
   i64 arithmetic/comparisons/`&&`/`||`, direct calls, recursion).
@@ -467,7 +495,8 @@ CAVEATS = """\
   amortised over the reps; raw wall samples are in the appendix.
   Rust uses `black_box` per call so `-O2` cannot constant-fold
   fib(22) or hoist loop-invariant calls out of the batch; the
-  Nova side has no optimiser that could do so.
+  Nova side needs no pin (-O0 has no optimiser; -O1 folds only
+  literal arithmetic, never calls).
 - **Single-shot rows are startup-dominated.** One fib(22) or one
   50k loop is tens to low-hundreds of microseconds of compute vs hundreds of
   microseconds of fork/exec + loader + Python-harness overhead,
@@ -482,7 +511,7 @@ CAVEATS = """\
   instruction stream need not be a literal scalar loop.
 - Timings are single-machine, single-run microbenchmarks: no CPU
   pinning, no governor/frequency control, no isolation from
-  other load (samples are interleaved between the two binaries
+  other load (samples are interleaved between the binaries
   to blunt drift). Treat small differences as noise. Ratios in
   prose are descriptive ratios of the medians in the table on
   this machine only.
@@ -581,9 +610,9 @@ def render_results(data: dict) -> str:
                  "appendix, so the amortised startup share is inspectable.")
     lines.append("- Single-shot: one invocation = one workload + one print; "
                  "see Caveats (startup-dominated).")
-    lines.append("- The two binaries of a workload are interleaved round by "
-                 "round (order alternates each round); warmups (verified, "
-                 "untimed) run before sampling.")
+    lines.append("- The binaries of a workload are interleaved round by "
+                 "round (start position rotates each round); warmups "
+                 "(verified, untimed) run before sampling.")
     lines.append("- Percentiles: nearest-rank (sorted ascending; rank "
                  "`ceil(p/100 * n)`, 1-based; no interpolation).")
     lines.append("")
@@ -593,18 +622,26 @@ def render_results(data: dict) -> str:
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     for wl in ("fib22", "loopsum50k"):
         b = data["batch"][wl]
-        lines.append(fmt_table_row(f"{wl} x{b['reps']} - Nova codegen (naive ELF, per-workload)",
+        lines.append(fmt_table_row(f"{wl} x{b['reps']} - Nova codegen -O0 (naive ELF, per-workload)",
                                    b["nova_perrep"]))
+        lines.append(fmt_table_row(f"{wl} x{b['reps']} - Nova codegen -O1 (fold+peephole, per-workload)",
+                                   b["nova_o1_perrep"]))
         lines.append(fmt_table_row(f"{wl} x{b['reps']} - Rust -O2 (per-workload, batch-averaged)",
                                    b["rust_perrep"]))
     lines.append("")
     for wl in ("fib22", "loopsum50k"):
         b = data["batch"][wl]
         ratio = b["nova_perrep"]["p50_ns"] / b["rust_perrep"]["p50_ns"]
-        lines.append(f"- {wl} batched: Nova codegen p50 was {ratio:.2f}x the Rust -O2 "
+        lines.append(f"- {wl} batched: Nova codegen -O0 p50 was {ratio:.2f}x the Rust -O2 "
                      "p50 per workload on this machine (descriptive median ratio "
                      "for this naive unoptimised codegen vs `rustc -O2`; not a "
                      "statement about the Nova language or any future compiler).")
+        o1_ratio = b["nova_o1_perrep"]["p50_ns"] / b["rust_perrep"]["p50_ns"]
+        o1_gain = b["nova_perrep"]["p50_ns"] / b["nova_o1_perrep"]["p50_ns"]
+        lines.append(f"- {wl} batched: Nova codegen -O1 p50 was {o1_ratio:.2f}x the Rust -O2 "
+                     f"p50 per workload and {o1_gain:.2f}x faster (p50 ratio) than its "
+                     "own -O0 in the same interleaved run (descriptive medians on "
+                     "this machine; -O1 is constant folding + spill peepholes only).")
     lines.append("")
     lines.append("Batched invocation wall (for startup inspection; = per-workload x reps):")
     lines.append("")
@@ -612,7 +649,8 @@ def render_results(data: dict) -> str:
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     for wl in ("fib22", "loopsum50k"):
         b = data["batch"][wl]
-        lines.append(fmt_table_row(f"{wl} batch wall - Nova codegen", b["nova_wall"]))
+        lines.append(fmt_table_row(f"{wl} batch wall - Nova codegen -O0", b["nova_wall"]))
+        lines.append(fmt_table_row(f"{wl} batch wall - Nova codegen -O1", b["nova_o1_wall"]))
         lines.append(fmt_table_row(f"{wl} batch wall - Rust -O2", b["rust_wall"]))
     lines.append("")
     lines.append("## Results -- single-shot wall (secondary, startup-dominated)")
@@ -621,7 +659,8 @@ def render_results(data: dict) -> str:
     lines.append("|---|---:|---:|---:|---:|---:|---:|")
     for wl in ("fib22", "loopsum50k"):
         s = data["single"][wl]
-        lines.append(fmt_table_row(f"{wl} single-shot - Nova codegen ELF", s["nova"]))
+        lines.append(fmt_table_row(f"{wl} single-shot - Nova codegen -O0 ELF", s["nova"]))
+        lines.append(fmt_table_row(f"{wl} single-shot - Nova codegen -O1 ELF", s["nova_o1"]))
         lines.append(fmt_table_row(f"{wl} single-shot - Rust -O2", s["rust"]))
     lines.append("")
     lines.append("- Read the Caveats: these rows are dominated by fork/exec + "
@@ -650,17 +689,22 @@ def render_results(data: dict) -> str:
 
     for wl in ("fib22", "loopsum50k"):
         b = data["batch"][wl]
-        raw_block(f"{wl} batch - Nova codegen wall",
+        raw_block(f"{wl} batch - Nova codegen -O0 wall",
                   b["nova_wall"]["samples_ns"], f"reps_per_invocation={b['reps']}")
-        raw_block(f"{wl} batch - Nova codegen per-workload (wall/reps)",
+        raw_block(f"{wl} batch - Nova codegen -O0 per-workload (wall/reps)",
                   b["nova_perrep"]["samples_ns"])
+        raw_block(f"{wl} batch - Nova codegen -O1 wall",
+                  b["nova_o1_wall"]["samples_ns"], f"reps_per_invocation={b['reps']}")
+        raw_block(f"{wl} batch - Nova codegen -O1 per-workload (wall/reps)",
+                  b["nova_o1_perrep"]["samples_ns"])
         raw_block(f"{wl} batch - Rust -O2 wall",
                   b["rust_wall"]["samples_ns"], f"reps_per_invocation={b['reps']}")
         raw_block(f"{wl} batch - Rust -O2 per-workload (wall/reps)",
                   b["rust_perrep"]["samples_ns"])
     for wl in ("fib22", "loopsum50k"):
         s = data["single"][wl]
-        raw_block(f"{wl} single-shot - Nova codegen wall", s["nova"]["samples_ns"])
+        raw_block(f"{wl} single-shot - Nova codegen -O0 wall", s["nova"]["samples_ns"])
+        raw_block(f"{wl} single-shot - Nova codegen -O1 wall", s["nova_o1"]["samples_ns"])
         raw_block(f"{wl} single-shot - Rust -O2 wall", s["rust"]["samples_ns"])
 
     lines.append("## Reproduce")
@@ -705,6 +749,10 @@ def main(argv: list[str] | None = None) -> int:
             "loopsum50k": build_nova_binary("nova_loopsum50k", NOVA_LOOP_SRC, tmp),
             "fib22_batch": build_nova_binary("nova_fib22_batch", NOVA_FIB_BATCH_SRC, tmp),
             "loopsum50k_batch": build_nova_binary("nova_loopsum50k_batch", NOVA_LOOP_BATCH_SRC, tmp),
+            "fib22_o1": build_nova_binary("nova_fib22_o1", NOVA_FIB_SRC, tmp, opt_level=1),
+            "loopsum50k_o1": build_nova_binary("nova_loopsum50k_o1", NOVA_LOOP_SRC, tmp, opt_level=1),
+            "fib22_batch_o1": build_nova_binary("nova_fib22_batch_o1", NOVA_FIB_BATCH_SRC, tmp, opt_level=1),
+            "loopsum50k_batch_o1": build_nova_binary("nova_loopsum50k_batch_o1", NOVA_LOOP_BATCH_SRC, tmp, opt_level=1),
         }
         rust_info = build_rust_binary(tmp)
         rust_bin = str(rust_info["path"])
@@ -720,6 +768,8 @@ def main(argv: list[str] | None = None) -> int:
             jobs = {
                 "nova": ([str(nova_info[nova_key]["path"])],
                          f"{expected}\n".encode()),
+                "nova_o1": ([str(nova_info[nova_key + "_o1"]["path"])],
+                            f"{expected}\n".encode()),
                 "rust": ([rust_bin, mode], f"{expected}\n".encode()),
             }
             wall = time_pair(jobs, args.samples, args.warmup)
@@ -727,6 +777,8 @@ def main(argv: list[str] | None = None) -> int:
                 "reps": reps,
                 "nova_wall": summarize(wall["nova"]),
                 "nova_perrep": summarize([w / reps for w in wall["nova"]]),
+                "nova_o1_wall": summarize(wall["nova_o1"]),
+                "nova_o1_perrep": summarize([w / reps for w in wall["nova_o1"]]),
                 "rust_wall": summarize(wall["rust"]),
                 "rust_perrep": summarize([w / reps for w in wall["rust"]]),
             }
@@ -739,11 +791,14 @@ def main(argv: list[str] | None = None) -> int:
             jobs = {
                 "nova": ([str(nova_info[nova_key]["path"])],
                          f"{expected}\n".encode()),
+                "nova_o1": ([str(nova_info[nova_key + "_o1"]["path"])],
+                            f"{expected}\n".encode()),
                 "rust": ([rust_bin, mode], f"{expected}\n".encode()),
             }
             wall = time_pair(jobs, args.samples, args.warmup)
             single[wl] = {
                 "nova": summarize(wall["nova"]),
+                "nova_o1": summarize(wall["nova_o1"]),
                 "rust": summarize(wall["rust"]),
             }
 
@@ -761,7 +816,8 @@ def main(argv: list[str] | None = None) -> int:
     }
     results_md = render_results(data)
 
-    print("Nova codegen (naive src/codegen ELF, NO optimisation) vs Rust -O2 "
+    print("Nova codegen (naive src/codegen ELF; -O0 = no optimisation, "
+          "-O1 = literal folding + spill peepholes) vs Rust -O2 "
           "(rustc -C opt-level=2). Batched per-workload rows are primary; "
           "single-shot rows are startup-dominated. No general "
           "'Nova is faster/slower' claim is made or supported -- see "
@@ -772,14 +828,16 @@ def main(argv: list[str] | None = None) -> int:
     print("|---|---:|---:|---:|---:|---:|---:|")
     for wl in ("fib22", "loopsum50k"):
         b = batch[wl]
-        print(fmt_table_row(f"{wl} x{b['reps']} - Nova codegen", b["nova_perrep"]))
+        print(fmt_table_row(f"{wl} x{b['reps']} - Nova codegen -O0", b["nova_perrep"]))
+        print(fmt_table_row(f"{wl} x{b['reps']} - Nova codegen -O1", b["nova_o1_perrep"]))
         print(fmt_table_row(f"{wl} x{b['reps']} - Rust -O2 (batch-averaged)", b["rust_perrep"]))
     print("")
     print("Single-shot wall (secondary, startup-dominated):")
     print("| benchmark | n | p50_ms | p95_ms | min_ms | max_ms | mean_ms |")
     print("|---|---:|---:|---:|---:|---:|---:|")
     for wl in ("fib22", "loopsum50k"):
-        print(fmt_table_row(f"{wl} single - Nova codegen", single[wl]["nova"]))
+        print(fmt_table_row(f"{wl} single - Nova codegen -O0", single[wl]["nova"]))
+        print(fmt_table_row(f"{wl} single - Nova codegen -O1", single[wl]["nova_o1"]))
         print(fmt_table_row(f"{wl} single - Rust -O2", single[wl]["rust"]))
 
     if not args.no_write:

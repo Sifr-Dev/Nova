@@ -8,31 +8,52 @@
 //! interpolation details. Where GRAMMAR.md and older slice specs disagree,
 //! GRAMMAR.md wins (its own preamble says so).
 //!
-//! # Unicode 17 placeholder — read this
+//! # Unicode 17.0.0 tables (generated -- no longer placeholders)
 //!
 //! Rust's standard library exposes no XID tables and no NFC normalization,
 //! and this crate deliberately has **zero dependencies** (buildable offline
-//! with `cargo test`). Identifiers therefore use *placeholder*
-//! implementations:
-//
-//! * [`is_xid_start`] / [`is_xid_continue`] delegate to
-//!   [`char::is_alphabetic`] / [`char::is_alphanumeric`] plus `_` and a
-//!   small documented set of combining-mark ranges. Rust's Alphabetic /
-//!   Alphanumeric derived properties are close to, but not identical to,
-//!   Unicode 17 XID_Start / XID_Continue (e.g. Other_Alphabetic joins are
-//!   over-accepted at start; most Mn/Mc/Pc continue codepoints outside the
-//!   listed ranges are under-accepted).
-//! * [`nfc_placeholder`] composes a small explicit table of Latin
-//!   base-letter + combining-mark pairs (see [`compose_pair`]). An
-//!   identifier whose placeholder-NFC differs from its source text is
-//!   rejected with LEX004. Decompositions outside the table (Hangul jamo,
-//!   most non-Latin scripts, multi-step canonical orderings) are known
-//!   false negatives until generated Unicode 17.0.0 tables replace these
-//!   functions. The table itself is constructed so accepted compositions
-//!   are real canonical compositions (no false LEX004 positives).
+//! with `cargo test`), so the tables are checked in as generated data:
+//! [`unicode17_tables`] (see that module's header for provenance).
 //!
-//! When generated tables land, only `is_xid_start`, `is_xid_continue` and
-//! `nfc_placeholder` need to change; the rest of the lexer is table-free.
+//! **Exact source vs required version.** SPEC-0001 pins Unicode **17.0.0**.
+//! The tables were generated offline by `gen_unicode17_tables.pl` from
+//! Perl's `Unicode::UCD` database on this machine, which reports
+//! `UnicodeVersion() = 17.0.0` -- an exact match, so the version delta
+//! against the pin is **empty**. The other local candidate was rejected as
+//! a source: `python3` here is 16.0.0 (`unicodedata.unidata_version`), so
+//! Python-derived tables would silently miss every Unicode 17 addition
+//! (e.g. U+1E6C0 is unassigned/Cn under Python 16, Tai Yo under 17).
+//! Node 26 / ICU 78.3 on this machine also reports Unicode 17.0, but Perl
+//! was used because its UCD exposes the DerivedCoreProperties XID sets,
+//! canonical combining classes and decomposition mappings directly.
+//!
+//! **What's in the tables.** XID_Start / XID_Continue ranges, nonzero
+//! canonical-combining-class ranges, one-step canonical decompositions
+//! (compatibility mappings excluded; Hangul syllables algorithmic), and
+//! the primary composition pair table. [`nfc`] implements the full
+//! Unicode NFC algorithm (recursive canonical decomposition, canonical
+//! ordering by combining class, then composition including algorithmic
+//! Hangul L+V / LV+T). An identifier whose NFC differs from its source
+//! text is rejected with LEX004.
+//!
+//! **Unicode 17 additions now covered** (Present_In = 17.0 in the source
+//! database; 4,647 new XID_Start and 52 new XID_Continue-only codepoints,
+//! dominated by CJK Extension J): the four new scripts Beria Erfe
+//! (U+16EA0...), Sidetic (U+10940...), Tai Yo (U+1E6C0...) and Tolong Siki
+//! (U+11DB0...), plus additions in Arabic Extended-B/C, Latin Extended-D
+//! (U+A7CE...), Sharada Supplement, Tangut (incl. Tangut Components
+//! Supplement), Combining Diacritical Marks Extended, and archaic
+//! Kannada/Telugu U+0CDC/U+0C5C, among others. Tests pin representatives
+//! of each of these; see the `unicode17_*` tests.
+//!
+//! **One deliberate Nova extension.** Strict Unicode XID_Start does not
+//! contain `_` (U+005F), but Nova identifiers have always admitted a
+//! leading underscore (`_x1`, the `_` wildcard arm in GRAMMAR's worked
+//! example), so [`is_xid_start`] is strict XID_Start plus `_`.
+//! [`is_xid_start_strict`] exposes the unextended Unicode property.
+//! The legacy names [`nfc_placeholder`] / [`is_nfc_placeholder`] are kept
+//! as aliases of the real NFC functions for compatibility; they are no
+//! longer placeholders.
 //!
 //! # Lossless trivia
 //!
@@ -65,12 +86,19 @@
 
 use std::fmt;
 
+pub mod unicode17_tables;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Unicode version pinned by SPEC-0001 (targets of the placeholder tables).
+/// Unicode version pinned by SPEC-0001; the generated tables in
+/// [`unicode17_tables`] are exactly this version (see module docs).
 pub const UNICODE_VERSION: &str = "17.0.0";
+
+/// Version of the generated tables in [`unicode17_tables`].
+/// Must always equal [`UNICODE_VERSION`]; a test asserts this.
+pub const UNICODE_TABLE_VERSION: &str = "17.0.0";
 
 /// Maximum identifier length in UTF-8 bytes (SPEC-0001 Unicode row).
 pub const MAX_IDENT_BYTES: usize = 255;
@@ -137,7 +165,7 @@ pub enum LexCode {
     IllegalCharacter,
     /// Identifier longer than 255 bytes.
     IdentifierTooLong,
-    /// Identifier not in NFC (per the placeholder composition table).
+    /// Identifier not in NFC (Unicode 17.0.0 NFC; see [`nfc`]).
     IdentifierNotNfc,
     /// String / byte-string literal unterminated (EOF or raw newline in a
     /// byte string), or malformed interpolation (`{}`, lone `}`, EOF in hole).
@@ -444,255 +472,251 @@ pub fn contextual_of(text: &str) -> Option<ContextualKeyword> {
 }
 
 // ---------------------------------------------------------------------------
-// XID / NFC placeholders (Unicode 17 targets — see module docs)
+// XID / NFC (Unicode 17.0.0 generated tables -- see module docs)
 // ---------------------------------------------------------------------------
 
-/// Placeholder XID_Start: `_` or a Rust-Alphabetic scalar.
-/// Deviation from real Unicode 17 XID_Start is documented in the module
-/// docs; replace this body when generated tables land.
-pub fn is_xid_start(c: char) -> bool {
-    c == '_' || c.is_alphabetic()
-}
+use unicode17_tables::{
+    CANONICAL_DECOMPOSITIONS, CCC_RANGES, COMPOSITION_PAIRS, XID_CONTINUE_RANGES,
+    XID_START_RANGES,
+};
 
-/// Placeholder XID_Continue: `_`, Rust-Alphanumeric, or a scalar in the
-/// documented combining-mark placeholder ranges.
-pub fn is_xid_continue(c: char) -> bool {
-    c == '_' || c.is_alphanumeric() || is_combining_mark_placeholder(c)
-}
-
-/// Combining marks accepted as XID_Continue by the placeholder.
-/// Covers the main Mn blocks; far from complete Unicode 17 coverage.
-pub fn is_combining_mark_placeholder(c: char) -> bool {
-    matches!(c as u32,
-        0x0300..=0x036F        // Combining Diacritical Marks
-        | 0x0483..=0x0489      // Cyrillic combining marks
-        | 0x0591..=0x05BD      // Hebrew accents (subset)
-        | 0x0610..=0x061A      // Arabic signs (subset)
-        | 0x064B..=0x065F      // Arabic vowel signs (subset)
-        | 0x0670..=0x0670
-        | 0x06D6..=0x06ED      // Arabic marks (subset)
-        | 0x08E3..=0x0902      // Arabic + Devanagari signs (subset)
-        | 0x093A..=0x093C
-        | 0x0941..=0x0948
-        | 0x094D..=0x094D
-        | 0x0951..=0x0957
-        | 0x0962..=0x0963
-        | 0x1AB0..=0x1AFF      // Combining Diacritical Marks Extended
-        | 0x1DC0..=0x1DFF      // Combining Diacritical Marks Supplement
-        | 0x20D0..=0x20FF      // Combining Marks for Symbols
-        | 0xFE00..=0xFE0F      // Variation selectors
-        | 0xFE20..=0xFE2F)     // Combining Half Marks
-}
-
-/// Canonical composition for one (base, combining-mark) pair, from the
-/// placeholder table. Only real NFC compositions are listed. Marks:
-/// 0300 grave, 0301 acute, 0302 circumflex, 0303 tilde, 0304 macron,
-/// 0306 breve, 0307 dot above, 0308 diaeresis, 030A ring above,
-/// 030B double acute, 030C caron, 0327 cedilla, 0328 ogonek.
-pub fn compose_pair(base: char, mark: char) -> Option<char> {
-    Some(match (base, mark) {
-        // A / a
-        ('A', '\u{0300}') => '\u{00C0}',
-        ('A', '\u{0301}') => '\u{00C1}',
-        ('A', '\u{0302}') => '\u{00C2}',
-        ('A', '\u{0303}') => '\u{00C3}',
-        ('A', '\u{0308}') => '\u{00C4}',
-        ('A', '\u{030A}') => '\u{00C5}',
-        ('A', '\u{0304}') => '\u{0100}',
-        ('A', '\u{0306}') => '\u{0102}',
-        ('A', '\u{0328}') => '\u{0104}',
-        ('a', '\u{0300}') => '\u{00E0}',
-        ('a', '\u{0301}') => '\u{00E1}',
-        ('a', '\u{0302}') => '\u{00E2}',
-        ('a', '\u{0303}') => '\u{00E3}',
-        ('a', '\u{0308}') => '\u{00E4}',
-        ('a', '\u{030A}') => '\u{00E5}',
-        ('a', '\u{0304}') => '\u{0101}',
-        ('a', '\u{0306}') => '\u{0103}',
-        ('a', '\u{0328}') => '\u{0105}',
-        // C / c
-        ('C', '\u{0301}') => '\u{0106}',
-        ('C', '\u{0307}') => '\u{010A}',
-        ('C', '\u{030C}') => '\u{010C}',
-        ('C', '\u{0327}') => '\u{00C7}',
-        ('c', '\u{0301}') => '\u{0107}',
-        ('c', '\u{0307}') => '\u{010B}',
-        ('c', '\u{030C}') => '\u{010D}',
-        ('c', '\u{0327}') => '\u{00E7}',
-        // D / d
-        ('D', '\u{030C}') => '\u{010E}',
-        ('d', '\u{030C}') => '\u{010F}',
-        // E / e
-        ('E', '\u{0300}') => '\u{00C8}',
-        ('E', '\u{0301}') => '\u{00C9}',
-        ('E', '\u{0302}') => '\u{00CA}',
-        ('E', '\u{0308}') => '\u{00CB}',
-        ('E', '\u{0304}') => '\u{0112}',
-        ('E', '\u{0306}') => '\u{0114}',
-        ('E', '\u{0307}') => '\u{0116}',
-        ('E', '\u{0328}') => '\u{0118}',
-        ('E', '\u{030C}') => '\u{011A}',
-        ('e', '\u{0300}') => '\u{00E8}',
-        ('e', '\u{0301}') => '\u{00E9}',
-        ('e', '\u{0302}') => '\u{00EA}',
-        ('e', '\u{0308}') => '\u{00EB}',
-        ('e', '\u{0304}') => '\u{0113}',
-        ('e', '\u{0306}') => '\u{0115}',
-        ('e', '\u{0307}') => '\u{0117}',
-        ('e', '\u{0328}') => '\u{0119}',
-        ('e', '\u{030C}') => '\u{011B}',
-        // G / g
-        ('G', '\u{0306}') => '\u{011E}',
-        ('G', '\u{0307}') => '\u{0120}',
-        ('G', '\u{0304}') => '\u{1E20}',
-        ('G', '\u{0327}') => '\u{0122}',
-        ('g', '\u{0306}') => '\u{011F}',
-        ('g', '\u{0307}') => '\u{0121}',
-        ('g', '\u{0304}') => '\u{1E21}',
-        ('g', '\u{0327}') => '\u{0123}',
-        // H / h
-        ('H', '\u{0302}') => '\u{0124}',
-        ('h', '\u{0302}') => '\u{0125}',
-        // I / i ('I' + dot above is 'İ'; 'i' + dot above composes to plain
-        // 'i' canonically, which would erase a mark — deliberately omitted)
-        ('I', '\u{0300}') => '\u{00CC}',
-        ('I', '\u{0301}') => '\u{00CD}',
-        ('I', '\u{0302}') => '\u{00CE}',
-        ('I', '\u{0308}') => '\u{00CF}',
-        ('I', '\u{0307}') => '\u{0130}',
-        ('I', '\u{0304}') => '\u{012A}',
-        ('I', '\u{0306}') => '\u{012C}',
-        ('I', '\u{0328}') => '\u{012E}',
-        ('i', '\u{0300}') => '\u{00EC}',
-        ('i', '\u{0301}') => '\u{00ED}',
-        ('i', '\u{0302}') => '\u{00EE}',
-        ('i', '\u{0308}') => '\u{00EF}',
-        ('i', '\u{0304}') => '\u{012B}',
-        ('i', '\u{0306}') => '\u{012D}',
-        ('i', '\u{0328}') => '\u{012F}',
-        // J / j
-        ('J', '\u{0302}') => '\u{0134}',
-        ('j', '\u{0302}') => '\u{0135}',
-        // L / l
-        ('L', '\u{0301}') => '\u{0139}',
-        ('L', '\u{0327}') => '\u{013B}',
-        ('L', '\u{030C}') => '\u{013D}',
-        ('l', '\u{0301}') => '\u{013A}',
-        ('l', '\u{0327}') => '\u{013C}',
-        ('l', '\u{030C}') => '\u{013E}',
-        // N / n
-        ('N', '\u{0303}') => '\u{00D1}',
-        ('N', '\u{0301}') => '\u{0143}',
-        ('N', '\u{0327}') => '\u{0145}',
-        ('N', '\u{030C}') => '\u{0147}',
-        ('n', '\u{0303}') => '\u{00F1}',
-        ('n', '\u{0301}') => '\u{0144}',
-        ('n', '\u{0327}') => '\u{0146}',
-        ('n', '\u{030C}') => '\u{0148}',
-        // O / o
-        ('O', '\u{0300}') => '\u{00D2}',
-        ('O', '\u{0301}') => '\u{00D3}',
-        ('O', '\u{0302}') => '\u{00D4}',
-        ('O', '\u{0303}') => '\u{00D5}',
-        ('O', '\u{0308}') => '\u{00D6}',
-        ('O', '\u{0304}') => '\u{014C}',
-        ('O', '\u{0306}') => '\u{014E}',
-        ('O', '\u{030B}') => '\u{0150}',
-        ('o', '\u{0300}') => '\u{00F2}',
-        ('o', '\u{0301}') => '\u{00F3}',
-        ('o', '\u{0302}') => '\u{00F4}',
-        ('o', '\u{0303}') => '\u{00F5}',
-        ('o', '\u{0308}') => '\u{00F6}',
-        ('o', '\u{0304}') => '\u{014D}',
-        ('o', '\u{0306}') => '\u{014F}',
-        ('o', '\u{030B}') => '\u{0151}',
-        // R / r
-        ('R', '\u{0301}') => '\u{0154}',
-        ('R', '\u{0327}') => '\u{0156}',
-        ('R', '\u{030C}') => '\u{0158}',
-        ('r', '\u{0301}') => '\u{0155}',
-        ('r', '\u{0327}') => '\u{0157}',
-        ('r', '\u{030C}') => '\u{0159}',
-        // S / s
-        ('S', '\u{0301}') => '\u{015A}',
-        ('S', '\u{0302}') => '\u{015C}',
-        ('S', '\u{0327}') => '\u{015E}',
-        ('S', '\u{030C}') => '\u{0160}',
-        ('s', '\u{0301}') => '\u{015B}',
-        ('s', '\u{0302}') => '\u{015D}',
-        ('s', '\u{0327}') => '\u{015F}',
-        ('s', '\u{030C}') => '\u{0161}',
-        // T / t
-        ('T', '\u{0327}') => '\u{0162}',
-        ('T', '\u{030C}') => '\u{0164}',
-        ('t', '\u{0327}') => '\u{0163}',
-        ('t', '\u{030C}') => '\u{0165}',
-        // U / u
-        ('U', '\u{0300}') => '\u{00D9}',
-        ('U', '\u{0301}') => '\u{00DA}',
-        ('U', '\u{0302}') => '\u{00DB}',
-        ('U', '\u{0308}') => '\u{00DC}',
-        ('U', '\u{0304}') => '\u{016A}',
-        ('U', '\u{0306}') => '\u{016C}',
-        ('U', '\u{030A}') => '\u{016E}',
-        ('U', '\u{030B}') => '\u{0170}',
-        ('U', '\u{0328}') => '\u{0172}',
-        ('u', '\u{0300}') => '\u{00F9}',
-        ('u', '\u{0301}') => '\u{00FA}',
-        ('u', '\u{0302}') => '\u{00FB}',
-        ('u', '\u{0308}') => '\u{00FC}',
-        ('u', '\u{0304}') => '\u{016B}',
-        ('u', '\u{0306}') => '\u{016D}',
-        ('u', '\u{030A}') => '\u{016F}',
-        ('u', '\u{030B}') => '\u{0171}',
-        ('u', '\u{0328}') => '\u{0173}',
-        // Y / y
-        ('Y', '\u{0301}') => '\u{00DD}',
-        ('Y', '\u{0308}') => '\u{0178}',
-        ('Y', '\u{0304}') => '\u{0232}',
-        ('Y', '\u{0300}') => '\u{1E82}',
-        ('y', '\u{0301}') => '\u{00FD}',
-        ('y', '\u{0308}') => '\u{00FF}',
-        ('y', '\u{0304}') => '\u{0233}',
-        ('y', '\u{0300}') => '\u{1E83}',
-        // Z / z
-        ('Z', '\u{0301}') => '\u{0179}',
-        ('Z', '\u{0307}') => '\u{017B}',
-        ('Z', '\u{030C}') => '\u{017D}',
-        ('z', '\u{0301}') => '\u{017A}',
-        ('z', '\u{0307}') => '\u{017C}',
-        ('z', '\u{030C}') => '\u{017E}',
-        _ => return None,
-    })
-}
-
-/// Placeholder NFC: fold each combining mark into the preceding output
-/// scalar when [`compose_pair`] knows the composition; otherwise pass the
-/// scalar through unchanged (known false negative — see module docs).
-/// There is no canonical reordering of multiple marks in the placeholder.
-pub fn nfc_placeholder(s: &str) -> String {
-    let mut out: Vec<char> = Vec::with_capacity(s.chars().count());
-    for c in s.chars() {
-        if let Some(&last) = out.last() {
-            if let Some(composed) = compose_pair(last, c) {
-                *out.last_mut().unwrap() = composed;
-                continue;
+fn scalar_in_ranges(ranges: &[(u32, u32)], cp: u32) -> bool {
+    ranges
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
             }
+        })
+        .is_ok()
+}
+
+/// Strict Unicode 17.0.0 XID_Start (DerivedCoreProperties), *without* the
+/// Nova `_` extension. Most callers want [`is_xid_start`].
+pub fn is_xid_start_strict(c: char) -> bool {
+    scalar_in_ranges(XID_START_RANGES, c as u32)
+}
+
+/// Nova identifier-start: strict Unicode 17.0.0 XID_Start plus `_`
+/// (U+005F). The underscore extension is deliberate and pre-dates the
+/// generated tables: GRAMMAR's worked example uses `_` as a pattern arm
+/// and identifiers such as `_x1` have always lexed. Strict XID_Start
+/// itself excludes `_`; use [`is_xid_start_strict`] for the pure property.
+pub fn is_xid_start(c: char) -> bool {
+    c == '_' || is_xid_start_strict(c)
+}
+
+/// Unicode 17.0.0 XID_Continue (DerivedCoreProperties). Note this already
+/// contains `_` (U+005F), digits, and combining marks (Mn/Mc/...).
+pub fn is_xid_continue(c: char) -> bool {
+    scalar_in_ranges(XID_CONTINUE_RANGES, c as u32)
+}
+
+/// Canonical combining class (ccc) of `c`; 0 for starters and for every
+/// scalar absent from the nonzero table.
+pub fn canonical_combining_class(c: char) -> u8 {
+    let cp = c as u32;
+    let idx = CCC_RANGES.partition_point(|&(lo, _, _)| lo <= cp);
+    if idx == 0 {
+        return 0;
+    }
+    let (lo, hi, value) = CCC_RANGES[idx - 1];
+    if cp <= hi {
+        value
+    } else {
+        debug_assert!(lo <= cp);
+        0
+    }
+}
+
+/// Legacy name for the old placeholder combining-mark subset check.
+/// Now means: `c` has a nonzero canonical combining class. Prefer
+/// [`canonical_combining_class`] / [`is_xid_continue`] directly.
+pub fn is_combining_mark_placeholder(c: char) -> bool {
+    canonical_combining_class(c) != 0
+}
+
+// Hangul syllable decomposition/composition constants (Unicode Standard,
+// Hangul Syllable Decomposition). Algorithmic; no table entries exist for
+// Hangul syllables in CANONICAL_DECOMPOSITIONS / COMPOSITION_PAIRS.
+const HANGUL_SBASE: u32 = 0xAC00;
+const HANGUL_LBASE: u32 = 0x1100;
+const HANGUL_VBASE: u32 = 0x1161;
+const HANGUL_TBASE: u32 = 0x11A7;
+const HANGUL_LCOUNT: u32 = 19;
+const HANGUL_VCOUNT: u32 = 21;
+const HANGUL_TCOUNT: u32 = 28;
+const HANGUL_NCOUNT: u32 = HANGUL_VCOUNT * HANGUL_TCOUNT;
+const HANGUL_SCOUNT: u32 = HANGUL_LCOUNT * HANGUL_NCOUNT;
+
+fn hangul_decompose(cp: u32) -> Option<[u32; 3]> {
+    if !(HANGUL_SBASE..HANGUL_SBASE + HANGUL_SCOUNT).contains(&cp) {
+        return None;
+    }
+    let s_index = cp - HANGUL_SBASE;
+    let l = HANGUL_LBASE + s_index / HANGUL_NCOUNT;
+    let v = HANGUL_VBASE + (s_index % HANGUL_NCOUNT) / HANGUL_TCOUNT;
+    let t = HANGUL_TBASE + s_index % HANGUL_TCOUNT;
+    Some([l, v, t])
+}
+
+fn hangul_compose(first: u32, second: u32) -> Option<u32> {
+    // L + V -> LV syllable
+    if (HANGUL_LBASE..HANGUL_LBASE + HANGUL_LCOUNT).contains(&first)
+        && (HANGUL_VBASE..HANGUL_VBASE + HANGUL_VCOUNT).contains(&second)
+    {
+        let l_index = first - HANGUL_LBASE;
+        let v_index = second - HANGUL_VBASE;
+        return Some(
+            HANGUL_SBASE + (l_index * HANGUL_VCOUNT + v_index) * HANGUL_TCOUNT,
+        );
+    }
+    // LV syllable (no trailing jamo yet) + T -> LVT syllable
+    if (HANGUL_SBASE..HANGUL_SBASE + HANGUL_SCOUNT).contains(&first)
+        && (first - HANGUL_SBASE) % HANGUL_TCOUNT == 0
+        && (HANGUL_TBASE + 1..HANGUL_TBASE + HANGUL_TCOUNT).contains(&second)
+    {
+        return Some(first + (second - HANGUL_TBASE));
+    }
+    None
+}
+
+/// One-step canonical decomposition lookup by codepoint:
+/// `Some((first, second))`, second == 0 for singleton decompositions.
+/// Hangul syllables return `None` here (they are algorithmic).
+fn canonical_decomposition_of(cp: u32) -> Option<(u32, u32)> {
+    CANONICAL_DECOMPOSITIONS
+        .binary_search_by_key(&cp, |entry| entry.0)
+        .ok()
+        .map(|i| (CANONICAL_DECOMPOSITIONS[i].1, CANONICAL_DECOMPOSITIONS[i].2))
+}
+
+/// Canonical composition of an ordered pair, if one exists in Unicode
+/// 17.0.0: a primary composition pair from the generated table, or an
+/// algorithmic Hangul L+V / LV+T composition. `mark` need not have a
+/// nonzero combining class (Hangul V/T jamo and some Indic vowel signs
+/// have ccc == 0 but still compose). Full composition exclusions and
+/// compatibility decompositions correctly never compose.
+pub fn compose_pair(base: char, mark: char) -> Option<char> {
+    if let Some(cp) = hangul_compose(base as u32, mark as u32) {
+        return char::from_u32(cp);
+    }
+    let key = (base as u32, mark as u32);
+    COMPOSITION_PAIRS
+        .binary_search_by(|&(a, b, _)| (a, b).cmp(&key))
+        .ok()
+        .and_then(|i| char::from_u32(COMPOSITION_PAIRS[i].2))
+}
+
+fn decompose_into(out: &mut Vec<char>, c: char) {
+    let cp = c as u32;
+    if let Some(jamo) = hangul_decompose(cp) {
+        let [l, v, t] = jamo;
+        out.push(char::from_u32(l).unwrap());
+        out.push(char::from_u32(v).unwrap());
+        if t != HANGUL_TBASE {
+            out.push(char::from_u32(t).unwrap());
         }
-        out.push(c);
+        return;
+    }
+    if let Some((first, second)) = canonical_decomposition_of(cp) {
+        decompose_into(out, char::from_u32(first).unwrap());
+        if second != 0 {
+            decompose_into(out, char::from_u32(second).unwrap());
+        }
+        return;
+    }
+    out.push(c);
+}
+
+/// Unicode 17.0.0 NFC normalization: recursive canonical decomposition,
+/// stable canonical ordering by combining class, then canonical
+/// composition (primary pairs + algorithmic Hangul), honoring the
+/// blocking rule. Compatibility decompositions are *not* applied (that
+/// would be NFKC).
+pub fn nfc(s: &str) -> String {
+    // Step 1: fully decompose.
+    let mut decomposed: Vec<char> = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        decompose_into(&mut decomposed, c);
+    }
+    // Step 2: canonical ordering -- stable insertion sort on ccc. A
+    // combining character moves left only past characters with a strictly
+    // greater nonzero ccc, so equal classes keep their relative order and
+    // nothing crosses a starter (ccc == 0).
+    let mut ordered: Vec<char> = Vec::with_capacity(decomposed.len());
+    for c in decomposed {
+        ordered.push(c);
+        let cc = canonical_combining_class(c);
+        if cc == 0 {
+            continue;
+        }
+        let mut i = ordered.len() - 1;
+        while i > 0 {
+            let prev_cc = canonical_combining_class(ordered[i - 1]);
+            if prev_cc == 0 || prev_cc <= cc {
+                break;
+            }
+            ordered.swap(i - 1, i);
+            i -= 1;
+        }
+    }
+    // Step 3: canonical composition. `last_cc` is the ccc of the last
+    // character appended after the current starter (0 immediately after a
+    // starter). A character C composes with the last starter unless it is
+    // blocked: last_cc != 0 && last_cc >= ccc(C). When composition occurs
+    // last_cc is left unchanged; in particular composing a mark removes
+    // it from between the (new) starter and the next character, so the
+    // next character is unblocked by it, as the standard requires.
+    let mut out: Vec<char> = Vec::with_capacity(ordered.len());
+    let mut last_starter: Option<usize> = None;
+    let mut last_cc: u8 = 0;
+    for c in ordered {
+        let cc = canonical_combining_class(c);
+        let composed = match last_starter {
+            Some(si) if last_cc == 0 || last_cc < cc => compose_pair(out[si], c),
+            _ => None,
+        };
+        if let Some(composite) = composed {
+            let si = last_starter.unwrap();
+            out[si] = composite;
+        } else {
+            if cc == 0 {
+                last_starter = Some(out.len());
+                last_cc = 0;
+            } else {
+                last_cc = cc;
+            }
+            out.push(c);
+        }
     }
     out.into_iter().collect()
 }
 
-/// Identifier identity for Nova is NFC identity (SPEC-0001). This is the
-/// placeholder form until generated Unicode 17 tables land.
-pub fn nfc_identity(s: &str) -> String {
-    nfc_placeholder(s)
+/// Legacy alias of [`nfc`] (kept for source compatibility; the
+/// implementation is the real Unicode 17.0.0 NFC, not a placeholder).
+pub fn nfc_placeholder(s: &str) -> String {
+    nfc(s)
 }
 
-/// True iff `s` is already in NFC *as far as the placeholder can tell*.
+/// Identifier identity for Nova is NFC identity (SPEC-0001).
+pub fn nfc_identity(s: &str) -> String {
+    nfc(s)
+}
+
+/// True iff `s` is already in Unicode 17.0.0 NFC.
+pub fn is_nfc(s: &str) -> bool {
+    // nfc() == s exactly when s is already in composed form; just run it
+    // (identifiers are <= 255 bytes here, so this stays cheap).
+    nfc(s) == s
+}
+
+/// Legacy alias of [`is_nfc`] (see [`nfc_placeholder`]).
 pub fn is_nfc_placeholder(s: &str) -> bool {
-    nfc_placeholder(s) == s
+    is_nfc(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -1102,7 +1126,7 @@ impl<'a> Lexer<'a> {
                 ),
             ));
         }
-        if nfc_placeholder(text) != text {
+        if !is_nfc(text) {
             return Err(self.err(
                 LexCode::IdentifierNotNfc,
                 start,
@@ -2238,9 +2262,9 @@ mod tests {
         assert_eq!(code_of("let e\u{0301} = 1;"), LexCode::IdentifierNotNfc);
         // The precomposed spelling is fine.
         assert!(lex_str("let \u{00E9} = 1;").is_ok());
-        assert_eq!(nfc_placeholder("e\u{0301}"), "\u{00E9}");
-        assert!(is_nfc_placeholder("\u{00E9}"));
-        assert!(!is_nfc_placeholder("e\u{0301}"));
+        assert_eq!(nfc("e\u{0301}"), "\u{00E9}");
+        assert!(is_nfc("\u{00E9}"));
+        assert!(!is_nfc("e\u{0301}"));
     }
 
     #[test]

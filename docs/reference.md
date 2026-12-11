@@ -118,19 +118,24 @@ examples are the single source". Summary:
   inline copies** of any example (no fenced `nova` block reproducing
   a `.nova` file, no restated expected output) — links only, plus
   the one quoted `// Concept:` line per example.
-- **Extraction (future renderer).** Any future inlining must be
-  mechanical extraction under an `extract:` marker pair naming the
-  source file, replacing the enclosed region with the file's
-  verbatim contents. No renderer exists yet (see
-  [Missing / planned](#missing--planned)).
-- **Drift check.** The proposed gate (`tools/check_docs.py`, planned,
-  not yet existing) must fail with one line per problem when: a
+- **Extraction.** Any inlining must be mechanical extraction under an
+  `extract:` marker pair naming the source file, replacing the
+  enclosed region with the file's verbatim contents. The renderer is
+  [`tools/extract_examples.py`](../tools/extract_examples.py) (check
+  mode by default, `--write` to render); no `extract:` markers outside
+  fenced examples are used in these two docs today.
+- **Drift check.** The gate — implemented in
+  [`tools/extract_examples.py`](../tools/extract_examples.py) and
+  tested by [`tests/test_docs_extract.py`](../tests/test_docs_extract.py)
+  (the planned `tools/check_docs.py` name was never used) — must fail
+  with one line per problem when: a
   Markdown link target does not exist; a first-ten `.nova` is not
   linked from both docs or its `.out` is missing/unlinked; a quoted
   concept line differs from the `.nova`'s `// Concept:` line; a
   fenced `nova` block reproduces a `.nova` example; an `extract:`
   region differs from its source file; or a `spec/` file is not
-  indexed here. It does not compile or run examples.
+  indexed here (this last step is not yet implemented by the tool).
+  It does not compile or run examples.
 - **Known runner gaps (not a docs-drift issue).** No current runner
   executes the first-ten examples: the oracle
   ([`src/oracle/README.md`](../src/oracle/README.md)) fails all ten at
@@ -146,11 +151,17 @@ Referenced in backticks only — these paths do **not** exist yet and
 must not be linked until they do (the gate's expected-missing set;
 full rationale in [`docs/book.md`](book.md)):
 
-- `tools/check_docs.py` — drift-check gate described above.
-- `tools/extract_examples.py` — future `extract:`-marker renderer.
-- `tests/test_docs.py` — automated link/concept/gate tests.
+Now present (formerly listed here, hence removed): the
+[`tools/extract_examples.py`](../tools/extract_examples.py) renderer
+and drift-check gate, its tests in
+[`tests/test_docs_extract.py`](../tests/test_docs_extract.py)
+(superseding the planned `tests/test_docs.py`), and the Nova-root
+[`README.md`](../README.md).
+
+- `tools/check_docs.py` — no file at this planned name; the drift-check
+  gate described above is implemented in `tools/extract_examples.py`
+  instead (only its spec-coverage step remains unimplemented).
 - `tests/test_first10.py` — automated first-ten runner.
-- `README.md` — no Nova-root README exists.
 - `docs/README.md` — no docs index besides `book.md`/`reference.md`.
 - `book.toml` — no book build configuration.
 - `Makefile` — no Nova-root build entry point.

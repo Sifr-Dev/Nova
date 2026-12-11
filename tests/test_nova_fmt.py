@@ -240,24 +240,25 @@ class TestSemicolons(unittest.TestCase):
 
     def test_trailing_closure_regression(self):
         # Regression: closure params after '{' must not start a statement.
+        # (Multiline call: trailing comma after the last argument.)
         self.assert_clean(
             "fn run() -> i64 {\n"
             "    let a = every(start: now(),\n"
-            "        policy: .SkipMissed) { |tick|\n"
+            "        policy: .SkipMissed,) { |tick|\n"
             "        print(tick.index);\n        return Ok(());\n"
             "    };\n    return 0;\n}\n")
 
     def test_continuation_call(self):
         self.assert_clean(
-            "fn f() -> i64 {\n    let x = g(1,\n        2);\n"
+            "fn f() -> i64 {\n    let x = g(1,\n        2,);\n"
             "    return x;\n}\n")
         bad = "fn f() -> i64 {\n    let x = g(1,\n        2)\n    return x;\n}\n"
         self.assert_code(bad, "E201")
-        self.assertIn("2);", format_text(bad))
+        self.assertIn("2,);", format_text(bad))
 
     def test_effect_set_multiline(self):
         self.assert_clean(
-            "fn f() -> i64 !{\n    alloc,\n    panic\n} {\n    return 0;\n}\n")
+            "fn f() -> i64 !{\n    alloc,\n    panic,\n} {\n    return 0;\n}\n")
 
     def test_literals_masked(self):
         self.assert_clean(
@@ -281,6 +282,326 @@ class TestSemicolons(unittest.TestCase):
         self.assertFalse(rep.ok)
 
 
+class TestTrailingCommas(unittest.TestCase):
+    def assert_formats(self, src, expected):
+        self.assertEqual(format_text(src), expected)
+        rep = check_text(expected)
+        self.assertTrue(rep.ok, rep.issues)
+        self.assertEqual(format_text(expected), expected)
+
+    def assert_e108_then_fixed(self, src, expected):
+        self.assertIn("E108", codes(check_text(src)), src)
+        self.assert_formats(src, expected)
+
+    def test_single_line_trailing_comma_removed(self):
+        cases = [
+            ("fn f() -> i64 {\n    let x = g(1, 2,);\n    return x;\n}\n",
+             "fn f() -> i64 {\n    let x = g(1, 2);\n    return x;\n}\n"),
+            ("fn f() -> i64 {\n    let xs = [1, 2,];\n    return xs;\n}\n",
+             "fn f() -> i64 {\n    let xs = [1, 2];\n    return xs;\n}\n"),
+            ("struct Rect { w: i64, }\n",
+             "struct Rect { w: i64 }\n"),
+            ("fn f() -> i64 {\n    let p = Point { x: 1, y: 2, };\n"
+             "    return p.x;\n}\n",
+             "fn f() -> i64 {\n    let p = Point { x: 1, y: 2 };\n"
+             "    return p.x;\n}\n"),
+            ("fn f() -> i64 !{alloc, panic,} {\n    return 0;\n}\n",
+             "fn f() -> i64 !{alloc, panic} {\n    return 0;\n}\n"),
+            ("fn f() -> i64 {\n    let x: Result<i64, str,> = Ok(1);\n"
+             "    return x;\n}\n",
+             "fn f() -> i64 {\n    let x: Result<i64, str> = Ok(1);\n"
+             "    return x;\n}\n"),
+            ("fn f() -> i64 {\n    let x = g(1, 'a',);\n    return x;\n}\n",
+             "fn f() -> i64 {\n    let x = g(1, 'a');\n    return x;\n}\n"),
+        ]
+        for src, expected in cases:
+            with self.subTest(src=src):
+                self.assert_e108_then_fixed(src, expected)
+
+    def test_multiline_missing_trailing_comma_added(self):
+        cases = [
+            ("fn f() -> i64 {\n    let x = g(1,\n        2);\n"
+             "    return x;\n}\n",
+             "fn f() -> i64 {\n    let x = g(1,\n        2,);\n"
+             "    return x;\n}\n"),
+            ("fn f() -> i64 {\n    let xs = [\n        1,\n        2\n    ];\n"
+             "    return xs;\n}\n",
+             "fn f() -> i64 {\n    let xs = [\n        1,\n        2,\n    ];\n"
+             "    return xs;\n}\n"),
+            ("fn f() -> i64 {\n    let p = Point {\n        x: 1,\n"
+             "        y: 2\n    };\n    return p.x;\n}\n",
+             "fn f() -> i64 {\n    let p = Point {\n        x: 1,\n"
+             "        y: 2,\n    };\n    return p.x;\n}\n"),
+            ("enum E {\n    .A,\n    .B(i64)\n}\n",
+             "enum E {\n    .A,\n    .B(i64),\n}\n"),
+            ("fn f() -> i64 !{\n    alloc,\n    panic\n} {\n    return 0;\n}\n",
+             "fn f() -> i64 !{\n    alloc,\n    panic,\n} {\n    return 0;\n}\n"),
+            ("fn f() -> Result<i64, str> {\n    let x: Result<\n"
+             "        i64,\n        str\n    > = Ok(1);\n    return x;\n}\n",
+             "fn f() -> Result<i64, str> {\n    let x: Result<\n"
+             "        i64,\n        str,\n    > = Ok(1);\n    return x;\n}\n"),
+        ]
+        for src, expected in cases:
+            with self.subTest(src=src):
+                self.assert_e108_then_fixed(src, expected)
+
+    def test_match_arm_terminator_always_present(self):
+        # Arm commas are terminators (GRAMMAR §5.1), also single-line.
+        self.assert_e108_then_fixed(
+            "fn f(s: Shape) -> i64 {\n    match s {\n"
+            "        .Circle(r) => r * r,\n        _ => 0\n    }\n}\n",
+            "fn f(s: Shape) -> i64 {\n    match s {\n"
+            "        .Circle(r) => r * r,\n        _ => 0,\n    }\n}\n")
+        self.assert_e108_then_fixed(
+            "fn f(s: Shape) -> i64 {\n    match s { _ => 0 }\n}\n",
+            "fn f(s: Shape) -> i64 {\n    match s { _ => 0, }\n}\n")
+        # Already present single-line: kept, not treated as trailing.
+        self.assert_formats(
+            "fn f(s: Shape) -> i64 {\n    match s { _ => 0, }\n}\n",
+            "fn f(s: Shape) -> i64 {\n    match s { _ => 0, }\n}\n")
+
+    def test_string_literal_last_element(self):
+        # Regression: masked literals are invisible to the plain token
+        # regex; a separator comma before a string must not be treated
+        # as a trailing comma (which would corrupt the call).
+        clean = ("fn f() -> i64 {\n    let x = g(1, \"hello\");\n"
+                 "    return x;\n}\n")
+        self.assertNotIn("E108", codes(check_text(clean)))
+        self.assert_formats(clean, clean)
+        self.assert_e108_then_fixed(
+            "fn f() -> i64 {\n    let x = g(1,\n        \"hello\");\n"
+            "    return x;\n}\n",
+            "fn f() -> i64 {\n    let x = g(1,\n        \"hello\",);\n"
+            "    return x;\n}\n")
+        self.assert_e108_then_fixed(
+            "fn f() -> i64 {\n    let p = Point {\n        label: \"hi\"\n"
+            "    };\n    return 0;\n}\n",
+            "fn f() -> i64 {\n    let p = Point {\n        label: \"hi\",\n"
+            "    };\n    return 0;\n}\n")
+
+    def test_grouping_and_index_brackets_are_not_lists(self):
+        grouping = ("fn f(a: i64, b: i64) -> i64 {\n    let x = (a +\n"
+                    "        b);\n    return x;\n}\n")
+        self.assertNotIn("E108", codes(check_text(grouping)))
+        self.assert_formats(grouping, grouping)
+        index = ("fn f(a: Arr, i: i64) -> i64 {\n    let x = a[\n"
+                 "        i\n    ];\n    return x;\n}\n")
+        self.assertNotIn("E108", codes(check_text(index)))
+        self.assert_formats(index, index)
+        indexed_type = ("fn f() -> i64 {\n    let x: Array[i64,\n"
+                        "        3] = y;\n    return 0;\n}\n")
+        self.assertNotIn("E108", codes(check_text(indexed_type)))
+        self.assert_formats(indexed_type, indexed_type)
+
+    def test_empty_lists_get_no_comma(self):
+        self.assert_formats("fn f() -> i64 {\n    let x = g();\n"
+                            "    return x;\n}\n",
+                            "fn f() -> i64 {\n    let x = g();\n"
+                            "    return x;\n}\n")
+        self.assert_formats("struct E {\n}\n", "struct E {\n}\n")
+
+    def test_trailing_comma_preserves_comments(self):
+        self.assert_e108_then_fixed(
+            "fn f() -> i64 {\n    let x = g(1, // first\n"
+            "        2 // second\n    );\n    return x;\n}\n",
+            "fn f() -> i64 {\n    let x = g(1, // first\n"
+            "        2, // second\n    );\n    return x;\n}\n")
+
+
+class TestWrapping(unittest.TestCase):
+    def assert_wrapped_clean(self, src):
+        once = format_text(src)
+        self.assertTrue(all(len(ln) <= fmt.WIDTH
+                            for ln in once.splitlines()), once)
+        rep = check_text(once)
+        self.assertTrue(rep.ok, rep.issues)
+        self.assertEqual(format_text(once), once)
+        return once
+
+    def test_long_call_wraps_at_commas(self):
+        arg = "a" * 20
+        src = ("fn f() -> i64 {\n    let v = g("
+               + ", ".join([arg] * 5) + ");\n    return v;\n}\n")
+        self.assertIn("E107", codes(check_text(src)))
+        expected = ("fn f() -> i64 {\n    let v = g("
+                    + ", ".join([arg] * 3) + ",\n        "
+                    + ", ".join([arg] * 2) + ",);\n    return v;\n}\n")
+        once = self.assert_wrapped_clean(src)
+        self.assertEqual(once, expected)
+        # Wrapping made the list multiline, so it gained a trailing comma.
+        self.assertIn("a" * 20 + ",);", once)
+
+    def test_long_binary_expression_wraps_at_operators(self):
+        term = "a" * 10
+        src = ("fn f() -> i64 {\n    let x = " + " + ".join([term] * 12)
+               + ";\n    return x;\n}\n")
+        expected = ("fn f() -> i64 {\n    let x = "
+                    + " + ".join([term] * 6) + " +\n        "
+                    + " + ".join([term] * 6) + ";\n    return x;\n}\n")
+        once = self.assert_wrapped_clean(src)
+        self.assertEqual(once, expected)
+
+    def test_long_fn_signature_wraps(self):
+        src = ("fn sum_handler(state: i64, msg: SumMsg) -> "
+               "Result<(i64, Option<i64>), str> !{alloc, ThreadSpawn, sync} {\n"
+               "    return Ok((state, None));\n}\n")
+        once = self.assert_wrapped_clean(src)
+        self.assertIn("!{alloc, ThreadSpawn,\n    sync,} {", once)
+
+    def test_long_method_chain_wraps_before_dot(self):
+        src = ("fn f() -> i64 {\n    let x = some_object.method_one()"
+               ".method_two().method_three().method_four().method_five()"
+               ".method_six();\n    return x;\n}\n")
+        expected = ("fn f() -> i64 {\n    let x = some_object.method_one()"
+                    ".method_two().method_three().method_four().method_five()\n"
+                    "        .method_six();\n    return x;\n}\n")
+        once = self.assert_wrapped_clean(src)
+        self.assertEqual(once, expected)
+
+    def test_trailing_comment_moves_to_last_fragment(self):
+        arg = "a" * 10
+        src = ("fn f() -> i64 {\n    let x = g(" + ", ".join([arg] * 10)
+               + "); // keep me\n    return x;\n}\n")
+        once = self.assert_wrapped_clean(src)
+        self.assertEqual(once.count("// keep me"), 1)
+        self.assertTrue(once.splitlines()[2].endswith("// keep me"), once)
+
+    def test_string_contents_never_split(self):
+        literal = '"' + ",".join(["a" * 10] * 10) + '"'
+        src = "fn f() -> i64 {\n    let s = " + literal + ";\n    return 0;\n}\n"
+        once = format_text(src)
+        self.assertIn(literal, once)  # intact, commas inside untouched
+        self.assertEqual(format_text(once), once)
+
+    def test_comment_only_long_line_not_wrapped(self):
+        src = "// " + "x" * 150 + "\nfn f() {}\n"
+        self.assertEqual(format_text(src), src)
+        self.assertIn("W107", codes(check_text(src)))
+
+    def test_short_multiline_call_is_not_reflowed(self):
+        src = ("fn f() -> i64 {\n    let x = g(1,\n        2,);\n"
+               "    return x;\n}\n")
+        self.assertEqual(format_text(src), src)
+
+
+class TestImportSorting(unittest.TestCase):
+    def assert_formats(self, src, expected):
+        self.assertEqual(format_text(src), expected)
+        rep = check_text(expected)
+        self.assertTrue(rep.ok, rep.issues)
+        self.assertEqual(format_text(expected), expected)
+
+    def assert_e109_then_fixed(self, src, expected):
+        self.assertIn("E109", codes(check_text(src)), src)
+        self.assert_formats(src, expected)
+
+    def test_sorts_within_group_lexicographically(self):
+        self.assert_e109_then_fixed(
+            "use foo::zebra;\nuse foo::apple;\n",
+            "use foo::apple;\nuse foo::zebra;\n")
+
+    def test_groups_std_external_local(self):
+        self.assert_e109_then_fixed(
+            "use crate::local_thing;\n"
+            "use external_pkg::thing;\n"
+            "use std::text::Utf8Error;\n"
+            "use core::Display;\n"
+            "use crate::apple;\n"
+            "use external_pkg::another;\n"
+            "use std::collections::Vec;\n",
+            "use core::Display;\n"
+            "use std::collections::Vec;\n"
+            "use std::text::Utf8Error;\n"
+            "\n"
+            "use external_pkg::another;\n"
+            "use external_pkg::thing;\n"
+            "\n"
+            "use crate::apple;\n"
+            "use crate::local_thing;\n")
+
+    def test_bare_stdlib_module_names_are_std_group(self):
+        self.assert_e109_then_fixed(
+            "use external_pkg::thing;\n"
+            "use text::from_utf8;\n"
+            "use crate::local_thing;\n"
+            "use collections::Vec;\n",
+            "use collections::Vec;\n"
+            "use text::from_utf8;\n"
+            "\n"
+            "use external_pkg::thing;\n"
+            "\n"
+            "use crate::local_thing;\n")
+
+    def test_local_leading_dot_and_crate_heads(self):
+        self.assert_e109_then_fixed(
+            "use foo::bar;\nuse .local::thing;\nuse crate::apple;\n",
+            "use foo::bar;\n"
+            "\n"
+            "use .local::thing;\n"
+            "use crate::apple;\n")
+
+    def test_blank_line_between_groups_required(self):
+        self.assert_e109_then_fixed(
+            "use std::collections::Vec;\nuse foo::bar;\nuse crate::apple;\n",
+            "use std::collections::Vec;\n"
+            "\n"
+            "use foo::bar;\n"
+            "\n"
+            "use crate::apple;\n")
+
+    def test_no_blank_line_within_group(self):
+        self.assert_e109_then_fixed(
+            "use foo::apple;\n\nuse foo::zebra;\n",
+            "use foo::apple;\nuse foo::zebra;\n")
+
+    def test_alias_then_pub_tiebreaks(self):
+        self.assert_e109_then_fixed(
+            "use foo::bar as zed;\nuse foo::bar as alpha;\n",
+            "use foo::bar as alpha;\nuse foo::bar as zed;\n")
+        self.assert_e109_then_fixed(
+            "use foo::beta;\npub use foo::alpha;\n",
+            "pub use foo::alpha;\nuse foo::beta;\n")
+
+    def test_trailing_comment_moves_with_import(self):
+        self.assert_e109_then_fixed(
+            "use foo::zebra; // zee\nuse foo::apple; // ay\n",
+            "use foo::apple; // ay\nuse foo::zebra; // zee\n")
+
+    def test_attached_comment_moves_header_stays(self):
+        self.assert_e109_then_fixed(
+            "use foo::zebra;\n// about apple\nuse foo::apple;\n",
+            "// about apple\nuse foo::apple;\nuse foo::zebra;\n")
+        self.assert_e109_then_fixed(
+            "// header\nuse foo::zebra;\nuse foo::apple;\n",
+            "// header\nuse foo::apple;\nuse foo::zebra;\n")
+
+    def test_barrier_comment_blocks_sorting_across_it(self):
+        # A comment separated from the next use by a blank line is a
+        # barrier: comment preserved in place, runs sorted separately.
+        src = "use foo::zebra;\n// floating\n\nuse foo::apple;\n"
+        self.assertNotIn("E109", codes(check_text(src)))
+        self.assert_formats(src, src)
+
+    def test_declarations_split_runs(self):
+        src = "use foo::zebra;\nfn f() {}\nuse foo::apple;\n"
+        self.assert_formats(src, src)
+
+    def test_multiline_use_moves_as_one_unit(self):
+        self.assert_e109_then_fixed(
+            "use foo::\n    zebra;\nuse foo::apple;\n",
+            "use foo::apple;\nuse foo::\n    zebra;\n")
+
+    def test_duplicates_preserved(self):
+        src = "use foo::bar;\nuse foo::bar;\n"
+        self.assert_formats(src, src)
+
+    def test_already_grouped_is_identity(self):
+        src = ("use core::Display;\nuse std::collections::Vec;\n"
+               "\nuse external_pkg::another;\n"
+               "\nuse crate::apple;\n")
+        self.assert_formats(src, src)
+
+
 class TestIdempotence(unittest.TestCase):
     MESSY = (
         "fn main() -> Result[i64, str] !{alloc} {\r\n"
@@ -300,10 +621,23 @@ class TestIdempotence(unittest.TestCase):
         self.assertTrue(rep.ok, rep.issues)
         self.assertTrue(fmt.is_idempotent(self.MESSY))
 
-    def test_format_preserves_long_lines(self):
+    def test_format_wraps_at_equals_for_long_literal(self):
+        # A break after '=' exists, so the literal moves to a
+        # continuation line that fits: formatted output is clean.
         long_line = "    let x = " + "1" * 90 + ";"
         src = "fn f() -> i64 {\n" + long_line + "\n    return x;\n}\n"
-        self.assertEqual(format_text(src), src)  # reported, never wrapped
+        once = format_text(src)
+        self.assertTrue(all(len(ln) <= fmt.WIDTH
+                            for ln in once.splitlines()), once)
+        self.assertTrue(check_text(once).ok, check_text(once).issues)
+        self.assertTrue(fmt.is_idempotent(src))
+
+    def test_format_preserves_unwrappable_long_lines(self):
+        # No comma/operator/dot break point: left as-is, still E107.
+        long_line = "    " + "a" * 120 + ";"
+        src = "fn f() -> i64 {\n" + long_line + "\n    return 0;\n}\n"
+        self.assertEqual(format_text(src), src)
+        self.assertIn("E107", codes(check_text(src)))
         self.assertTrue(fmt.is_idempotent(src))
 
 
@@ -349,6 +683,29 @@ class TestRepoSamples(unittest.TestCase):
         self.assertTrue(files)
         for p in files:
             self.assertTrue(fmt.is_idempotent(p.read_text()), str(p))
+
+    def test_first10_are_fixed_points(self):
+        # examples/first10 is already canonical under every rule
+        # (indent, semicolons, trailing commas, width, imports).
+        first10 = ROOT / "examples" / "first10"
+        if not first10.is_dir():
+            self.skipTest("examples/first10 not present")
+        files = sorted(first10.glob("*.nova"))
+        self.assertEqual(len(files), 10)
+        for p in files:
+            text = p.read_text()
+            self.assertEqual(format_text(text), text, p.name)
+            self.assertTrue(check_text(text).ok, p.name)
+
+    def test_stdlib_skeletons_are_fixed_points(self):
+        stdlib = ROOT / "stdlib"
+        if not stdlib.is_dir():
+            self.skipTest("stdlib not present")
+        files = sorted(stdlib.glob("*.nova"))
+        self.assertTrue(files)
+        for p in files:
+            self.assertEqual(format_text(p.read_text()), p.read_text(),
+                             p.name)
 
 
 class TestCli(unittest.TestCase):

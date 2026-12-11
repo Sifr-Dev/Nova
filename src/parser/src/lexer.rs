@@ -2,13 +2,20 @@
 //!
 //! Whitespace and comments become `leading_trivia` on the following token
 //! (trailing trivia lands on the EOF token), so `concat(trivia + text)` over
-//! all tokens reproduces the source. Identifiers are an XID approximation
-//! (`char::is_alphabetic` start, alphanumeric/`_` continue), capped at 255
-//! bytes. String interpolation holes are kept inside the string token in
+//! all tokens reproduces the source. Identifiers are strict Unicode 17.0.0
+//! XID_Start/XID_Continue (generated tables in
+//! [`crate::unicode17_tables`], Perl 17.0.0 UCD via
+//! `tools/gen_unicode17_xid_ranges.pl`) plus the Nova leading-`_`
+//! extension, capped at 255 bytes. This crate does not check NFC: Rust std
+//! exposes no normalization and the CST preserves source text verbatim, so
+//! a non-NFC identifier lexes here while nova-lexer rejects it (LEX004)
+//! and the Python oracle folds it to NFC -- a documented divergence.
+//! String interpolation holes are kept inside the string token in
 //! this minimal subset; they are not sub-parsed.
 
 use crate::cst::Span;
 use crate::error::{ParseError, Result};
+use crate::unicode17_tables::{XID_CONTINUE_RANGES, XID_START_RANGES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TokenKind {
@@ -164,6 +171,39 @@ fn keyword(word: &str) -> Option<TokenKind> {
     })
 }
 
+fn scalar_in_ranges(ranges: &[(u32, u32)], cp: u32) -> bool {
+    ranges
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Strict Unicode 17.0.0 XID_Start (DerivedCoreProperties), *without* the
+/// Nova `_` extension. Most callers want [`is_xid_start`].
+pub fn is_xid_start_strict(c: char) -> bool {
+    scalar_in_ranges(XID_START_RANGES, c as u32)
+}
+
+/// Nova identifier-start: strict Unicode 17.0.0 XID_Start plus `_`
+/// (U+005F), the pre-existing Nova extension (`_x1`, the `_` pattern arm).
+/// Strict XID_Start itself excludes `_`; see [`is_xid_start_strict`].
+pub fn is_xid_start(c: char) -> bool {
+    c == '_' || is_xid_start_strict(c)
+}
+
+/// Unicode 17.0.0 XID_Continue (DerivedCoreProperties). Note this already
+/// contains `_` (U+005F), digits, and combining marks.
+pub fn is_xid_continue(c: char) -> bool {
+    scalar_in_ranges(XID_CONTINUE_RANGES, c as u32)
+}
+
 struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -177,11 +217,13 @@ impl<'a> Lexer<'a> {
         self.src[self.pos..].chars().next()
     }
     fn peek2(&self) -> &'a str {
-        if self.pos + 2 <= self.src.len() {
-            &self.src[self.pos..self.pos + 2]
-        } else {
-            &self.src[self.pos..]
-        }
+        // First two *chars* (not bytes): slicing pos..pos+2 panics inside
+        // a multi-byte scalar such as U+1E6C0 (4 bytes) or U+00B2 (2 bytes
+        // at an odd offset). Callers only compare against the ASCII
+        // two-char operators "//" / "/*", so a longer slice never matches.
+        let rest = &self.src[self.pos..];
+        let end: usize = rest.chars().take(2).map(|c| c.len_utf8()).sum();
+        &rest[..end]
     }
     fn bump(&mut self) -> Option<char> {
         let c = self.peek_char()?;
@@ -287,9 +329,9 @@ pub fn tokenize<'a>(source: &'a str) -> Result<Vec<Token>> {
             toks.push(mk(TokenKind::ByteStr, &lx, &mut trivia));
             continue;
         }
-        if c.is_alphabetic() || c == '_' {
+        if is_xid_start(c) {
             while let Some(ch) = lx.peek_char() {
-                if ch.is_alphanumeric() || ch == '_' {
+                if is_xid_continue(ch) {
                     lx.bump();
                 } else {
                     break;

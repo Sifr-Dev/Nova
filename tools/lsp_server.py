@@ -13,13 +13,16 @@ Implements a deliberately small, stdlib-only subset of LSP 3.17:
   * ``textDocument/completion`` -- keywords + primitive types +
     builtins + identifiers declared in the open document, filtered by
     the prefix word at the cursor (not member-aware)
-  * ``textDocument/formatting`` -- canonical Nova form per SPEC-0001:
-    indent 4, width 100 scalars, LF, single trailing newline,
-    trailing comma on wrapped/multiline ``()``/``[]`` and never on a
-    single-line ``()``/``[]``/``{}`` that both opens and closes on the
-    line.  This is a line-based re-indenter/wrapper, not the lossless
-    CST formatter: it preserves tokens and in-line spacing, and does
-    not rewrap a single over-width atom with no wrappable comma.
+  * ``textDocument/formatting`` -- delegates to ``tools/nova_fmt.py``'s
+    ``format_text`` (loaded by path from alongside this file), so LSP
+    formatting is byte-identical to the CLI: indent 4, width 100
+    scalars, LF, single trailing newline, trailing commas (multiline
+    ``()``/``[]``/``{}`` lists and generic ``<>`` lists, never on a
+    single-line list), grouped std/external/local import sorting,
+    wrapping of over-width lines at commas/operators/``.``, and the
+    ``nova_fmt`` semicolon fixes.  If ``nova_fmt.py`` is missing or
+    fails to load, a built-in line-based fallback formatter (the
+    previous heuristic) is used so the server still formats.
 
 Diagnostics are a heuristic only: Nova requires ``;`` after simple
 statements and forbids it after block statements, with no ASI
@@ -43,6 +46,7 @@ without a preceding ``shutdown``.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -392,8 +396,67 @@ def compute_diagnostics(text: str) -> list[dict]:
 
 
 # ----------------------------------------------------------------------
-# formatting: canonical indent 4 / width 100, LF, idempotent
+# formatting: delegate to tools/nova_fmt.format_text when available
+# (byte-identical to the CLI); the heuristic below is only a fallback
+# for a standalone copy of this file without nova_fmt.py alongside it.
 # ----------------------------------------------------------------------
+
+_NOVA_FMT_PATH = Path(__file__).resolve().parent / "nova_fmt.py"
+
+
+def _load_nova_fmt(path: Path = _NOVA_FMT_PATH):
+    """Load ``nova_fmt`` by file path, or None if unavailable.
+
+    A distinct module name is used (and registered in ``sys.modules``
+    before execution, as its dataclasses look the module up by name)
+    so this never clobbers a ``nova_fmt`` module loaded by the caller.
+    """
+    if not path.is_file():
+        log("nova_fmt not found at", path, "; using fallback formatter")
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_nova_lsp_nova_fmt", path)
+        if spec is None or spec.loader is None:
+            log("cannot load nova_fmt from", path,
+                "; using fallback formatter")
+            return None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+    except Exception as exc:  # missing/broken formatter must not kill LSP
+        log("failed to load nova_fmt:", repr(exc),
+            "; using fallback formatter")
+        return None
+    if not callable(getattr(module, "format_text", None)):
+        log("nova_fmt at", path, "has no format_text;"
+            " using fallback formatter")
+        return None
+    return module
+
+
+_nova_fmt_module = _load_nova_fmt()
+
+
+def format_text(text: str) -> str:
+    """Format via ``nova_fmt.format_text``; fall back if unavailable.
+
+    Delegation makes LSP output byte-identical to
+    ``python3 tools/nova_fmt.py --format`` -- including wrapping at
+    operators/dots (not just commas), trailing-comma fixes beyond
+    ``()``/``[]`` (enum/struct/match/generic lists), grouped import
+    sorting, and semicolon fixes.  The local heuristic is used only
+    when ``nova_fmt`` could not be loaded or raises.
+    """
+    module = _nova_fmt_module
+    if module is not None:
+        try:
+            return module.format_text(text)
+        except Exception as exc:
+            log("nova_fmt.format_text failed:", repr(exc),
+                "; using fallback formatter")
+    return _format_text_fallback(text)
+
 
 _MATCH_CLOSE = {"(": ")", "[": "]", "{": "}"}
 _MATCH_OPEN = {v: k for k, v in _MATCH_CLOSE.items()}
@@ -522,7 +585,10 @@ def _wrapped_lines(content: str, level: int) -> list[tuple[int, str]] | None:
     return out
 
 
-def format_text(text: str) -> str:
+def _format_text_fallback(text: str) -> str:
+    """Pre-delegation heuristic: re-indent, comma-wrap, LF. Kept only
+    for the no-``nova_fmt`` case; it does not sort imports, wrap at
+    operators/dots, or fix semicolons/trailing commas like the CLI."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     out: list[str] = []
     brace_depth = paren_depth = bracket_depth = 0

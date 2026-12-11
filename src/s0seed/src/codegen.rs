@@ -2,31 +2,78 @@
 //! mirroring the Python `src/codegen/compiler.py` general path:
 //! expression results in RAX, right operands in RCX (left operand
 //! spilled with `push`/`pop`), params/locals in `[rbp - slot]`
-//! slots, SysV register calling convention (max 6 args), and a
-//! runtime itoa scratch buffer in the frame for `print(i64)`.
+//! slots, SysV register calling convention (max 6 args).
 //!
-//! Deliberate divergences from the Python general path, both toward
+//! Runtime representation (narrowed subset, see `README.md`):
+//! every value occupies one 8-byte slot. Extended values are
+//! pointers (held in an i64 slot) into a bump-arena obtained with
+//! `mmap` at process entry (256 KiB, `PROT_READ|PROT_WRITE`,
+//! `MAP_PRIVATE|MAP_ANONYMOUS`; BOOTSTRAP SS8 tier syscall 9), or
+//! into read-only data for string literals:
+//! * `str` — `[+0]=byte_len, [+8..]=bytes, NUL after` (the NUL is
+//!   not counted; `len()` returns the header = byte length).
+//! * `Array[T]` — `[+0]=elem_count, [+8+8*i]=element slot`.
+//! * `struct` — field `i` at `[+8*i]`, no header. Assignment copies
+//!   the pointer (aliasing records), not a deep value copy; this is
+//!   documented narrowed semantics, not GRAMMAR move/copy rules.
+//!
+//! The bump cursor lives in RBX and the arena end in R12 for the
+//! whole process; R13/R14/R15 are reserved scratch for the file /
+//! concat / slice helpers. No other generated code uses RBX or
+//! R12-R15, so no callee-save juggling is needed around calls
+//! between generated functions. The arena is never freed
+//! (`bump_alloc` has no free; exhaustion traps 101).
+//!
+//! Deliberate divergences from the Python general path, all toward
 //! the O0 oracle / BOOTSTRAP semantics:
 //! * checked `i64` arithmetic: overflow, division/modulo by zero and
 //!   `i64::MIN / -1` jump to a trap stub exiting with code 101
-//!   (never wrap; cf. SPEC-0001 Numerics, BOOTSTRAP BS-O3). The
-//!   Python path relies on hardware `#DE` for division only.
+//!   (never wrap; cf. SPEC-0001 Numerics, BOOTSTRAP BS-O3).
 //! * `print` of a `Bool`-typed expression prints `true`/`false`
 //!   (oracle Display), not `1`/`0`. `Bool` literals go through the
-//!   same runtime branch.
-//! * assignment to an immutable `let` is a compile error (the oracle
-//!   traps it; a real checker rejects it statically).
+//!   same runtime branch. `print` of a `str` value writes its bytes
+//!   plus `\n` (oracle Display + newline).
+//! * assignment to an immutable `let` is a compile error (the
+//!   oracle traps it; a real checker rejects it statically).
+//! * string indexing yields the byte value (i64 0..=255); string
+//!   assignment through an index is rejected (strings immutable).
+//!   String `+` concatenates and `==`/`!=` compare contents
+//!   (oracle semantics); ordering comparisons on strings are
+//!   rejected in this subset.
 //!
-//! `print` is a statement, not an expression. String literals are
-//! accepted only as a `print(...)` argument.
+//! `print` is a statement, not an expression. The other intrinsics
+//! (`len`, `bump_alloc`, `read_file`, `write_file`) are value
+//! expressions and their names are reserved (user `fn`s may not
+//! redefine them).
 
 use crate::asm::*;
-use crate::parser::{BinOp, Block, Else, Expr, FnDecl, Program, Stmt, Ty, UnaryOp};
+use crate::parser::{
+    BinOp, Block, CtorArgs, Else, Expr, FnDecl, MatchArm, Pattern, PatternCtorArgs, Program,
+    Stmt, Ty, UnaryOp, VariantPayload,
+};
 use crate::{codegen_error, Result};
 
 const ENTRY_LABEL: &str = "__s0_entry";
 const TRAP_LABEL: &str = "__s0_trap";
 const RESERVED_PREFIX: &str = "__s0_";
+
+/// Bump arena size mapped at entry (bytes).
+const ARENA_SIZE: i64 = 262_144;
+/// Hard cap on `read_file` content bytes (narrowed subset).
+const READ_CAP: i64 = 65_536;
+
+/// Builtin expression/statement names user fns may not redefine.
+const BUILTIN_NAMES: &[&str] = &[
+    "print",
+    "len",
+    "bump_alloc",
+    "read_file",
+    "write_file",
+    "Ok",
+    "Err",
+    "Some",
+    "None",
+];
 
 /// Effects a declaration may list in this subset (BOOTSTRAP SS3.1).
 /// Parsed and membership-checked; not otherwise enforced.
@@ -43,28 +90,269 @@ const ALLOWED_EFFECTS: &[&str] = &[
     "FsMetadata",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TyKind {
     I64,
     Bool,
     Unit,
+    Str,
+    Array(Box<TyKind>),
+    Struct(String),
+    Enum(String),
+    Option(Box<TyKind>),
+    Result(Box<TyKind>, Box<TyKind>),
 }
 
-fn ty_kind(ty: &Ty, what: &str) -> Result<TyKind> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PayloadKind {
+    Unit,
+    Tuple(Vec<TyKind>),
+    Struct(Vec<(String, TyKind)>),
+}
+
+#[derive(Debug, Clone)]
+struct VariantResolved {
+    name: String,
+    payload: PayloadKind,
+}
+
+type EnumRegistry = Vec<(String, Vec<VariantResolved>)>;
+
+#[derive(Debug, Clone)]
+struct VariantInfo {
+    name: String,
+    tag: i64,
+    /// `(field_name, type)`; name is `Some` for struct payloads.
+    fields: Vec<(Option<String>, TyKind)>,
+    is_struct: bool,
+}
+
+#[derive(Debug, Clone)]
+struct EnumInfo {
+    display: String,
+    variants: Vec<VariantInfo>,
+}
+
+impl EnumInfo {
+    fn max_payload(&self) -> usize {
+        self.variants.iter().map(|v| v.fields.len()).max().unwrap_or(0)
+    }
+    fn variant(&self, name: &str) -> Option<&VariantInfo> {
+        self.variants.iter().find(|v| v.name == name)
+    }
+}
+
+const RESERVED_TYPE_NAMES: &[&str] = &[
+    "i64", "Bool", "bool", "Unit", "str", "String", "Array", "Result", "Option",
+];
+
+fn resolve_ty(
+    ty: &Ty,
+    struct_names: &[String],
+    enum_names: &[String],
+    what: &str,
+) -> Result<TyKind> {
     match ty {
         Ty::I64 => Ok(TyKind::I64),
         Ty::Bool => Ok(TyKind::Bool),
         Ty::Unit => Ok(TyKind::Unit),
-        Ty::Other(name) => Err(codegen_error(format!(
-            "outside the S0 subset: {what} has type `{name}` (only i64/Bool/() supported)"
-        ))),
+        Ty::Str => Ok(TyKind::Str),
+        Ty::Array { elem, .. } => Ok(TyKind::Array(Box::new(resolve_ty(
+            elem,
+            struct_names,
+            enum_names,
+            what,
+        )?))),
+        Ty::Result { ok, err } => Ok(TyKind::Result(
+            Box::new(resolve_ty(ok, struct_names, enum_names, what)?),
+            Box::new(resolve_ty(err, struct_names, enum_names, what)?),
+        )),
+        Ty::Option { elem } => Ok(TyKind::Option(Box::new(resolve_ty(
+            elem,
+            struct_names,
+            enum_names,
+            what,
+        )?))),
+        Ty::Other(name) => {
+            if struct_names.iter().any(|n| n == name) {
+                Ok(TyKind::Struct(name.clone()))
+            } else if enum_names.iter().any(|n| n == name) {
+                Ok(TyKind::Enum(name.clone()))
+            } else if name == "Result" || name == "Option" {
+                Err(codegen_error(format!(
+                    "outside the S0 subset: {what} has bare type `{name}` (use `{}`)",
+                    if name == "Result" {
+                        "Result<T, E>"
+                    } else {
+                        "Option<T>"
+                    }
+                )))
+            } else {
+                Err(codegen_error(format!(
+                    "outside the S0 subset: {what} has type `{name}` (only i64/Bool/()/str/Array[...]/declared structs/enums/Result<..>/Option<..> supported)"
+                )))
+            }
+        }
     }
 }
 
-fn ret_ty_kind(ret: &Option<Ty>, fn_name: &str) -> Result<TyKind> {
+fn build_enum_registry(
+    prog: &Program,
+    struct_names: &[String],
+    enum_names: &[String],
+) -> Result<EnumRegistry> {
+    let mut out: EnumRegistry = Vec::new();
+    for e in &prog.enums {
+        if out.iter().any(|(n, _)| n == &e.name) {
+            return Err(codegen_error(format!(
+                "duplicate enum `{}` declaration",
+                e.name
+            )));
+        }
+        if struct_names.iter().any(|n| n == &e.name) {
+            return Err(codegen_error(format!(
+                "enum `{}` collides with struct `{}` (one name, one namespace in the S0 subset)",
+                e.name, e.name
+            )));
+        }
+        if BUILTIN_NAMES.contains(&e.name.as_str())
+            || RESERVED_TYPE_NAMES.contains(&e.name.as_str())
+        {
+            return Err(codegen_error(format!(
+                "enum name `{}` is reserved in the S0 subset",
+                e.name
+            )));
+        }
+        let mut variants: Vec<VariantResolved> = Vec::new();
+        for v in &e.variants {
+            if variants.iter().any(|x: &VariantResolved| x.name == v.name) {
+                return Err(codegen_error(format!(
+                    "duplicate variant `{}` in enum `{}`",
+                    v.name, e.name
+                )));
+            }
+            if matches!(v.name.as_str(), "Ok" | "Err" | "Some" | "None") {
+                return Err(codegen_error(format!(
+                    "enum variant `{}` in enum `{}` is reserved for the builtin Result/Option constructors in the S0 subset",
+                    v.name, e.name
+                )));
+            }
+            if v.name.starts_with(RESERVED_PREFIX) {
+                return Err(codegen_error(format!(
+                    "enum variant name `{}` is reserved (prefix `{RESERVED_PREFIX}`)",
+                    v.name
+                )));
+            }
+            let payload = match &v.payload {
+                VariantPayload::Unit => PayloadKind::Unit,
+                VariantPayload::Tuple(tys) => {
+                    let mut out_tys = Vec::new();
+                    for t in tys {
+                        out_tys.push(resolve_ty(
+                            t,
+                            struct_names,
+                            enum_names,
+                            &format!("payload of variant `.{} ` of enum `{}`", v.name, e.name),
+                        )?);
+                    }
+                    PayloadKind::Tuple(out_tys)
+                }
+                VariantPayload::Struct(fields) => {
+                    let mut out_fields: Vec<(String, TyKind)> = Vec::new();
+                    for (fname, fty) in fields {
+                        if out_fields.iter().any(|(n, _)| n == fname) {
+                            return Err(codegen_error(format!(
+                                "duplicate field `{fname}` in struct variant `.{} ` of enum `{}`",
+                                v.name, e.name
+                            )));
+                        }
+                        out_fields.push((
+                            fname.clone(),
+                            resolve_ty(
+                                fty,
+                                struct_names,
+                                enum_names,
+                                &format!(
+                                    "field `{fname}` of struct variant `.{} ` of enum `{}`",
+                                    v.name, e.name
+                                ),
+                            )?,
+                        ));
+                    }
+                    PayloadKind::Struct(out_fields)
+                }
+            };
+            variants.push(VariantResolved {
+                name: v.name.clone(),
+                payload,
+            });
+        }
+        out.push((e.name.clone(), variants));
+    }
+    Ok(out)
+}
+
+type StructRegistry = Vec<(String, Vec<(String, TyKind)>)>;
+
+fn build_registry(prog: &Program, enum_names: &[String]) -> Result<StructRegistry> {
+    let names: Vec<String> = prog.structs.iter().map(|s| s.name.clone()).collect();
+    let mut out: StructRegistry = Vec::new();
+    for s in &prog.structs {
+        if out.iter().any(|(n, _)| n == &s.name) {
+            return Err(codegen_error(format!(
+                "duplicate struct `{}` declaration",
+                s.name
+            )));
+        }
+        if enum_names.iter().any(|n| n == &s.name) {
+            return Err(codegen_error(format!(
+                "struct `{}` collides with enum `{}` (one name, one namespace in the S0 subset)",
+                s.name, s.name
+            )));
+        }
+        if BUILTIN_NAMES.contains(&s.name.as_str())
+            || RESERVED_TYPE_NAMES.contains(&s.name.as_str())
+        {
+            return Err(codegen_error(format!(
+                "struct name `{}` is reserved in the S0 subset",
+                s.name
+            )));
+        }
+        let mut fields: Vec<(String, TyKind)> = Vec::new();
+        for (fname, fty) in &s.fields {
+            if fields.iter().any(|(n, _)| n == fname) {
+                return Err(codegen_error(format!(
+                    "duplicate field `{fname}` in struct `{}`",
+                    s.name
+                )));
+            }
+            let kind = resolve_ty(
+                fty,
+                &names,
+                enum_names,
+                &format!("field `{fname}` of struct `{}`", s.name),
+            )?;
+            fields.push((fname.clone(), kind));
+        }
+        out.push((s.name.clone(), fields));
+    }
+    Ok(out)
+}
+
+fn ret_ty_kind(
+    ret: &Option<Ty>,
+    fn_name: &str,
+    struct_names: &[String],
+    enum_names: &[String],
+) -> Result<TyKind> {
     match ret {
         None => Ok(TyKind::Unit),
-        Some(t) => ty_kind(t, &format!("return type of fn `{fn_name}`()")),
+        Some(t) => resolve_ty(
+            t,
+            struct_names,
+            enum_names,
+            &format!("return type of fn `{fn_name}`()"),
+        ),
     }
 }
 
@@ -81,6 +369,7 @@ struct FnCtx {
     next_slot: i32,
     scratch_end: i32,
     ret_label: String,
+    ret_ty: TyKind,
     loops: Vec<(String, String)>, // (break, continue)
 }
 
@@ -98,6 +387,17 @@ fn lookup<'a>(ctx: &'a FnCtx, name: &str) -> Result<&'a VarInfo> {
         })
 }
 
+/// Name of the root variable of a place expression, if any.
+fn place_root(place: &Expr) -> Option<String> {
+    match place {
+        Expr::Var(n) => Some(n.clone()),
+        Expr::Field { base, .. } => place_root(base),
+        Expr::Index { base, .. } => place_root(base),
+        Expr::Slice { base, .. } => place_root(base),
+        _ => None,
+    }
+}
+
 fn count_lets_block(block: &Block) -> usize {
     let mut n: usize = block.stmts.iter().map(count_lets_stmt).sum();
     if let Some(tail) = &block.tail {
@@ -109,7 +409,9 @@ fn count_lets_block(block: &Block) -> usize {
 fn count_lets_stmt(stmt: &Stmt) -> usize {
     match stmt {
         Stmt::Let { value, .. } => 1 + count_lets_expr(value),
-        Stmt::Assign { value, .. } => count_lets_expr(value),
+        Stmt::Assign { place, value, .. } => {
+            count_lets_expr(place) + count_lets_expr(value)
+        }
         Stmt::Return(Some(e)) => count_lets_expr(e),
         Stmt::Return(None) => 0,
         Stmt::While { cond, body } => count_lets_expr(cond) + count_lets_block(body),
@@ -134,11 +436,88 @@ fn count_lets_expr(expr: &Expr) -> usize {
         Expr::Binary { left, right, .. } => count_lets_expr(left) + count_lets_expr(right),
         Expr::Unary { expr, .. } => count_lets_expr(expr),
         Expr::Call { args, .. } => args.iter().map(count_lets_expr).sum(),
+        Expr::Field { base, .. } => count_lets_expr(base),
+        Expr::Index { base, index } => count_lets_expr(base) + count_lets_expr(index),
+        Expr::Slice { base, lo, hi } => {
+            count_lets_expr(base)
+                + lo.as_ref().map(|e| count_lets_expr(e)).unwrap_or(0)
+                + hi.as_ref().map(|e| count_lets_expr(e)).unwrap_or(0)
+        }
+        Expr::ArrayLit(elems) => elems.iter().map(count_lets_expr).sum(),
+        Expr::StructLit { fields, .. } => {
+            fields.iter().map(|(_, e)| count_lets_expr(e)).sum()
+        }
+        Expr::Unit => 0,
+        Expr::Fail(e) | Expr::Try(e) => count_lets_expr(e),
+        Expr::Ctor { args, .. } => match args {
+            CtorArgs::Unit => 0,
+            CtorArgs::Tuple(args) => args.iter().map(count_lets_expr).sum(),
+            CtorArgs::Struct(fields) => fields.iter().map(|(_, e)| count_lets_expr(e)).sum(),
+        },
+        Expr::Match { scrutinee, arms } => {
+            // 1 scrutinee temp slot + over-counted binding slots per
+            // alternative (frame sizing only needs an upper bound).
+            let mut n = 1 + count_lets_expr(scrutinee);
+            for arm in arms {
+                for alt in &arm.alternatives {
+                    n += count_pattern_binds(alt);
+                }
+                if let Some(g) = &arm.guard {
+                    n += count_lets_expr(g);
+                }
+                n += count_lets_expr(&arm.result);
+            }
+            n
+        }
         _ => 0,
     }
 }
 
+fn count_pattern_binds(pat: &Pattern) -> usize {
+    match pat {
+        Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) | Pattern::Str(_) | Pattern::Unit => 0,
+        Pattern::Bind(_) => 1,
+        Pattern::At { sub, .. } => 1 + count_pattern_binds(sub),
+        Pattern::Ctor { args, .. } => match args {
+            PatternCtorArgs::Unit => 0,
+            PatternCtorArgs::Tuple(subs) => subs.iter().map(count_pattern_binds).sum(),
+            PatternCtorArgs::Struct { fields, .. } => {
+                fields.iter().map(|(_, p)| count_pattern_binds(p)).sum()
+            }
+        },
+        Pattern::Struct { fields, .. } => fields.iter().map(|(_, p)| count_pattern_binds(p)).sum(),
+        Pattern::Or(alts) => alts.iter().map(count_pattern_binds).sum(),
+    }
+}
+
+fn ctor_form_fits(v: &VariantInfo, form: &CtorArgs) -> bool {
+    match form {
+        CtorArgs::Unit => v.fields.is_empty(),
+        CtorArgs::Tuple(args) => {
+            !v.is_struct && args.len() == v.fields.len()
+        }
+        CtorArgs::Struct(fields) => {
+            if !v.is_struct || fields.len() != v.fields.len() {
+                return false;
+            }
+            let mut names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+            names.sort();
+            let mut declared: Vec<&str> = v
+                .fields
+                .iter()
+                .filter_map(|(n, _)| n.as_deref())
+                .collect();
+            declared.sort();
+            names == declared && names.iter().enumerate().all(|(i, n)| *n == declared[i])
+        }
+    }
+}
+
 fn validate_program(prog: &Program) -> Result<()> {
+    let enum_names: Vec<String> = prog.enums.iter().map(|e| e.name.clone()).collect();
+    let registry = build_registry(prog, &enum_names)?;
+    let struct_names: Vec<String> = registry.iter().map(|(n, _)| n.clone()).collect();
+    build_enum_registry(prog, &struct_names, &enum_names)?;
     if prog.fns.is_empty() {
         return Err(codegen_error(
             "outside the S0 subset: program has no fn main()",
@@ -157,10 +536,23 @@ fn validate_program(prog: &Program) -> Result<()> {
         if f.name == "main" {
             has_main = true;
         }
-        if f.name == "print" {
-            return Err(codegen_error(
-                "fn print() is reserved by the S0 subset (print is a builtin statement)",
-            ));
+        if BUILTIN_NAMES.contains(&f.name.as_str()) {
+            return Err(codegen_error(format!(
+                "fn {}() is reserved by the S0 subset (builtin intrinsic)",
+                f.name
+            )));
+        }
+        if struct_names.contains(&f.name) {
+            return Err(codegen_error(format!(
+                "fn `{}`() collides with struct `{}` (one name, one namespace in the S0 subset)",
+                f.name, f.name
+            )));
+        }
+        if enum_names.contains(&f.name) {
+            return Err(codegen_error(format!(
+                "fn `{}`() collides with enum `{}` (one name, one namespace in the S0 subset)",
+                f.name, f.name
+            )));
         }
         if f.name.starts_with(RESERVED_PREFIX) {
             return Err(codegen_error(format!(
@@ -184,13 +576,32 @@ fn validate_program(prog: &Program) -> Result<()> {
                     p.name, f.name
                 )));
             }
+            if struct_names.contains(&p.name) {
+                return Err(codegen_error(format!(
+                    "parameter `{}` of fn `{}`() shadows struct `{}` (struct-literal syntax would be ambiguous)",
+                    p.name, f.name, p.name
+                )));
+            }
             pnames.push(&p.name);
-            ty_kind(
+            resolve_ty(
                 &p.ty,
+                &struct_names,
+                &enum_names,
                 &format!("parameter `{}` of fn `{}`()", p.name, f.name),
             )?;
         }
-        ret_ty_kind(&f.ret, &f.name)?;
+        let rk = ret_ty_kind(&f.ret, &f.name, &struct_names, &enum_names)?;
+        let main_ok = matches!(rk, TyKind::I64 | TyKind::Bool | TyKind::Unit)
+            || matches!(
+                &rk,
+                TyKind::Result(ok, _)
+                    if matches!(ok.as_ref(), TyKind::I64 | TyKind::Bool | TyKind::Unit)
+            );
+        if f.name == "main" && !main_ok {
+            return Err(codegen_error(
+                "fn main() return type must be i64/Bool/Unit or Result<i64/Bool/Unit, E> in the S0 subset (its Ok value becomes the exit code; Err exits 101)",
+            ));
+        }
         for atom in &f.effects {
             if !ALLOWED_EFFECTS.contains(&atom.as_str()) {
                 return Err(codegen_error(format!(
@@ -218,6 +629,10 @@ struct Compiler<'a> {
     prog: &'a Program,
     asm: Assembler,
     counter: usize,
+    structs: StructRegistry,
+    struct_names: Vec<String>,
+    enums: EnumRegistry,
+    enum_names: Vec<String>,
 }
 
 impl<'a> Compiler<'a> {
@@ -230,13 +645,685 @@ impl<'a> Compiler<'a> {
         self.prog.fns.iter().find(|f| f.name == name)
     }
 
+    fn field_offset(&self, struct_name: &str, field: &str) -> Result<(i32, TyKind)> {
+        let fields = self
+            .structs
+            .iter()
+            .find(|(n, _)| n == struct_name)
+            .map(|(_, f)| f.clone())
+            .ok_or_else(|| {
+                codegen_error(format!("unknown struct `{struct_name}` in the S0 subset"))
+            })?;
+        fields
+            .iter()
+            .position(|(n, _)| n == field)
+            .map(|i| ((i as i32) * 8, fields[i].1.clone()))
+            .ok_or_else(|| {
+                codegen_error(format!(
+                    "struct `{struct_name}` has no field `{field}` in the S0 subset"
+                ))
+            })
+    }
+
+    fn enum_info_for_type(&self, ty: &TyKind) -> Result<EnumInfo> {
+        let mk = |display: &str, variants: Vec<VariantInfo>| EnumInfo {
+            display: display.to_string(),
+            variants,
+        };
+        match ty {
+            TyKind::Enum(name) => {
+                let vars = self
+                    .enums
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.clone())
+                    .ok_or_else(|| {
+                        codegen_error(format!("unknown enum `{name}` in the S0 subset"))
+                    })?;
+                let mut out = Vec::new();
+                for (tag, v) in vars.iter().enumerate() {
+                    let (fields, is_struct) = match &v.payload {
+                        PayloadKind::Unit => (Vec::new(), false),
+                        PayloadKind::Tuple(tys) => (
+                            tys.iter().map(|t| (None, t.clone())).collect(),
+                            false,
+                        ),
+                        PayloadKind::Struct(fields) => (
+                            fields
+                                .iter()
+                                .map(|(n, t)| (Some(n.clone()), t.clone()))
+                                .collect(),
+                            true,
+                        ),
+                    };
+                    out.push(VariantInfo {
+                        name: v.name.clone(),
+                        tag: tag as i64,
+                        fields,
+                        is_struct,
+                    });
+                }
+                Ok(mk(name, out))
+            }
+            TyKind::Option(elem) => Ok(mk(
+                &format!("Option<{}>", vty_name(elem)),
+                vec![
+                    VariantInfo {
+                        name: "Some".to_string(),
+                        tag: 0,
+                        fields: vec![(None, (**elem).clone())],
+                        is_struct: false,
+                    },
+                    VariantInfo {
+                        name: "None".to_string(),
+                        tag: 1,
+                        fields: Vec::new(),
+                        is_struct: false,
+                    },
+                ],
+            )),
+            TyKind::Result(ok, err) => Ok(mk(
+                &format!("Result<{}, {}>", vty_name(ok), vty_name(err)),
+                vec![
+                    VariantInfo {
+                        name: "Ok".to_string(),
+                        tag: 0,
+                        fields: vec![(None, (**ok).clone())],
+                        is_struct: false,
+                    },
+                    VariantInfo {
+                        name: "Err".to_string(),
+                        tag: 1,
+                        fields: vec![(None, (**err).clone())],
+                        is_struct: false,
+                    },
+                ],
+            )),
+            other => Err(codegen_error(format!(
+                "type `{}` is not an enum/Result/Option type in the S0 subset",
+                vty_name(other)
+            ))),
+        }
+    }
+
+    fn is_enum_like(ty: &TyKind) -> bool {
+        matches!(ty, TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _))
+    }
+
+    /// Resolve a constructor by (unique) variant name + form. Returns
+    /// `(enum_type_for_display, variant, max_payload, builtin_name)`.
+    /// Builtin payload types in `variant.fields` are placeholders;
+    /// `infer` computes the real `Result`/`Option` type from arguments.
+    fn resolve_ctor(
+        &self,
+        name: &str,
+        form: &CtorArgs,
+    ) -> Result<(String, VariantInfo, usize, Option<String>)> {
+        let mut candidates: Vec<(String, VariantInfo, usize, Option<String>)> = Vec::new();
+        let mut seen_elsewhere: Vec<String> = Vec::new();
+        for ename in &self.enum_names {
+            let info = self.enum_info_for_type(&TyKind::Enum(ename.clone()))?;
+            if let Some(v) = info.variant(name) {
+                seen_elsewhere.push(ename.clone());
+                if ctor_form_fits(&v.clone(), form) {
+                    candidates.push((
+                        ename.clone(),
+                        v.clone(),
+                        info.max_payload(),
+                        None,
+                    ));
+                }
+            }
+        }
+        let builtin_specs: Vec<(&str, &str, Vec<VariantInfo>, usize)> = vec![
+            (
+                "Some",
+                "Option",
+                vec![VariantInfo {
+                    name: "Some".to_string(),
+                    tag: 0,
+                    fields: vec![(None, TyKind::I64)],
+                    is_struct: false,
+                }],
+                1,
+            ),
+            (
+                "None",
+                "Option",
+                vec![VariantInfo {
+                    name: "None".to_string(),
+                    tag: 1,
+                    fields: Vec::new(),
+                    is_struct: false,
+                }],
+                1,
+            ),
+            (
+                "Ok",
+                "Result",
+                vec![VariantInfo {
+                    name: "Ok".to_string(),
+                    tag: 0,
+                    fields: vec![(None, TyKind::I64)],
+                    is_struct: false,
+                }],
+                1,
+            ),
+            (
+                "Err",
+                "Result",
+                vec![VariantInfo {
+                    name: "Err".to_string(),
+                    tag: 1,
+                    fields: vec![(None, TyKind::I64)],
+                    is_struct: false,
+                }],
+                1,
+            ),
+        ];
+        for (bname, disp, vars, maxp) in &builtin_specs {
+            if let Some(v) = vars.iter().find(|v| &v.name == name) {
+                seen_elsewhere.push(disp.to_string());
+                if ctor_form_fits(v, form) {
+                    candidates.push((
+                        disp.to_string(),
+                        v.clone(),
+                        *maxp,
+                        Some(bname.to_string()),
+                    ));
+                }
+            }
+        }
+        match candidates.len() {
+            1 => Ok(candidates.into_iter().next().unwrap()),
+            0 => {
+                if !seen_elsewhere.is_empty() {
+                    Err(codegen_error(format!(
+                        "constructor `.{name}` has the wrong payload shape/arity in the S0 subset (declared in: {})",
+                        seen_elsewhere.join(", ")
+                    )))
+                } else {
+                    Err(codegen_error(format!(
+                        "unknown enum variant `.{name}` in the S0 subset (no declared enum or builtin Result/Option variant with that name)"
+                    )))
+                }
+            }
+            _ => Err(codegen_error(format!(
+                "ambiguous constructor `.{name}` in the S0 subset (variant name is declared by multiple enums; the seed has no expected-type tracking)"
+            ))),
+        }
+    }
+
+    fn collect_pattern_bindings(
+        &self,
+        ty: &TyKind,
+        pat: &Pattern,
+        out: &mut Vec<(String, TyKind)>,
+    ) -> Result<()> {
+        match pat {
+            Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) | Pattern::Str(_)
+            | Pattern::Unit => {
+                match pat {
+                    Pattern::Int(_) if *ty != TyKind::I64 => {
+                        return Err(codegen_error(format!(
+                            "integer pattern against non-i64 type `{}` in match",
+                            vty_name(ty)
+                        )))
+                    }
+                    Pattern::Bool(_) if *ty != TyKind::Bool => {
+                        return Err(codegen_error(format!(
+                            "Bool pattern against non-Bool type `{}` in match",
+                            vty_name(ty)
+                        )))
+                    }
+                    Pattern::Str(_) if *ty != TyKind::Str => {
+                        return Err(codegen_error(format!(
+                            "string pattern against non-str type `{}` in match",
+                            vty_name(ty)
+                        )))
+                    }
+                    Pattern::Unit if *ty != TyKind::Unit => {
+                        return Err(codegen_error(format!(
+                            "unit pattern `()` against non-unit type `{}` in match",
+                            vty_name(ty)
+                        )))
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            Pattern::Bind(name) => {
+                out.push((name.clone(), ty.clone()));
+                Ok(())
+            }
+            Pattern::At { name, sub } => {
+                out.push((name.clone(), ty.clone()));
+                self.collect_pattern_bindings(ty, sub, out)
+            }
+            Pattern::Or(_) => Err(codegen_error(
+                "nested pattern alternatives (`|` inside a pattern) are outside the S0 subset (arm-level `|` only)",
+            )),
+            Pattern::Ctor { name, args } => {
+                if !Self::is_enum_like(ty) {
+                    return Err(codegen_error(format!(
+                        "constructor pattern `.{name}` against non-enum type `{}` in match",
+                        vty_name(ty)
+                    )));
+                }
+                let info = self.enum_info_for_type(ty)?;
+                let v = info.variant(name).ok_or_else(|| {
+                    codegen_error(format!(
+                        "pattern `.{name}` is not a variant of type `{}` in match",
+                        info.display
+                    ))
+                })?.clone();
+                match (&v.fields.is_empty(), v.is_struct, args) {
+                    (_, _, PatternCtorArgs::Unit) => {
+                        if !v.fields.is_empty() {
+                            return Err(codegen_error(format!(
+                                "pattern `.{name}` needs {} payload pattern(s) for type `{}`",
+                                v.fields.len(),
+                                info.display
+                            )));
+                        }
+                        Ok(())
+                    }
+                    (_, false, PatternCtorArgs::Tuple(subs)) => {
+                        if subs.len() != v.fields.len() {
+                            return Err(codegen_error(format!(
+                                "pattern `.{name}` takes {} payload pattern(s), got {} for type `{}`",
+                                v.fields.len(),
+                                subs.len(),
+                                info.display
+                            )));
+                        }
+                        for (sub, (_, pty)) in subs.iter().zip(v.fields.iter()) {
+                            self.collect_pattern_bindings(pty, sub, out)?;
+                        }
+                        Ok(())
+                    }
+                    (_, true, PatternCtorArgs::Tuple(_)) => Err(codegen_error(format!(
+                        "pattern `.{name}` is a struct variant of type `{}` (use `.{name} {{ ... }}` form)",
+                        info.display
+                    ))),
+                    (_, false, PatternCtorArgs::Struct { .. }) => Err(codegen_error(format!(
+                        "pattern `.{name}` is not a struct variant of type `{}` (use `.{name}(...)` form)",
+                        info.display
+                    ))),
+                    (_, true, PatternCtorArgs::Struct { fields, rest }) => {
+                        let mut seen: Vec<&str> = Vec::new();
+                        for (fname, sub) in fields {
+                            if seen.contains(&fname.as_str()) {
+                                return Err(codegen_error(format!(
+                                    "duplicate field `{fname}` in pattern `.{name}`"
+                                )));
+                            }
+                            seen.push(fname.as_str());
+                            let fty = v
+                                .fields
+                                .iter()
+                                .find(|(n, _)| n.as_deref() == Some(fname.as_str()))
+                                .map(|(_, t)| t.clone())
+                                .ok_or_else(|| {
+                                    codegen_error(format!(
+                                        "pattern `.{name}` has no field `{fname}` for type `{}`",
+                                        info.display
+                                    ))
+                                })?;
+                            self.collect_pattern_bindings(&fty, sub, out)?;
+                        }
+                        if !rest && seen.len() != v.fields.len() {
+                            return Err(codegen_error(format!(
+                                "struct pattern `.{name}` is missing field(s) for type `{}` (add fields or `..`)",
+                                info.display
+                            )));
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            Pattern::Struct { name, fields, rest } => {
+                let sname = match ty {
+                    TyKind::Struct(n) => n.clone(),
+                    other => {
+                        return Err(codegen_error(format!(
+                            "struct pattern `{name}` against non-struct type `{}` in match",
+                            vty_name(other)
+                        )))
+                    }
+                };
+                if &sname != name {
+                    return Err(codegen_error(format!(
+                        "struct pattern `{name}` against value of struct type `{sname}` in match"
+                    )));
+                }
+                let declared = self
+                    .structs
+                    .iter()
+                    .find(|(n, _)| n == &sname)
+                    .map(|(_, f)| f.clone())
+                    .ok_or_else(|| codegen_error(format!("unknown struct `{sname}`")))?;
+                let mut seen: Vec<&str> = Vec::new();
+                for (fname, sub) in fields {
+                    if seen.contains(&fname.as_str()) {
+                        return Err(codegen_error(format!(
+                            "duplicate field `{fname}` in struct pattern `{name}`"
+                        )));
+                    }
+                    seen.push(fname.as_str());
+                    let fty = declared
+                        .iter()
+                        .find(|(n, _)| n == fname)
+                        .map(|(_, t)| t.clone())
+                        .ok_or_else(|| {
+                            codegen_error(format!(
+                                "struct pattern `{name}` has no field `{fname}`"
+                            ))
+                        })?;
+                    self.collect_pattern_bindings(&fty, sub, out)?;
+                }
+                if !rest && seen.len() != declared.len() {
+                    return Err(codegen_error(format!(
+                        "struct pattern `{name}` is missing field(s) (add fields or `..`)"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn pattern_is_total(&self, ty: &TyKind, pat: &Pattern) -> bool {
+        match pat {
+            Pattern::Wildcard | Pattern::Bind(_) => true,
+            Pattern::At { sub, .. } => self.pattern_is_total(ty, sub),
+            Pattern::Or(alts) => alts.iter().any(|a| self.pattern_is_total(ty, a)),
+            Pattern::Unit => *ty == TyKind::Unit,
+            Pattern::Int(_) | Pattern::Bool(_) | Pattern::Str(_) => false,
+            Pattern::Ctor { name, args } => {
+                let info = match self.enum_info_for_type(ty) {
+                    Ok(i) => i,
+                    Err(_) => return false,
+                };
+                if info.variants.len() != 1 {
+                    return false;
+                }
+                let v = match info.variant(name) {
+                    Some(v) => v.clone(),
+                    None => return false,
+                };
+                match args {
+                    PatternCtorArgs::Unit => v.fields.is_empty(),
+                    PatternCtorArgs::Tuple(subs) => {
+                        subs.len() == v.fields.len()
+                            && subs
+                                .iter()
+                                .zip(v.fields.iter())
+                                .all(|(s, (_, t))| self.pattern_is_total(t, s))
+                    }
+                    PatternCtorArgs::Struct { fields, rest } => {
+                        if !v.is_struct {
+                            return false;
+                        }
+                        let _ = rest;
+                        v.fields.iter().all(|(fname, fty)| {
+                            let fname = fname.as_ref().unwrap();
+                            match fields.iter().find(|(n, _)| n == fname) {
+                                Some((_, sub)) => self.pattern_is_total(fty, sub),
+                                None => *rest,
+                            }
+                        })
+                    }
+                }
+            }
+            Pattern::Struct { name, fields, rest } => {
+                let declared = match self
+                    .structs
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, f)| f.clone())
+                {
+                    Some(d) => d,
+                    None => return false,
+                };
+                declared.iter().all(|(fname, fty)| {
+                    match fields.iter().find(|(n, _)| n == fname) {
+                        Some((_, sub)) => self.pattern_is_total(fty, sub),
+                        None => *rest,
+                    }
+                })
+            }
+        }
+    }
+
+    fn strip_at<'p>(&self, pat: &'p Pattern) -> &'p Pattern {
+        match pat {
+            Pattern::At { sub, .. } => self.strip_at(sub),
+            other => other,
+        }
+    }
+
+    /// Validate pattern shapes/bindings and static exhaustiveness.
+    /// Guarded arms never count toward exhaustiveness.
+    fn validate_match(&self, sty: &TyKind, arms: &[MatchArm]) -> Result<()> {
+        if arms.is_empty() {
+            return Err(codegen_error(format!(
+                "non-exhaustive match on `{}`: match has no arms",
+                vty_name(sty)
+            )));
+        }
+        for arm in arms {
+            let mut expected: Option<Vec<(String, TyKind)>> = None;
+            for alt in &arm.alternatives {
+                let mut binds: Vec<(String, TyKind)> = Vec::new();
+                self.collect_pattern_bindings(sty, alt, &mut binds)?;
+                let mut names: Vec<&str> = Vec::new();
+                for (n, _) in &binds {
+                    if names.contains(&n.as_str()) {
+                        return Err(codegen_error(format!(
+                            "duplicate binding `{n}` in match pattern"
+                        )));
+                    }
+                    names.push(n.as_str());
+                }
+                match &expected {
+                    None => expected = Some(binds),
+                    Some(exp) => {
+                        let mut a = exp.clone();
+                        let mut b = binds.clone();
+                        a.sort();
+                        b.sort();
+                        if a != b {
+                            return Err(codegen_error(
+                                "match arm alternatives must bind the same names with the same types in the S0 subset",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // Exhaustiveness.
+        let any_total = arms.iter().filter(|a| a.guard.is_none()).any(|a| {
+            a.alternatives
+                .iter()
+                .any(|p| self.pattern_is_total(sty, p))
+        });
+        if any_total {
+            return Ok(());
+        }
+        let mut missing: Vec<String> = Vec::new();
+        match sty {
+            TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _) => {
+                let info = self.enum_info_for_type(sty)?;
+                for v in &info.variants {
+                    let covered = arms.iter().filter(|a| a.guard.is_none()).any(|a| {
+                        a.alternatives.iter().any(|p| {
+                            matches!(self.strip_at(p), Pattern::Ctor { name, .. } if name == &v.name)
+                        })
+                    });
+                    if !covered {
+                        missing.push(format!(".{}", v.name));
+                    }
+                }
+            }
+            TyKind::Bool => {
+                for b in [true, false] {
+                    let covered = arms.iter().filter(|a| a.guard.is_none()).any(|a| {
+                        a.alternatives
+                            .iter()
+                            .any(|p| matches!(self.strip_at(p), Pattern::Bool(x) if *x == b))
+                    });
+                    if !covered {
+                        missing.push(b.to_string());
+                    }
+                }
+            }
+            TyKind::Unit => {
+                let covered = arms.iter().filter(|a| a.guard.is_none()).any(|a| {
+                    a.alternatives
+                        .iter()
+                        .any(|p| matches!(self.strip_at(p), Pattern::Unit))
+                });
+                if !covered {
+                    missing.push("()".to_string());
+                }
+            }
+            _ => missing.push("a catch-all (`_` or binding) arm".to_string()),
+        }
+        if !missing.is_empty() {
+            return Err(codegen_error(format!(
+                "non-exhaustive match on `{}`: missing {} (guarded arms do not count toward exhaustiveness in the S0 subset)",
+                vty_name(sty),
+                missing.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    fn expr_is_never(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Fail(_) => true,
+            Expr::Match { arms, .. } => {
+                !arms.is_empty() && arms.iter().all(|a| self.expr_is_never(&a.result))
+            }
+            Expr::Block(b) => match &b.tail {
+                Some(t) => self.expr_is_never(t),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Compatibility for the light checks (let annotation / return /
+    /// call argument / fail operand): builtin ctors with an unknown
+    /// type component (`Ok(..)`'s `E`, `Err(..)`'s `T`, `None`'s
+    /// payload) match any expected type in that component, and
+    /// never-typed expressions (`fail`, all-fail matches) match.
+    fn type_compatible(&self, inferred: &TyKind, expected: &TyKind, expr: &Expr) -> bool {
+        if inferred == expected {
+            return true;
+        }
+        if self.expr_is_never(expr) {
+            return true;
+        }
+        let (kind, arg): (Option<&str>, Option<&Expr>) = match expr {
+            Expr::Ctor { name, args } => match args {
+                CtorArgs::Tuple(a) if a.len() == 1 => (Some(name.as_str()), Some(&a[0])),
+                CtorArgs::Unit => (Some("None"), None),
+                _ => (None, None),
+            },
+            Expr::Call { name, args } if args.len() == 1 => {
+                (Some(name.as_str()), Some(&args[0]))
+            }
+            Expr::Call { name, args } if name == "None" && args.is_empty() => {
+                (Some("None"), None)
+            }
+            Expr::Var(name) if name == "None" => (Some("None"), None),
+            _ => (None, None),
+        };
+        match (kind, arg) {
+            (Some("None"), _) => matches!(expected, TyKind::Option(_)),
+            (Some("Some"), Some(a)) => match (inferred, expected) {
+                (TyKind::Option(i), TyKind::Option(e)) => {
+                    self.type_compatible(i, e, a)
+                }
+                _ => false,
+            },
+            (Some("Ok"), Some(a)) => match (inferred, expected) {
+                (TyKind::Result(i, _), TyKind::Result(e, _)) => {
+                    self.type_compatible(i, e, a)
+                }
+                _ => false,
+            },
+            (Some("Err"), Some(a)) => match (inferred, expected) {
+                (TyKind::Result(_, i), TyKind::Result(_, e)) => {
+                    self.type_compatible(i, e, a)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Values are already pushed on the stack in written order
+    /// (`written_offsets` parallel to them). Allocates a
+    /// `[tag][payload slots...]` record (zero-filled slots), stores
+    /// payloads, result pointer in RAX.
+    fn emit_enum_record(&mut self, tag: i64, max_payload: usize, written_offsets: &[i32]) {
+        let size = 8 + 8 * max_payload as i64;
+        self.asm.mov_r64_imm(RAX, size);
+        self.gen_bump_alloc_inplace();
+        self.asm.mov_r64_r64(R10, RAX); // record ptr
+        self.asm.mov_r64_imm(RCX, tag);
+        self.asm.mov_r64_store(R10, 0, RCX);
+        self.asm.mov_r64_imm(RCX, 0);
+        for i in 0..max_payload {
+            self.asm.mov_r64_store(R10, 8 + 8 * i as i32, RCX);
+        }
+        for off in written_offsets.iter().rev() {
+            self.asm.pop_r64(RCX);
+            self.asm.mov_r64_store(R10, *off, RCX);
+        }
+        self.asm.mov_r64_r64(RAX, R10);
+    }
+
     fn compile(mut self) -> Result<Vec<u8>> {
+        // Entry: mmap the bump arena, then call main and exit with
+        // its return value (low 8 bits by OS convention).
         self.asm.label(ENTRY_LABEL);
+        self.asm.mov_r64_imm(RAX, 9); // SYS_mmap
+        self.asm.mov_r64_imm(RDI, 0);
+        self.asm.mov_r64_imm(RSI, ARENA_SIZE);
+        self.asm.mov_r64_imm(RDX, 3); // PROT_READ|PROT_WRITE
+        self.asm.mov_r64_imm(R10, 0x22); // MAP_PRIVATE|MAP_ANONYMOUS
+        self.asm.mov_r64_imm(R8, -1);
+        self.asm.mov_r64_imm(R9, 0);
+        self.asm.syscall();
+        self.asm.mov_r64_imm(R10, -4095);
+        self.asm.cmp_r64_r64(RAX, R10);
+        self.asm.jcc(CC_AE, TRAP_LABEL); // mmap error range -> trap
+        self.asm.mov_r64_r64(RBX, RAX); // bump cursor
+        self.asm.mov_r64_r64(R12, RAX);
+        self.asm.add_r64_imm(R12, ARENA_SIZE); // arena end
         self.asm.call("main");
+        // Result-returning main: Ok(payload) -> exit with payload
+        // (i64/Bool/Unit only, validated); Err(..) or a bad tag -> 101.
+        let main_ret = self
+            .prog
+            .fns
+            .iter()
+            .find(|f| f.name == "main")
+            .and_then(|f| ret_ty_kind(&f.ret, "main", &self.struct_names, &self.enum_names).ok());
+        if matches!(main_ret, Some(TyKind::Result(_, _))) {
+            self.asm.mov_r64_load(RCX, RAX, 0); // tag
+            self.asm.cmp_r64_imm(RCX, 0);
+            self.asm.jcc(CC_NE, TRAP_LABEL);
+            self.asm.mov_r64_load(RAX, RAX, 8); // Ok payload
+        }
         self.asm.mov_r64_r64(RDI, RAX);
         self.asm.mov_r64_imm(RAX, 60); // SYS_exit
         self.asm.syscall();
-        // Trap stub: checked-arithmetic failures exit 101 (oracle).
+        // Trap stub: checked-arithmetic / bounds / IO failures exit
+        // 101 (oracle trap discipline).
         self.asm.label(TRAP_LABEL);
         self.asm.mov_r64_imm(RDI, 101);
         self.asm.mov_r64_imm(RAX, 60);
@@ -248,23 +1335,70 @@ impl<'a> Compiler<'a> {
         self.asm.finish()
     }
 
+    /// Inline bump allocation. Entry: RAX = requested bytes.
+    /// Exit: RAX = aligned pointer; RBX advanced. Clobbers
+    /// RAX/R10/R11/RBX; stack untouched; traps 101 on negative
+    /// size or arena exhaustion. R8/R9/R13-R15 preserved.
+    fn gen_bump_alloc_inplace(&mut self) {
+        self.asm.test_r64_r64(RAX, RAX);
+        self.asm.jcc(CC_S, TRAP_LABEL); // negative size
+        self.asm.mov_r64_r64(R10, RAX);
+        self.asm.add_r64_imm(R10, 7);
+        self.asm.and_r64_imm(R10, -8);
+        self.asm.mov_r64_r64(RAX, RBX);
+        self.asm.mov_r64_r64(R11, RBX);
+        self.asm.add_r64_r64(R11, R10);
+        self.asm.cmp_r64_r64(R11, R12);
+        self.asm.jcc(CC_A, TRAP_LABEL); // past arena end
+        self.asm.mov_r64_r64(RBX, R11);
+    }
+
+    /// Write-all loop. Entry: R15 = cursor, R8 = remaining bytes.
+    /// `fd_reg == None` writes to stdout (fd 1); `Some(r)` writes to
+    /// fd held in register `r`. Clobbers RAX/RDI/RSI/RDX/RCX/R11
+    /// plus R15/R8. Traps 101 on write error / zero progress.
+    fn emit_write_all(&mut self, fd_reg: Option<u8>) {
+        let l_top = self.new_label("__s0_L");
+        let l_done = self.new_label("__s0_L");
+        self.asm.label(&l_top);
+        self.asm.test_r64_r64(R8, R8);
+        self.asm.jcc(CC_E, &l_done);
+        self.asm.mov_r64_imm(RAX, 1); // SYS_write
+        match fd_reg {
+            Some(r) => self.asm.mov_r64_r64(RDI, r),
+            None => self.asm.mov_r64_imm(RDI, 1),
+        }
+        self.asm.mov_r64_r64(RSI, R15);
+        self.asm.mov_r64_r64(RDX, R8);
+        self.asm.syscall();
+        self.asm.test_r64_r64(RAX, RAX);
+        self.asm.jcc(CC_LE, TRAP_LABEL); // error or no progress
+        self.asm.add_r64_r64(R15, RAX);
+        self.asm.sub_r64_r64(R8, RAX);
+        self.asm.jmp(&l_top);
+        self.asm.label(&l_done);
+    }
+
     fn gen_function(&mut self, f: &FnDecl) -> Result<()> {
         let total_slots = (f.params.len() + count_lets_block(&f.body)) as i32;
         let frame = (total_slots * 8 + 32 + 15) / 16 * 16;
+        let ret_ty = ret_ty_kind(&f.ret, &f.name, &self.struct_names, &self.enum_names)?;
         let mut ctx = FnCtx {
             name: f.name.clone(),
             vars: Vec::new(),
             next_slot: f.params.len() as i32 * 8,
             scratch_end: total_slots * 8,
             ret_label: format!("__s0_ret_{}", f.name),
+            ret_ty,
             loops: Vec::new(),
         };
         for (i, p) in f.params.iter().enumerate() {
+            let pty = resolve_ty(&p.ty, &self.struct_names, &self.enum_names, "parameter")?;
             ctx.vars.push((
                 p.name.clone(),
                 VarInfo {
                     slot: (i as i32 + 1) * 8,
-                    ty: ty_kind(&p.ty, "parameter")?,
+                    ty: pty,
                     mutable: true,
                 },
             ));
@@ -311,11 +1445,44 @@ impl<'a> Compiler<'a> {
                 ty,
                 value,
             } => {
+                if self.struct_names.contains(name) {
+                    return Err(codegen_error(format!(
+                        "let `{name}` shadows struct `{name}` (struct-literal syntax would be ambiguous in the S0 subset)"
+                    )));
+                }
                 self.gen_expr(ctx, value)?;
                 let vty = match ty {
-                    Some(t) => ty_kind(t, &format!("let `{name}`"))?,
+                    Some(t) => resolve_ty(t, &self.struct_names, &self.enum_names, &format!("let `{name}`"))?,
                     None => self.infer(ctx, value).unwrap_or(TyKind::I64),
                 };
+                if let Some(t) = ty {
+                    if let Ty::Array {
+                        len: Some(n),
+                        ..
+                    } = t
+                    {
+                        if let Expr::ArrayLit(elems) = value {
+                            if elems.len() != *n {
+                                return Err(codegen_error(format!(
+                                    "array literal has {} element(s) but annotation `Array[_, {n}]` requires {n}",
+                                    elems.len()
+                                )));
+                            }
+                        }
+                    }
+                }
+                if ty.is_some() && !matches!(value, Expr::ArrayLit(e) if e.is_empty()) {
+                    if let Ok(inf) = self.infer(ctx, value) {
+                        if !self.type_compatible(&inf, &vty, value) {
+                            return Err(codegen_error(format!(
+                                "let `{name}` annotation `{}` does not match value type `{}` in fn `{}`()",
+                                vty_name(&vty),
+                                vty_name(&inf),
+                                ctx.name
+                            )));
+                        }
+                    }
+                }
                 ctx.next_slot += 8;
                 let slot = ctx.next_slot;
                 self.asm.mov_r64_store(RBP, -slot, RAX);
@@ -329,32 +1496,31 @@ impl<'a> Compiler<'a> {
                 ));
                 Ok(())
             }
-            Stmt::Assign { name, op, value } => {
-                let info = lookup(ctx, name)?.clone();
-                if !info.mutable {
-                    return Err(codegen_error(format!(
-                        "cannot assign to immutable let `{name}` in fn `{}`() (declare it `let mut`)",
-                        ctx.name
-                    )));
-                }
-                match op {
-                    None => self.gen_expr(ctx, value)?,
-                    Some(binop) => {
-                        self.asm.mov_r64_load(RAX, RBP, -info.slot);
-                        self.asm.push_r64(RAX);
-                        self.gen_expr(ctx, value)?;
-                        self.asm.mov_r64_r64(RCX, RAX);
-                        self.asm.pop_r64(RAX);
-                        self.gen_alu(*binop)?;
-                    }
-                }
-                self.asm.mov_r64_store(RBP, -info.slot, RAX);
-                Ok(())
-            }
+            Stmt::Assign { place, op, value } => self.gen_assign(ctx, place, *op, value),
             Stmt::Return(value) => {
                 match value {
-                    Some(e) => self.gen_expr(ctx, e)?,
-                    None => self.asm.mov_r64_imm(RAX, 0),
+                    Some(e) => {
+                        self.gen_expr(ctx, e)?;
+                        if let Ok(t) = self.infer(ctx, e) {
+                            if !self.type_compatible(&t, &ctx.ret_ty, e) {
+                                return Err(codegen_error(format!(
+                                    "return value type `{}` does not match fn `{}`() return type `{}`",
+                                    vty_name(&t),
+                                    ctx.name,
+                                    vty_name(&ctx.ret_ty)
+                                )));
+                            }
+                        }
+                    }
+                    None => {
+                        if ctx.ret_ty != TyKind::Unit {
+                            // Runtime value is 0; kept permissive for
+                            // bare `return;` in typed fns only where
+                            // the oracle tolerates it. Typed fns
+                            // should return a value; documented.
+                        }
+                        self.asm.mov_r64_imm(RAX, 0);
+                    }
                 }
                 let ret = ctx.ret_label.clone();
                 self.asm.jmp(&ret);
@@ -401,6 +1567,169 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn gen_assign(
+        &mut self,
+        ctx: &mut FnCtx,
+        place: &Expr,
+        op: Option<BinOp>,
+        value: &Expr,
+    ) -> Result<()> {
+        match place {
+            Expr::Var(name) => {
+                let info = lookup(ctx, name)?.clone();
+                if !info.mutable {
+                    return Err(codegen_error(format!(
+                        "cannot assign to immutable let `{name}` in fn `{}`() (declare it `let mut`)",
+                        ctx.name
+                    )));
+                }
+                match op {
+                    None => self.gen_expr(ctx, value)?,
+                    Some(binop) => {
+                        self.asm.mov_r64_load(RAX, RBP, -info.slot);
+                        self.asm.push_r64(RAX);
+                        self.gen_expr(ctx, value)?;
+                        self.asm.mov_r64_r64(RCX, RAX);
+                        self.asm.pop_r64(RAX);
+                        self.gen_alu(binop)?;
+                    }
+                }
+                self.asm.mov_r64_store(RBP, -info.slot, RAX);
+                Ok(())
+            }
+            Expr::Field { base, name } => {
+                let root = place_root(place).ok_or_else(|| {
+                    codegen_error("field assignment place must root at a local variable in the S0 subset")
+                })?;
+                let rinfo = lookup(ctx, &root)?.clone();
+                if !rinfo.mutable {
+                    return Err(codegen_error(format!(
+                        "cannot assign through immutable let `{root}` in fn `{}`() (declare it `let mut`)",
+                        ctx.name
+                    )));
+                }
+                let bty = self.infer(ctx, base)?;
+                let sname = match &bty {
+                    TyKind::Struct(n) => n.clone(),
+                    other => {
+                        return Err(codegen_error(format!(
+                            "field assignment `.{name}` on non-struct type `{}`",
+                            vty_name(other)
+                        )))
+                    }
+                };
+                let (off, _) = self.field_offset(&sname, name)?;
+                match op {
+                    None => {
+                        self.gen_expr(ctx, base)?;
+                        self.asm.push_r64(RAX);
+                        self.gen_expr(ctx, value)?;
+                        self.asm.pop_r64(RCX);
+                        self.asm.mov_r64_store(RCX, off, RAX);
+                    }
+                    Some(binop) => {
+                        // Stack: [rsp]=current, [+8]=base ptr.
+                        self.gen_expr(ctx, base)?;
+                        self.asm.push_r64(RAX);
+                        self.asm.mov_r64_load(RAX, RAX, off);
+                        self.asm.push_r64(RAX);
+                        self.gen_expr(ctx, value)?;
+                        self.asm.mov_r64_r64(RCX, RAX);
+                        self.asm.pop_r64(RAX); // current
+                        self.gen_alu(binop)?;
+                        self.asm.pop_r64(RCX); // base
+                        self.asm.mov_r64_store(RCX, off, RAX);
+                    }
+                }
+                Ok(())
+            }
+            Expr::Index { base, index } => {
+                let root = place_root(place).ok_or_else(|| {
+                    codegen_error("index assignment place must root at a local variable in the S0 subset")
+                })?;
+                let rinfo = lookup(ctx, &root)?.clone();
+                if !rinfo.mutable {
+                    return Err(codegen_error(format!(
+                        "cannot assign through immutable let `{root}` in fn `{}`() (declare it `let mut`)",
+                        ctx.name
+                    )));
+                }
+                let bty = self.infer(ctx, base)?;
+                match &bty {
+                    TyKind::Array(_) => {}
+                    TyKind::Str => {
+                        return Err(codegen_error(
+                            "cannot assign to a string index in the S0 subset (str values are immutable; build a new string)",
+                        ))
+                    }
+                    other => {
+                        return Err(codegen_error(format!(
+                            "index assignment on non-array type `{}`",
+                            vty_name(other)
+                        )))
+                    }
+                }
+                match op {
+                    None => {
+                        // Stack: [rsp]=value, [+8]=idx, [+16]=base.
+                        self.gen_expr(ctx, base)?;
+                        self.asm.push_r64(RAX);
+                        self.gen_expr(ctx, index)?;
+                        self.asm.push_r64(RAX);
+                        self.gen_expr(ctx, value)?;
+                        self.asm.push_r64(RAX);
+                        self.asm.mov_r64_load(RCX, RSP, 8); // idx
+                        self.asm.mov_r64_load(R10, RSP, 16); // base
+                        self.asm.mov_r64_load(R11, R10, 0); // len
+                        self.asm.cmp_r64_r64(RCX, R11);
+                        self.asm.jcc(CC_AE, TRAP_LABEL);
+                        self.asm.mov_r64_r64(RDX, RCX);
+                        self.asm.shl_r64_imm(RDX, 3);
+                        self.asm.add_r64_r64(R10, RDX);
+                        self.asm.add_r64_imm(R10, 8);
+                        self.asm.pop_r64(RAX); // value
+                        self.asm.mov_r64_store(R10, 0, RAX);
+                        self.asm.add_r64_imm(RSP, 16);
+                    }
+                    Some(binop) => {
+                        // Stack after addr/current pushes:
+                        // current, addr, idx, base.
+                        self.gen_expr(ctx, base)?;
+                        self.asm.push_r64(RAX);
+                        self.gen_expr(ctx, index)?;
+                        self.asm.push_r64(RAX);
+                        self.asm.mov_r64_load(RCX, RSP, 0); // idx
+                        self.asm.mov_r64_load(R10, RSP, 8); // base
+                        self.asm.mov_r64_load(R11, R10, 0); // len
+                        self.asm.cmp_r64_r64(RCX, R11);
+                        self.asm.jcc(CC_AE, TRAP_LABEL);
+                        self.asm.mov_r64_r64(RDX, RCX);
+                        self.asm.shl_r64_imm(RDX, 3);
+                        self.asm.add_r64_r64(R10, RDX);
+                        self.asm.add_r64_imm(R10, 8); // elem addr in R10
+                        self.asm.push_r64(R10); // addr
+                        self.asm.mov_r64_load(RAX, R10, 0); // current
+                        self.asm.push_r64(RAX); // current
+                        self.gen_expr(ctx, value)?;
+                        self.asm.mov_r64_r64(RCX, RAX);
+                        self.asm.pop_r64(RAX); // current
+                        self.gen_alu(binop)?;
+                        self.asm.pop_r64(R10); // addr
+                        self.asm.mov_r64_store(R10, 0, RAX);
+                        self.asm.add_r64_imm(RSP, 16);
+                    }
+                }
+                Ok(())
+            }
+            Expr::Slice { .. } => Err(codegen_error(
+                "cannot assign to a slice in the S0 subset (slices are fresh copies)",
+            )),
+            _ => Err(codegen_error(
+                "assignment place must be a variable, struct field, or array index in the S0 subset",
+            )),
+        }
+    }
+
     fn gen_expr(&mut self, ctx: &mut FnCtx, expr: &Expr) -> Result<()> {
         match expr {
             Expr::Int(v) => {
@@ -411,14 +1740,63 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_r64_imm(RAX, if *b { 1 } else { 0 });
                 Ok(())
             }
-            Expr::Str(_) => Err(codegen_error(
-                "string literal is only supported as a print(...) argument in the S0 subset",
-            )),
-            Expr::Var(name) => {
-                let slot = lookup(ctx, name)?.slot;
-                self.asm.mov_r64_load(RAX, RBP, -slot);
+            Expr::Str(s) => {
+                // Read-only literal: [len][bytes][NUL] in data.
+                let mut payload = (s.len() as u64).to_le_bytes().to_vec();
+                payload.extend_from_slice(s.as_bytes());
+                payload.push(0);
+                let label = self.new_label("__s0_data");
+                self.asm.data_label(&label, &payload);
+                self.asm.lea_r64_label(RAX, &label);
                 Ok(())
             }
+            Expr::Unit => {
+                self.asm.mov_r64_imm(RAX, 0);
+                Ok(())
+            }
+            Expr::Fail(inner) => self.gen_fail(ctx, inner),
+            Expr::Try(inner) => self.gen_try(ctx, inner),
+            Expr::Ctor { name, args } => self.gen_ctor(ctx, name, args),
+            Expr::Match { scrutinee, arms } => self.gen_match(ctx, scrutinee, arms),
+            Expr::Var(name) => {
+                match lookup(ctx, name) {
+                    Ok(info) => {
+                        let slot = info.slot;
+                        self.asm.mov_r64_load(RAX, RBP, -slot);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        if name == "None" {
+                            // Bare builtin `None` (a bound variable named
+                            // `None` would have matched lookup above).
+                            self.emit_enum_record(1, 1, &[]);
+                            Ok(())
+                        } else {
+                            Err(e)
+                        }
+                    }
+                }
+            }
+            Expr::Field { base, name } => {
+                let bty = self.infer(ctx, base)?;
+                let sname = match &bty {
+                    TyKind::Struct(n) => n.clone(),
+                    other => {
+                        return Err(codegen_error(format!(
+                            "field access `.{name}` on non-struct type `{}`",
+                            vty_name(other)
+                        )))
+                    }
+                };
+                let (off, _) = self.field_offset(&sname, name)?;
+                self.gen_expr(ctx, base)?;
+                self.asm.mov_r64_load(RAX, RAX, off);
+                Ok(())
+            }
+            Expr::Index { base, index } => self.gen_index(ctx, base, index),
+            Expr::Slice { base, lo, hi } => self.gen_slice(ctx, base, lo.as_deref(), hi.as_deref()),
+            Expr::ArrayLit(elems) => self.gen_array_lit(ctx, elems),
+            Expr::StructLit { name, fields } => self.gen_struct_lit(ctx, name, fields),
             Expr::Unary {
                 op: UnaryOp::Neg,
                 expr,
@@ -467,12 +1845,249 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn gen_index(&mut self, ctx: &mut FnCtx, base: &Expr, index: &Expr) -> Result<()> {
+        let bty = self.infer(ctx, base)?;
+        let is_str = match &bty {
+            TyKind::Str => true,
+            TyKind::Array(_) => false,
+            other => {
+                return Err(codegen_error(format!(
+                    "indexing non-indexable type `{}` in the S0 subset (expected str/Array)",
+                    vty_name(other)
+                )))
+            }
+        };
+        self.gen_expr(ctx, base)?;
+        self.asm.push_r64(RAX);
+        self.gen_expr(ctx, index)?;
+        self.asm.mov_r64_r64(RCX, RAX); // idx
+        self.asm.pop_r64(RAX); // base
+        self.asm.mov_r64_load(RDX, RAX, 0); // len
+        self.asm.cmp_r64_r64(RCX, RDX);
+        self.asm.jcc(CC_AE, TRAP_LABEL); // idx-unsigned >= len (incl. negative)
+        if is_str {
+            self.asm.mov_r64_r64(RDX, RAX);
+            self.asm.add_r64_r64(RDX, RCX);
+            self.asm.add_r64_imm(RDX, 8);
+            self.asm.movzx_r64_load_byte(RAX, RDX, 0);
+        } else {
+            self.asm.mov_r64_r64(RDX, RCX);
+            self.asm.shl_r64_imm(RDX, 3);
+            self.asm.add_r64_r64(RDX, RAX);
+            self.asm.mov_r64_load(RAX, RDX, 8);
+        }
+        Ok(())
+    }
+
+    fn gen_slice(
+        &mut self,
+        ctx: &mut FnCtx,
+        base: &Expr,
+        lo: Option<&Expr>,
+        hi: Option<&Expr>,
+    ) -> Result<()> {
+        let bty = self.infer(ctx, base)?;
+        let is_str = match &bty {
+            TyKind::Str => true,
+            TyKind::Array(_) => false,
+            other => {
+                return Err(codegen_error(format!(
+                    "slicing non-sliceable type `{}` in the S0 subset (expected str/Array)",
+                    vty_name(other)
+                )))
+            }
+        };
+        // Stack after evals: [rsp]=hi, [+8]=lo, [+16]=base.
+        self.gen_expr(ctx, base)?;
+        self.asm.push_r64(RAX);
+        match lo {
+            Some(e) => self.gen_expr(ctx, e)?,
+            None => self.asm.mov_r64_imm(RAX, 0),
+        }
+        self.asm.push_r64(RAX);
+        match hi {
+            Some(e) => self.gen_expr(ctx, e)?,
+            None => {
+                // Stack here: [rsp]=lo, [+8]=base (hi not pushed yet).
+                self.asm.mov_r64_load(RAX, RSP, 8); // base
+                self.asm.mov_r64_load(RAX, RAX, 0); // len
+            }
+        }
+        self.asm.push_r64(RAX);
+        // Bounds: lo <= hi <= len (unsigned; negatives trap).
+        self.asm.mov_r64_load(R10, RSP, 16); // base
+        self.asm.mov_r64_load(R11, R10, 0); // len
+        self.asm.mov_r64_load(RCX, RSP, 0); // hi
+        self.asm.cmp_r64_r64(RCX, R11);
+        self.asm.jcc(CC_A, TRAP_LABEL);
+        self.asm.mov_r64_load(RDX, RSP, 8); // lo
+        self.asm.cmp_r64_r64(RDX, R11);
+        self.asm.jcc(CC_A, TRAP_LABEL);
+        self.asm.cmp_r64_r64(RDX, RCX);
+        self.asm.jcc(CC_A, TRAP_LABEL); // lo > hi
+        self.asm.mov_r64_r64(R8, RCX);
+        self.asm.sub_r64_r64(R8, RDX); // total (preserved by alloc)
+        if is_str {
+            // Scalar-boundary check for lo and hi (skip pos == len):
+            // byte at pos must not be a UTF-8 continuation (10xxxxxx).
+            for pos_off in [8i32, 0i32] {
+                let l_ok = self.new_label("__s0_L");
+                self.asm.mov_r64_load(R9, RSP, pos_off); // pos
+                self.asm.cmp_r64_r64(R9, R11);
+                self.asm.jcc(CC_E, &l_ok);
+                self.asm.mov_r64_r64(RDX, R10);
+                self.asm.add_r64_r64(RDX, R9);
+                self.asm.add_r64_imm(RDX, 8);
+                self.asm.movzx_r64_load_byte(R9, RDX, 0);
+                self.asm.and_r64_imm(R9, 192);
+                self.asm.cmp_r64_imm(R9, 128);
+                self.asm.jcc(CC_E, TRAP_LABEL);
+                self.asm.label(&l_ok);
+            }
+        }
+        // Alloc result buffer.
+        self.asm.mov_r64_r64(RAX, R8);
+        if is_str {
+            self.asm.add_r64_imm(RAX, 9);
+        } else {
+            self.asm.shl_r64_imm(RAX, 3);
+            self.asm.add_r64_imm(RAX, 8);
+        }
+        self.gen_bump_alloc_inplace();
+        self.asm.mov_r64_r64(R14, RAX); // result buf
+        self.asm.mov_r64_store(R14, 0, R8); // header = total
+        // Copy loop setup.
+        self.asm.mov_r64_load(R15, RSP, 16); // base
+        self.asm.mov_r64_load(R9, RSP, 8); // lo
+        if is_str {
+            self.asm.add_r64_r64(R15, R9);
+            self.asm.add_r64_imm(R15, 8);
+        } else {
+            self.asm.shl_r64_imm(R9, 3);
+            self.asm.add_r64_r64(R15, R9);
+            self.asm.add_r64_imm(R15, 8);
+        }
+        self.asm.mov_r64_r64(R13, R14);
+        self.asm.add_r64_imm(R13, 8); // dst cursor
+        self.asm.mov_r64_r64(R10, R8); // remaining
+        let l_top = self.new_label("__s0_L");
+        let l_done = self.new_label("__s0_L");
+        self.asm.label(&l_top);
+        self.asm.test_r64_r64(R10, R10);
+        self.asm.jcc(CC_E, &l_done);
+        if is_str {
+            self.asm.movzx_r64_load_byte(RAX, R15, 0);
+            self.asm.store_byte_r64(R13, RAX);
+            self.asm.inc_r64(R15);
+            self.asm.inc_r64(R13);
+        } else {
+            self.asm.mov_r64_load(RAX, R15, 0);
+            self.asm.mov_r64_store(R13, 0, RAX);
+            self.asm.add_r64_imm(R15, 8);
+            self.asm.add_r64_imm(R13, 8);
+        }
+        self.asm.dec_r64(R10);
+        self.asm.jmp(&l_top);
+        self.asm.label(&l_done);
+        if is_str {
+            self.asm.store_byte_imm(R13, 0);
+        }
+        self.asm.add_r64_imm(RSP, 24);
+        self.asm.mov_r64_r64(RAX, R14);
+        Ok(())
+    }
+
+    fn gen_array_lit(&mut self, ctx: &mut FnCtx, elems: &[Expr]) -> Result<()> {
+        if !elems.is_empty() {
+            let first = self.infer(ctx, &elems[0])?;
+            for e in &elems[1..] {
+                let t = self.infer(ctx, e)?;
+                if t != first {
+                    return Err(codegen_error(format!(
+                        "array literal element type mismatch: `{}` vs `{}`",
+                        vty_name(&first),
+                        vty_name(&t)
+                    )));
+                }
+            }
+        }
+        for e in elems {
+            self.gen_expr(ctx, e)?;
+            self.asm.push_r64(RAX);
+        }
+        self.asm.mov_r64_imm(RAX, 8 + 8 * elems.len() as i64);
+        self.gen_bump_alloc_inplace();
+        self.asm.mov_r64_r64(R10, RAX); // buf
+        self.asm.mov_r64_imm(RCX, elems.len() as i64);
+        self.asm.mov_r64_store(R10, 0, RCX); // header
+        for i in (0..elems.len()).rev() {
+            self.asm.pop_r64(RCX);
+            self.asm.mov_r64_store(R10, 8 + 8 * i as i32, RCX);
+        }
+        self.asm.mov_r64_r64(RAX, R10);
+        Ok(())
+    }
+
+    fn gen_struct_lit(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        fields: &[(String, Expr)],
+    ) -> Result<()> {
+        let declared = self
+            .structs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, f)| f.clone())
+            .ok_or_else(|| {
+                codegen_error(format!("unknown struct `{name}` in the S0 subset"))
+            })?;
+        // Validate exact field set (all declared, none unknown/dup).
+        let mut offsets: Vec<i32> = Vec::new();
+        for (fname, _) in fields {
+            let pos = declared
+                .iter()
+                .position(|(n, _)| n == fname)
+                .ok_or_else(|| {
+                    codegen_error(format!("struct `{name}` has no field `{fname}`"))
+                })?;
+            if offsets.contains(&((pos as i32) * 8)) {
+                return Err(codegen_error(format!(
+                    "duplicate field `{fname}` in {name} literal"
+                )));
+            }
+            offsets.push((pos as i32) * 8);
+        }
+        if fields.len() != declared.len() {
+            let missing: Vec<&str> = declared
+                .iter()
+                .filter(|(n, _)| !fields.iter().any(|(f, _)| f == n))
+                .map(|(n, _)| n.as_str())
+                .collect();
+            return Err(codegen_error(format!(
+                "struct `{name}` literal is missing field(s): {}",
+                missing.join(", ")
+            )));
+        }
+        // Evaluate written fields left-to-right, spilling each.
+        for (_, e) in fields {
+            self.gen_expr(ctx, e)?;
+            self.asm.push_r64(RAX);
+        }
+        self.asm
+            .mov_r64_imm(RAX, 8 * declared.len() as i64);
+        self.gen_bump_alloc_inplace();
+        self.asm.mov_r64_r64(R10, RAX); // record ptr
+        for off in offsets.iter().rev() {
+            self.asm.pop_r64(RCX);
+            self.asm.mov_r64_store(R10, *off, RCX);
+        }
+        self.asm.mov_r64_r64(RAX, R10);
+        Ok(())
+    }
+
     fn gen_binary(&mut self, ctx: &mut FnCtx, op: BinOp, left: &Expr, right: &Expr) -> Result<()> {
         if matches!(op, BinOp::And | BinOp::Or) {
-            // Short-circuit: `&&` skips the right side when the left is
-            // false (result 0); `||` skips it when the left is true
-            // (result 1). The right-false path is 0 for both ops, so it
-            // needs its own label distinct from the left-short path.
             let l_short = self.new_label("__s0_L");
             let l_false = self.new_label("__s0_L");
             let l_end = self.new_label("__s0_L");
@@ -494,12 +2109,46 @@ impl<'a> Compiler<'a> {
             self.asm.label(&l_end);
             return Ok(());
         }
-        // RAX = left (pushed), RCX = right.
+        // String / aggregate handling when types are inferable.
+        let lt = self.infer(ctx, left).ok();
+        let rt = self.infer(ctx, right).ok();
+        if lt == Some(TyKind::Str) || rt == Some(TyKind::Str) {
+            if lt != Some(TyKind::Str) || rt != Some(TyKind::Str) {
+                return Err(codegen_error(
+                    "string operation with non-string operand in the S0 subset (str + str / str == str only)",
+                ));
+            }
+            return match op {
+                BinOp::Add => self.gen_str_concat(ctx, left, right),
+                BinOp::Eq => self.gen_str_eq(ctx, left, right, true),
+                BinOp::Ne => self.gen_str_eq(ctx, left, right, false),
+                _ => Err(codegen_error(
+                    "string ordering/arithmetic operator outside the S0 subset (only `+`, `==`, `!=` on str)",
+                )),
+            };
+        }
+        if matches!(lt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)))
+            || matches!(rt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)))
+        {
+            return Err(codegen_error(
+                "binary operator on Array/struct value in the S0 subset (aggregates support only field/index/len and passing)",
+            ));
+        }
         self.gen_expr(ctx, left)?;
         self.asm.push_r64(RAX);
         self.gen_expr(ctx, right)?;
         self.asm.mov_r64_r64(RCX, RAX);
         self.asm.pop_r64(RAX);
+        // Existing light typing: Bool arithmetic is rejected via
+        // infer in let/print contexts; here a Bool operand would
+        // compute as 0/1. Reject explicitly when inferable.
+        if lt == Some(TyKind::Bool) || rt == Some(TyKind::Bool) {
+            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod) {
+                return Err(codegen_error(
+                    "arithmetic requires i64 operands in the S0 subset (Bool operand)",
+                ));
+            }
+        }
         self.gen_alu(op)
     }
 
@@ -563,23 +2212,211 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn gen_call(&mut self, ctx: &mut FnCtx, name: &str, args: &[Expr]) -> Result<()> {
-        if name == "print" {
-            return Err(codegen_error(
-                "print(...) is a statement in the S0 subset, not a value-returning expression",
-            ));
+    /// `left + right` on str values: fresh bump buffer
+    /// `[total][left bytes][right bytes][NUL]`. Stack during the
+    /// sequence: [rsp]=right, [+8]=left.
+    fn gen_str_concat(&mut self, ctx: &mut FnCtx, left: &Expr, right: &Expr) -> Result<()> {
+        self.gen_expr(ctx, left)?;
+        self.asm.push_r64(RAX);
+        self.gen_expr(ctx, right)?;
+        self.asm.push_r64(RAX);
+        self.asm.mov_r64_load(R10, RSP, 0); // right ptr
+        self.asm.mov_r64_load(R10, R10, 0); // lenR = header
+        self.asm.mov_r64_load(R11, RSP, 8); // left ptr
+        self.asm.mov_r64_load(R11, R11, 0); // lenL = header
+        self.asm.mov_r64_r64(R8, R10);
+        self.asm.add_r64_r64(R8, R11); // total (R8 survives alloc)
+        self.asm.mov_r64_r64(RAX, R8);
+        self.asm.add_r64_imm(RAX, 9);
+        self.gen_bump_alloc_inplace();
+        self.asm.mov_r64_r64(R14, RAX);
+        self.asm.mov_r64_store(R14, 0, R8);
+        self.asm.mov_r64_r64(R13, R14);
+        self.asm.add_r64_imm(R13, 8); // dst cursor
+        for off in [8i32, 0i32] {
+            // src cursor R15, remaining R10 (reloaded after alloc).
+            self.asm.mov_r64_load(R15, RSP, off);
+            self.asm.add_r64_imm(R15, 8);
+            self.asm.mov_r64_load(R10, RSP, off);
+            self.asm.mov_r64_load(R10, R10, 0); // remaining = header len
+            let l_top = self.new_label("__s0_L");
+            let l_done = self.new_label("__s0_L");
+            self.asm.label(&l_top);
+            self.asm.test_r64_r64(R10, R10);
+            self.asm.jcc(CC_E, &l_done);
+            self.asm.movzx_r64_load_byte(RAX, R15, 0);
+            self.asm.store_byte_r64(R13, RAX);
+            self.asm.inc_r64(R15);
+            self.asm.inc_r64(R13);
+            self.asm.dec_r64(R10);
+            self.asm.jmp(&l_top);
+            self.asm.label(&l_done);
         }
-        let arity = {
-            let callee = self
-                .find_fn(name)
-                .ok_or_else(|| codegen_error(format!("call to undefined fn `{name}`()")))?;
-            callee.params.len()
-        };
-        if args.len() != arity {
+        self.asm.store_byte_imm(R13, 0);
+        self.asm.add_r64_imm(RSP, 16);
+        self.asm.mov_r64_r64(RAX, R14);
+        Ok(())
+    }
+
+    /// Content equality on str values; result 0/1 in RAX.
+    /// `want_eq=true` computes `==`, false computes `!=`.
+    /// Stack during the sequence: [rsp]=right, [+8]=left.
+    fn gen_str_eq(
+        &mut self,
+        ctx: &mut FnCtx,
+        left: &Expr,
+        right: &Expr,
+        want_eq: bool,
+    ) -> Result<()> {
+        self.gen_expr(ctx, left)?;
+        self.asm.push_r64(RAX);
+        self.gen_expr(ctx, right)?;
+        self.asm.push_r64(RAX);
+        let l_eq = self.new_label("__s0_L");
+        let l_mismatch = self.new_label("__s0_L");
+        let l_end = self.new_label("__s0_L");
+        self.asm.mov_r64_load(R10, RSP, 0); // right ptr
+        self.asm.mov_r64_load(R10, R10, 0); // lenR = header
+        self.asm.mov_r64_load(R11, RSP, 8); // left ptr
+        self.asm.mov_r64_load(R11, R11, 0); // lenL = header
+        self.asm.cmp_r64_r64(R10, R11);
+        self.asm.jcc(CC_NE, &l_mismatch);
+        self.asm.mov_r64_load(R15, RSP, 8);
+        self.asm.add_r64_imm(R15, 8); // srcL
+        self.asm.mov_r64_load(R9, RSP, 0);
+        self.asm.add_r64_imm(R9, 8); // srcR
+        self.asm.mov_r64_r64(R8, R10); // remaining
+        let l_top = self.new_label("__s0_L");
+        self.asm.label(&l_top);
+        self.asm.test_r64_r64(R8, R8);
+        self.asm.jcc(CC_E, &l_eq);
+        self.asm.movzx_r64_load_byte(RAX, R15, 0);
+        self.asm.movzx_r64_load_byte(RCX, R9, 0);
+        self.asm.cmp_r64_r64(RAX, RCX);
+        self.asm.jcc(CC_NE, &l_mismatch);
+        self.asm.inc_r64(R15);
+        self.asm.inc_r64(R9);
+        self.asm.dec_r64(R8);
+        self.asm.jmp(&l_top);
+        self.asm.label(&l_eq);
+        self.asm.mov_r64_imm(RAX, if want_eq { 1 } else { 0 });
+        self.asm.jmp(&l_end);
+        self.asm.label(&l_mismatch);
+        self.asm.mov_r64_imm(RAX, if want_eq { 0 } else { 1 });
+        self.asm.label(&l_end);
+        self.asm.add_r64_imm(RSP, 16);
+        Ok(())
+    }
+
+    fn gen_call(&mut self, ctx: &mut FnCtx, name: &str, args: &[Expr]) -> Result<()> {
+        match name {
+            "print" => {
+                return Err(codegen_error(
+                    "print(...) is a statement in the S0 subset, not a value-returning expression",
+                ))
+            }
+            "len" => {
+                if args.len() != 1 {
+                    return Err(codegen_error(format!(
+                        "len takes 1 argument, got {}",
+                        args.len()
+                    )));
+                }
+                let t = self.infer(ctx, &args[0])?;
+                if !matches!(t, TyKind::Str | TyKind::Array(_)) {
+                    return Err(codegen_error(format!(
+                        "len argument must be str/Array in the S0 subset, got `{}`",
+                        vty_name(&t)
+                    )));
+                }
+                self.gen_expr(ctx, &args[0])?;
+                self.asm.mov_r64_load(RAX, RAX, 0);
+                return Ok(());
+            }
+            "bump_alloc" => {
+                if args.len() != 1 {
+                    return Err(codegen_error(format!(
+                        "bump_alloc takes 1 argument, got {}",
+                        args.len()
+                    )));
+                }
+                if let Ok(t) = self.infer(ctx, &args[0]) {
+                    if t != TyKind::I64 {
+                        return Err(codegen_error(format!(
+                            "bump_alloc argument must be i64, got `{}`",
+                            vty_name(&t)
+                        )));
+                    }
+                }
+                self.gen_expr(ctx, &args[0])?;
+                self.gen_bump_alloc_inplace();
+                return Ok(());
+            }
+            "read_file" => {
+                if args.len() != 1 {
+                    return Err(codegen_error(format!(
+                        "read_file takes 1 argument, got {}",
+                        args.len()
+                    )));
+                }
+                let t = self.infer(ctx, &args[0])?;
+                if t != TyKind::Str {
+                    return Err(codegen_error(format!(
+                        "read_file path must be str, got `{}`",
+                        vty_name(&t)
+                    )));
+                }
+                return self.gen_read_file(ctx, &args[0]);
+            }
+            "write_file" => {
+                if args.len() != 2 {
+                    return Err(codegen_error(format!(
+                        "write_file takes 2 arguments (path, data), got {}",
+                        args.len()
+                    )));
+                }
+                for a in args {
+                    let t = self.infer(ctx, a)?;
+                    if t != TyKind::Str {
+                        return Err(codegen_error(format!(
+                            "write_file arguments must be str, got `{}`",
+                            vty_name(&t)
+                        )));
+                    }
+                }
+                return self.gen_write_file(ctx, &args[0], &args[1]);
+            }
+            _ => {}
+        }
+        let callee = self
+            .find_fn(name)
+            .ok_or_else(|| codegen_error(format!("call to undefined fn `{name}`()")))?
+            .clone();
+        if args.len() != callee.params.len() {
             return Err(codegen_error(format!(
-                "call to `{name}`() takes {arity} argument(s), got {}",
+                "call to `{name}`() takes {} argument(s), got {}",
+                callee.params.len(),
                 args.len()
             )));
+        }
+        // Light argument type check when inferable (empty array
+        // literals are exempt: their element type is unknown).
+        for (arg, p) in args.iter().zip(callee.params.iter()) {
+            if matches!(arg, Expr::ArrayLit(e) if e.is_empty()) {
+                continue;
+            }
+            if let Ok(at) = self.infer(ctx, arg) {
+                let pt = resolve_ty(&p.ty, &self.struct_names, &self.enum_names, "parameter")?;
+                if at != pt {
+                    return Err(codegen_error(format!(
+                        "argument to `{}`() parameter `{}` has type `{}` (expected `{}`)",
+                        name,
+                        p.name,
+                        vty_name(&at),
+                        vty_name(&pt)
+                    )));
+                }
+            }
         }
         for arg in args {
             self.gen_expr(ctx, arg)?;
@@ -590,6 +2427,114 @@ impl<'a> Compiler<'a> {
         }
         self.asm.call(name);
         Ok(())
+    }
+
+    /// `read_file(path)`: openat(O_RDONLY) + read loop into a fresh
+    /// bump buffer `[len][bytes][NUL]`, capped at READ_CAP bytes.
+    /// Traps 101 on open/read/close error or oversize files.
+    fn gen_read_file(&mut self, ctx: &mut FnCtx, path: &Expr) -> Result<()> {
+        self.gen_expr(ctx, path)?;
+        self.asm.mov_r64_r64(R15, RAX); // path buffer
+        self.asm.mov_r64_imm(RAX, 257); // SYS_openat
+        self.asm.mov_r64_imm(RDI, -100); // AT_FDCWD
+        self.asm.mov_r64_r64(RSI, R15);
+        self.asm.add_r64_imm(RSI, 8);
+        self.asm.mov_r64_imm(RDX, 0); // O_RDONLY
+        self.asm.mov_r64_imm(R10, 0);
+        self.asm.syscall();
+        self.asm.test_r64_r64(RAX, RAX);
+        self.asm.jcc(CC_S, TRAP_LABEL);
+        self.asm.mov_r64_r64(R13, RAX); // fd
+        self.asm.mov_r64_imm(RAX, READ_CAP + 9);
+        self.gen_bump_alloc_inplace();
+        self.asm.mov_r64_r64(R14, RAX); // buf
+        self.asm.mov_r64_r64(R15, R14);
+        self.asm.add_r64_imm(R15, 8); // cursor
+        let l_top = self.new_label("__s0_L");
+        let l_done = self.new_label("__s0_L");
+        let l_read = self.new_label("__s0_L");
+        self.asm.label(&l_top);
+        self.asm.mov_r64_r64(RDX, R14);
+        self.asm.add_r64_imm(RDX, READ_CAP + 8);
+        self.asm.sub_r64_r64(RDX, R15); // remaining capacity
+        self.asm.jcc(CC_NE, &l_read);
+        // Buffer exactly full (alloc has one spare byte for this
+        // probe + the NUL): a 1-byte probe distinguishes a file of
+        // exactly READ_CAP bytes (EOF -> done) from oversize.
+        self.asm.mov_r64_imm(RAX, 0); // SYS_read
+        self.asm.mov_r64_r64(RDI, R13);
+        self.asm.mov_r64_r64(RSI, R15);
+        self.asm.mov_r64_imm(RDX, 1);
+        self.asm.syscall();
+        self.asm.test_r64_r64(RAX, RAX);
+        self.asm.jcc(CC_E, &l_done);
+        self.asm.jmp(TRAP_LABEL); // error or oversize byte
+        self.asm.label(&l_read);
+        self.asm.mov_r64_imm(RAX, 0); // SYS_read
+        self.asm.mov_r64_r64(RDI, R13);
+        self.asm.mov_r64_r64(RSI, R15);
+        self.asm.syscall();
+        self.asm.test_r64_r64(RAX, RAX);
+        self.asm.jcc(CC_S, TRAP_LABEL);
+        self.asm.jcc(CC_E, &l_done);
+        self.asm.add_r64_r64(R15, RAX);
+        self.asm.jmp(&l_top);
+        self.asm.label(&l_done);
+        self.asm.mov_r64_r64(RAX, R15);
+        self.asm.sub_r64_r64(RAX, R14);
+        self.asm.sub_r64_imm(RAX, 8);
+        self.asm.mov_r64_store(R14, 0, RAX); // len header
+        self.asm.store_byte_imm(R15, 0);
+        self.asm.mov_r64_imm(RAX, 3); // SYS_close
+        self.asm.mov_r64_r64(RDI, R13);
+        self.asm.syscall();
+        self.asm.test_r64_r64(RAX, RAX);
+        self.asm.jcc(CC_S, TRAP_LABEL);
+        self.asm.mov_r64_r64(RAX, R14);
+        Ok(())
+    }
+
+    /// `write_file(path, data)`: openat(O_WRONLY|O_CREAT|O_TRUNC,
+    /// 0644) + write-all + close. Returns bytes written in RAX.
+    /// Traps 101 on any IO error.
+    fn gen_write_file(&mut self, ctx: &mut FnCtx, path: &Expr, data: &Expr) -> Result<()> {
+        self.gen_expr(ctx, path)?;
+        self.asm.push_r64(RAX);
+        self.gen_expr(ctx, data)?;
+        self.asm.mov_r64_r64(R14, RAX); // data buffer
+        self.asm.pop_r64(R15); // path buffer
+        self.asm.mov_r64_imm(RAX, 257); // SYS_openat
+        self.asm.mov_r64_imm(RDI, -100); // AT_FDCWD
+        self.asm.mov_r64_r64(RSI, R15);
+        self.asm.add_r64_imm(RSI, 8);
+        self.asm.mov_r64_imm(RDX, 577); // O_WRONLY|O_CREAT|O_TRUNC
+        self.asm.mov_r64_imm(R10, 420); // 0644
+        self.asm.syscall();
+        self.asm.test_r64_r64(RAX, RAX);
+        self.asm.jcc(CC_S, TRAP_LABEL);
+        self.asm.mov_r64_r64(R13, RAX); // fd
+        self.asm.mov_r64_r64(R15, R14);
+        self.asm.add_r64_imm(R15, 8); // cursor
+        self.asm.mov_r64_load(R8, R14, 0); // remaining
+        self.asm.mov_r64_r64(R9, R8); // total (returned)
+        self.emit_write_all(Some(R13));
+        self.asm.mov_r64_imm(RAX, 3); // SYS_close
+        self.asm.mov_r64_r64(RDI, R13);
+        self.asm.syscall();
+        self.asm.test_r64_r64(RAX, RAX);
+        self.asm.jcc(CC_S, TRAP_LABEL);
+        self.asm.mov_r64_r64(RAX, R9);
+        Ok(())
+    }
+
+    /// Print a str value in RAX (bytes + `\n`) to stdout.
+    fn gen_print_str_in_rax(&mut self) {
+        self.asm.mov_r64_r64(R14, RAX);
+        self.asm.mov_r64_r64(R15, R14);
+        self.asm.add_r64_imm(R15, 8);
+        self.asm.mov_r64_load(R8, R14, 0);
+        self.emit_write_all(None);
+        self.gen_write_payload(b"\n");
     }
 
     fn gen_print(&mut self, ctx: &mut FnCtx, args: &[Expr]) -> Result<()> {
@@ -609,107 +2554,22 @@ impl<'a> Compiler<'a> {
         let ty = self.infer(ctx, arg).unwrap_or(TyKind::I64);
         if ty == TyKind::Unit {
             return Err(codegen_error(
-                "print argument has unit type in the S0 subset (expected i64/Bool/string literal)",
+                "print argument has unit type in the S0 subset (expected i64/Bool/str)",
             ));
+        }
+        if matches!(ty, TyKind::Array(_) | TyKind::Struct(_)) {
+            return Err(codegen_error(format!(
+                "print argument has aggregate type `{}` in the S0 subset (expected i64/Bool/str; print a field/element/len instead)",
+                vty_name(&ty)
+            )));
         }
         self.gen_expr(ctx, arg)?;
         match ty {
             TyKind::Bool => self.gen_print_bool(),
+            TyKind::Str => self.gen_print_str_in_rax(),
             _ => self.gen_print_int(ctx),
         }
         Ok(())
-    }
-
-    /// Lightweight type inference used only to (a) type `let`s
-    /// without annotation and (b) choose the `print` runtime
-    /// (itoa vs true/false). Lets declared inside a block that is
-    /// itself an expression are not visible here; callers fall back
-    /// to `I64` in that case (codegen still enforces undeclared
-    /// variables). Not a substitute for a checker.
-    fn infer(&self, ctx: &FnCtx, expr: &Expr) -> Result<TyKind> {
-        match expr {
-            Expr::Int(_) => Ok(TyKind::I64),
-            Expr::Bool(_) => Ok(TyKind::Bool),
-            Expr::Str(_) => Err(codegen_error(
-                "string literal is only supported as a print(...) argument in the S0 subset",
-            )),
-            Expr::Var(name) => Ok(lookup(ctx, name)?.ty),
-            Expr::Unary {
-                op: UnaryOp::Neg,
-                expr,
-            } => {
-                if self.infer(ctx, expr)? == TyKind::Bool {
-                    return Err(codegen_error(
-                        "unary `-` requires an i64 operand in the S0 subset",
-                    ));
-                }
-                Ok(TyKind::I64)
-            }
-            Expr::Unary {
-                op: UnaryOp::Not,
-                expr,
-            } => {
-                self.infer(ctx, expr)?;
-                Ok(TyKind::Bool)
-            }
-            Expr::Binary { op, left, right } => match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    let lt = self.infer(ctx, left)?;
-                    let rt = self.infer(ctx, right)?;
-                    if lt == TyKind::Bool || rt == TyKind::Bool {
-                        return Err(codegen_error(
-                            "arithmetic requires i64 operands in the S0 subset",
-                        ));
-                    }
-                    Ok(TyKind::I64)
-                }
-                _ => {
-                    self.infer(ctx, left)?;
-                    self.infer(ctx, right)?;
-                    Ok(TyKind::Bool)
-                }
-            },
-            Expr::Call { name, args } => {
-                if name == "print" {
-                    return Err(codegen_error(
-                        "print(...) is a statement in the S0 subset, not a value",
-                    ));
-                }
-                let callee = self
-                    .find_fn(name)
-                    .ok_or_else(|| codegen_error(format!("call to undefined fn `{name}`()")))?;
-                if args.len() != callee.params.len() {
-                    return Err(codegen_error(format!(
-                        "call to `{name}`() takes {} argument(s), got {}",
-                        callee.params.len(),
-                        args.len()
-                    )));
-                }
-                ret_ty_kind(&callee.ret, name)
-            }
-            Expr::If { then, els, .. } => {
-                let tt = self.block_tail_ty(ctx, then)?;
-                match els {
-                    Some(Else::Block(b)) => {
-                        let et = self.block_tail_ty(ctx, b)?;
-                        Ok(if tt != TyKind::Unit { tt } else { et })
-                    }
-                    Some(Else::If(e)) => {
-                        let et = self.infer(ctx, e)?;
-                        Ok(if tt != TyKind::Unit { tt } else { et })
-                    }
-                    None => Ok(tt),
-                }
-            }
-            Expr::Block(b) => self.block_tail_ty(ctx, b),
-        }
-    }
-
-    fn block_tail_ty(&self, ctx: &FnCtx, block: &Block) -> Result<TyKind> {
-        match &block.tail {
-            Some(t) => self.infer(ctx, t),
-            None => Ok(TyKind::Unit),
-        }
     }
 
     fn gen_write_payload(&mut self, payload: &[u8]) {
@@ -773,14 +2633,286 @@ impl<'a> Compiler<'a> {
         self.asm.mov_r64_imm(RAX, 1); // SYS_write
         self.asm.syscall();
     }
+
+    /// Lightweight type inference used only to (a) type `let`s
+    /// without annotation, (b) choose the `print` runtime
+    /// (itoa vs true/false vs str bytes), (c) validate builtin
+    /// intrinsic arguments and struct/array element shapes, and
+    /// (d) enforce the light annotation/argument/return checks
+    /// where inference succeeds. Block tails are inferred with the
+    /// block's own `let`s simulated (`block_tail_ty`). Not a
+    /// substitute for a checker.
+    fn infer(&self, ctx: &FnCtx, expr: &Expr) -> Result<TyKind> {
+        match expr {
+            Expr::Int(_) => Ok(TyKind::I64),
+            Expr::Bool(_) => Ok(TyKind::Bool),
+            Expr::Str(_) => Ok(TyKind::Str),
+            Expr::Var(name) => Ok(lookup(ctx, name)?.ty.clone()),
+            Expr::Field { base, name } => {
+                let bt = self.infer(ctx, base)?;
+                let sname = match &bt {
+                    TyKind::Struct(n) => n.clone(),
+                    other => {
+                        return Err(codegen_error(format!(
+                            "field access `.{name}` on non-struct type `{}`",
+                            vty_name(other)
+                        )))
+                    }
+                };
+                let (_, ft) = self.field_offset(&sname, name)?;
+                Ok(ft)
+            }
+            Expr::Index { base, .. } => match self.infer(ctx, base)? {
+                TyKind::Array(e) => Ok(*e),
+                TyKind::Str => Ok(TyKind::I64),
+                other => Err(codegen_error(format!(
+                    "indexing non-indexable type `{}`",
+                    vty_name(&other)
+                ))),
+            },
+            Expr::Slice { base, .. } => match self.infer(ctx, base)? {
+                t @ (TyKind::Str | TyKind::Array(_)) => Ok(t),
+                other => Err(codegen_error(format!(
+                    "slicing non-sliceable type `{}`",
+                    vty_name(&other)
+                ))),
+            },
+            Expr::ArrayLit(elems) => {
+                if elems.is_empty() {
+                    // Element type unknown; defaults to i64. Callers
+                    // with an annotation exempt the empty literal.
+                    return Ok(TyKind::Array(Box::new(TyKind::I64)));
+                }
+                let first = self.infer(ctx, &elems[0])?;
+                for e in &elems[1..] {
+                    if self.infer(ctx, e)? != first {
+                        return Err(codegen_error(
+                            "array literal element types differ in the S0 subset",
+                        ));
+                    }
+                }
+                Ok(TyKind::Array(Box::new(first)))
+            }
+            Expr::StructLit { name, .. } => {
+                if self.structs.iter().any(|(n, _)| n == name) {
+                    Ok(TyKind::Struct(name.clone()))
+                } else {
+                    Err(codegen_error(format!("unknown struct `{name}`")))
+                }
+            }
+            Expr::Unary { op, expr } => {
+                let t = self.infer(ctx, expr)?;
+                match op {
+                    UnaryOp::Neg => {
+                        if t != TyKind::I64 {
+                            return Err(codegen_error(format!(
+                                "unary `-` requires an i64 operand in the S0 subset, got `{}`",
+                                vty_name(&t)
+                            )));
+                        }
+                        Ok(TyKind::I64)
+                    }
+                    UnaryOp::Not => {
+                        if matches!(t, TyKind::Str | TyKind::Array(_) | TyKind::Struct(_)) {
+                            return Err(codegen_error(format!(
+                                "unary `!` requires an i64/Bool operand in the S0 subset, got `{}`",
+                                vty_name(&t)
+                            )));
+                        }
+                        Ok(TyKind::Bool)
+                    }
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                let lt = self.infer(ctx, left)?;
+                let rt = self.infer(ctx, right)?;
+                if lt == TyKind::Str || rt == TyKind::Str {
+                    if lt != TyKind::Str || rt != TyKind::Str {
+                        return Err(codegen_error(
+                            "string operation with non-string operand in the S0 subset",
+                        ));
+                    }
+                    return match op {
+                        BinOp::Add => Ok(TyKind::Str),
+                        BinOp::Eq | BinOp::Ne => Ok(TyKind::Bool),
+                        _ => Err(codegen_error(
+                            "string ordering/arithmetic operator outside the S0 subset (only `+`, `==`, `!=` on str)",
+                        )),
+                    };
+                }
+                if matches!(lt, TyKind::Array(_) | TyKind::Struct(_))
+                    || matches!(rt, TyKind::Array(_) | TyKind::Struct(_))
+                {
+                    return Err(codegen_error(
+                        "binary operator on Array/struct value in the S0 subset",
+                    ));
+                }
+                match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        if lt == TyKind::Bool || rt == TyKind::Bool {
+                            return Err(codegen_error(
+                                "arithmetic requires i64 operands in the S0 subset",
+                            ));
+                        }
+                        Ok(TyKind::I64)
+                    }
+                    _ => Ok(TyKind::Bool),
+                }
+            }
+            Expr::Call { name, args } => match name.as_str() {
+                "print" => Err(codegen_error(
+                    "print(...) is a statement in the S0 subset, not a value",
+                )),
+                "len" => {
+                    if args.len() != 1 {
+                        return Err(codegen_error(format!(
+                            "len takes 1 argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    match self.infer(ctx, &args[0])? {
+                        TyKind::Str | TyKind::Array(_) => Ok(TyKind::I64),
+                        other => Err(codegen_error(format!(
+                            "len argument must be str/Array, got `{}`",
+                            vty_name(&other)
+                        ))),
+                    }
+                }
+                "bump_alloc" => {
+                    if args.len() != 1 {
+                        return Err(codegen_error(format!(
+                            "bump_alloc takes 1 argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    Ok(TyKind::I64)
+                }
+                "read_file" => {
+                    if args.len() != 1 {
+                        return Err(codegen_error(format!(
+                            "read_file takes 1 argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    if self.infer(ctx, &args[0])? != TyKind::Str {
+                        return Err(codegen_error("read_file path must be str"));
+                    }
+                    Ok(TyKind::Str)
+                }
+                "write_file" => {
+                    if args.len() != 2 {
+                        return Err(codegen_error(format!(
+                            "write_file takes 2 arguments, got {}",
+                            args.len()
+                        )));
+                    }
+                    for a in args {
+                        if self.infer(ctx, a)? != TyKind::Str {
+                            return Err(codegen_error("write_file arguments must be str"));
+                        }
+                    }
+                    Ok(TyKind::I64)
+                }
+                _ => {
+                    let callee = self.find_fn(name).ok_or_else(|| {
+                        codegen_error(format!("call to undefined fn `{name}`()"))
+                    })?;
+                    if args.len() != callee.params.len() {
+                        return Err(codegen_error(format!(
+                            "call to `{name}`() takes {} argument(s), got {}",
+                            callee.params.len(),
+                            args.len()
+                        )));
+                    }
+                    ret_ty_kind(&callee.ret, name, &self.struct_names, &self.enum_names)
+                }
+            },
+            Expr::If { then, els, .. } => {
+                let tt = self.block_tail_ty(ctx, then)?;
+                match els {
+                    Some(Else::Block(b)) => {
+                        let et = self.block_tail_ty(ctx, b)?;
+                        Ok(if tt != TyKind::Unit { tt } else { et })
+                    }
+                    Some(Else::If(e)) => {
+                        let et = self.infer(ctx, e)?;
+                        Ok(if tt != TyKind::Unit { tt } else { et })
+                    }
+                    None => Ok(tt),
+                }
+            }
+            Expr::Block(b) => self.block_tail_ty(ctx, b),
+        }
+    }
+
+    fn block_tail_ty(&self, ctx: &FnCtx, block: &Block) -> Result<TyKind> {
+        // Simulate the block's own `let`s so tail expressions that
+        // reference them infer correctly (slots are irrelevant
+        // here; only types/name resolution matter).
+        let mut sim = FnCtx {
+            name: ctx.name.clone(),
+            vars: ctx.vars.clone(),
+            next_slot: 0,
+            scratch_end: 0,
+            ret_label: ctx.ret_label.clone(),
+            ret_ty: ctx.ret_ty.clone(),
+            loops: Vec::new(),
+        };
+        for stmt in &block.stmts {
+            if let Stmt::Let {
+                name,
+                mutable,
+                ty,
+                value,
+            } = stmt
+            {
+                let vt = match ty {
+                    Some(t) => resolve_ty(t, &self.struct_names, &self.enum_names, "let")?,
+                    None => self.infer(&sim, value).unwrap_or(TyKind::I64),
+                };
+                sim.vars.push((
+                    name.clone(),
+                    VarInfo {
+                        slot: 0,
+                        ty: vt,
+                        mutable: *mutable,
+                    },
+                ));
+            }
+        }
+        match &block.tail {
+            Some(t) => self.infer(&sim, t),
+            None => Ok(TyKind::Unit),
+        }
+    }
+
+}
+
+fn vty_name(t: &TyKind) -> String {
+    match t {
+        TyKind::I64 => "i64".to_string(),
+        TyKind::Bool => "Bool".to_string(),
+        TyKind::Unit => "()".to_string(),
+        TyKind::Str => "str".to_string(),
+        TyKind::Array(e) => format!("Array[{}]", vty_name(e)),
+        TyKind::Struct(n) => n.clone(),
+    }
 }
 
 pub fn compile_program(prog: &Program) -> Result<Vec<u8>> {
     validate_program(prog)?;
+    let enum_names: Vec<String> = prog.enums.iter().map(|e| e.name.clone()).collect();
+    let registry = build_registry(prog, &enum_names)?;
+    let struct_names: Vec<String> = registry.iter().map(|(n, _)| n.clone()).collect();
+    let enums = build_enum_registry(prog, &struct_names, &enum_names)?;
     let compiler = Compiler {
         prog,
         asm: Assembler::new(),
         counter: 0,
+        structs: registry,
+        struct_names,
+        enums,
+        enum_names,
     };
     let code = compiler.compile()?;
     crate::elf::emit_code_checked(&code)

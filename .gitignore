@@ -1,4 +1,5 @@
 # Build artifacts
+dist/
 target/
 __pycache__/
 *.py[cod]
@@ -18,3 +19,8 @@ signing-key*.pem
 *.pem
 .env
 .env.*
+
+# Python packaging / Lean
+build/
+*.egg-info/
+.lake/

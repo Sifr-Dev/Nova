@@ -1,4 +1,128 @@
-# Lean status — UNAVAILABLE (no Lean proof claimed)
+# Lean status — AVAILABLE; NumericTraps.lean built and extended (earlier UNAVAILABLE check below superseded)
+
+## Update 2026-12-11 ~05:57 +02:00 — `NumericTraps.lean` extended: universal sub/mul/neg, div/mod trap predicates, shift bounds
+
+**This update supersedes the add-only scope recorded in the next section.**
+The file (now 752 lines, core Lean 4.36.0 only, no Mathlib) keeps the
+add characterization and adds, in the same scratch-`Int` model
+(`I64Min := -(2^63)`, `I64Max := 2^63-1`, `InI64`):
+
+Definitions added: `SubOverflows`, `MulOverflows`, `NegOverflows`,
+`DivTraps`/`ModTraps` (both `b = 0 ∨ (a = I64Min ∧ b = -1)`, matching
+spec SEMANTICS §4 / `NUMERIC-TRAPS.md` — including the oracle-pinned
+`MIN % -1` trap), `ValidShiftAmount s := 0 ≤ s ∧ s < 64`,
+`BadShiftAmount s := s < 0 ∨ 64 ≤ s`, `ShlOverflows a s` (natural `s`:
+exact `a * 2^s` out of range), and Boolean tests
+`subOverflowsBool`/`mulOverflowsBool`/`negOverflowsBool`/`divTrapsBool`/
+`modTrapsBool`/`badShiftAmountBool` with `*_eq_true_iff` bridges.
+
+Universal theorems proved:
+
+- `sub_overflow_iff` (all `a b`: exact difference outside `[MIN,MAX]`),
+  `sub_overflow_iff_of_in_range`, `not_sub_overflow_iff`,
+  `sub_overflow_of_lt/gt`, `not_sub_overflow_zero`, `not_sub_overflow_self`.
+- `mul_overflow_iff` (all `a b`: exact product outside `[MIN,MAX]`),
+  `mul_overflow_iff_of_in_range` (in-range operands),
+  `mul_overflow_iff_of_nonneg` (then overflow iff product `> I64Max`),
+  `not_mul_overflow_iff`, `not_mul_overflow_zero_right`, `mul_overflow_comm`,
+  `mul_neg_one_overflow_iff_of_in_range` (`a * -1` overflows iff `a = MIN`).
+- `neg_overflow_iff` / `neg_overflow_iff_of_in_range`
+  (in-range `a`: `NegOverflows a ↔ a = I64Min`; the in-range hypothesis is
+  essential — without it the iff is false), `not_neg_overflow_iff`,
+  `not_neg_overflow_of_ne_min`.
+- Div/mod: `div_traps_iff`, `mod_traps_iff`, `div_traps_iff_mod_traps`,
+  `div_traps_of_b_eq_zero`, `mod_traps_of_b_eq_zero`,
+  `div_traps_min_div_neg_one`, `mod_traps_min_div_neg_one`,
+  `div_traps_cases_disjoint`, `not_div_traps_iff`, `not_mod_traps_iff`,
+  `min_div_neg_one_quotient_not_in_range` (`-I64Min = I64Max + 1` out of
+  range), `mod_min_neg_one_traps_despite_zero_remainder`
+  (`ModTraps MIN (-1) ∧ MIN % -1 = 0` in Lean `Int`).
+- Shifts: `bad_shift_amount_iff` (`BadShiftAmount s ↔ ¬ValidShiftAmount s`),
+  `valid_shift_amount_iff`, `not_bad_shift_amount_iff`,
+  `bad_or_valid_shift_amount` (dichotomy), `valid_shift_amount_in_range`,
+  `shl_overflow_iff` (natural amount), `not_shl_overflow_zero`.
+
+Boundary corpus (7 values, kernel `decide` counts, matching
+`NUMERIC-TRAPS.md` rows): sub overflow 13/49, mul overflow 18/49, neg
+overflow 1/7 (`MIN` only), div traps 8/49 and mod traps 8/49
+(7 div-by-zero + `MIN/-1`), bad shift amounts 5/7 (`MIN`, `MIN+1`, `-1`,
+`MAX-1`, `MAX`); add counts (12/49) from before unchanged. Pivotal
+instances added: `MIN-1`, `MAX-(-1)` overflow; `MIN*(-1)`, `MAX*MAX`,
+`3037000500²` overflow, `3037000499² = 9223372030926249001 ≤ MAX` does
+not; `-MIN` overflows, `-MAX` does not; `MIN/-1`, `MIN%-1` trap; shift
+amounts `-1`, `64`, `MIN`, `MAX` bad, `0`, `63` valid; `1<<63` overflows,
+`1<<62` and `(-1)<<63 = MIN` do not.
+
+Builds (both exit 0, no errors/warnings in the final runs):
+
+- From `proofs/lean/`: `lake build` → `Build completed successfully (4 jobs).`
+- From the Nova root: `lean proofs/lean/NumericTraps.lean` → exit 0.
+- `#print axioms` (26 prints in the file): the universal `omega` theorems
+  (`sub_overflow_iff`, `neg_overflow_iff`, `mul_overflow_iff`,
+  `bad_shift_amount_iff`, `shl_overflow_iff`, …) depend on
+  `[propext, Classical.choice, Quot.sound]`; `div_traps_iff`/`mod_traps_iff`
+  and all boundary-count theorems depend on no axioms;
+  `not_div_traps_iff` on `[propext]`. No `sorry`/`admit`/`native_decide`/
+  axiom declarations (grep clean).
+
+Scope limits of this extension: scratch-`Int` only — not Nova/oracle/
+codegen semantics. Div/mod is the trap *condition* only (no theorem about
+truncating-quotient/remainder values); shifts are amount bounds plus the
+natural-amount `<<` exact-overflow predicate (no `>>` value/range theorem).
+
+## Update 2026-12-11 ~05:01–05:26 +02:00 — Lean installed; `proofs/lean/NumericTraps.lean` created and built
+
+**This update supersedes the "UNAVAILABLE" check recorded below on Lean
+availability/build only.** The Python/Z3 records below remain the evidence of
+that earlier same-day check; they are kept as history.
+
+Toolchain install (exact):
+
+- pacman official repos: `pacman -Ss '^lean$'`, `pacman -Ss '^elan$'`,
+  `pacman -Ss '^lean4$'` → no matches (exit 1 each);
+  `pacman -Si lean elan` → `error: package 'lean' was not found` /
+  `error: package 'elan' was not found`. No official-repo Lean/elan package.
+- elan via the retry helper:
+  `/home/sifr/.config/opencode/bin/retry --max-attempts 10 curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/opencode/elan-init.sh`
+  → exit 0 (10K script downloaded); then
+  `/home/sifr/.config/opencode/bin/retry --max-attempts 5 sh /tmp/opencode/elan-init.sh -y`
+  → exit 0; downloaded
+  `https://releases.lean-lang.org/lean4/v4.36.0/lean-4.36.0-linux.tar.zst`
+  and installed toolchain `leanprover/lean4:v4.36.0` (default toolchain
+  `stable`) under `~/.elan/`.
+- Versions: Lean 4.36.0 (x86_64-unknown-linux-gnu, commit
+  `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`); Lake
+  `5.0.0-src+611c117 (Lean version 4.36.0)`; elan `4.5.0 (36ddaff58 2026-11-30)`.
+  Binaries are under `~/.elan/bin/`; prepend it to `PATH` per shell.
+
+Artifact: `proofs/lean/NumericTraps.lean` (242 lines, core Lean 4 only, no
+Mathlib), plus a minimal Lake project beside it (`lakefile.toml`,
+`lean-toolchain` pinned to `leanprover/lean4:v4.36.0`, `.gitignore` with
+`/.lake/`, and the generated `lake-manifest.json`). Scratch-`Int` **add**
+only: `I64Min := -(2^63)`, `I64Max := 2^63-1`, `InI64`, `AddOverflows`.
+Proved: universal `add_overflow_iff` (overflow iff exact sum `< I64Min` or
+`> I64Max`, for arbitrary operands, plus the in-range-operands form),
+`not_add_overflow_iff`, sign-specialized non-negative/non-positive
+characterizations, add-zero, and commutativity; Boolean bridges
+(`inI64Bool`/`addOverflowsBool`/`addOutOfRangeBool`); boundary-corpus
+kernel checks over the 7-value corpus `{MIN, MAX, -1, 0, 1, MIN+1, MAX-1}`
+— the two Boolean formulations agree on all 49 add pairs, exactly 12
+overflow and 37 do not (matching the `+` row of `NUMERIC-TRAPS.md`) — and
+pivotal instances (`MAX+1`, `MIN+(-1)`, `MAX+MAX`, `MIN+MIN` overflow;
+`MIN+MAX = -1`, `MIN+1`, `MAX+(-1)` do not).
+
+Builds (both exit 0, no warnings/errors in the final runs):
+
+- From the Nova root: `lean proofs/lean/NumericTraps.lean` → exit 0.
+- From `proofs/lean/`: `lake build` → `Build completed successfully (4 jobs).`
+- `#print axioms` (in the file): `add_overflow_iff` and
+  `add_overflow_iff_of_nonneg` depend on `[propext, Classical.choice,
+  Quot.sound]`; `boundary_add_bool_agree` and `boundary_add_overflow_count`
+  depend on no axioms. No `sorry`/`admit`/`native_decide`/axiom declarations.
+
+Scope unchanged (at that time; superseded by the ~05:57 update above):
+this is a scratch-`Int` add characterization only — not
+Nova/oracle/codegen semantics, and mul/div/neg/shifts are not in this file.
 
 Checked 2026-12-11 (~04:28–04:40 +02:00). **Lean/Lake are not available on this
 host, so no Lean file was created and nothing Lean-related is claimed as
@@ -122,7 +246,11 @@ never wrapped to a different value. This is a proof *modulo Z3's soundness*,
 about a scratch bit-vector model only — no Lean kernel check, no
 `#print axioms`, no Nova/oracle/codegen semantics.
 
-## Intended Lean file (future work, NOT created, NOT built)
+## Intended Lean file (future work, NOT created, NOT built) — SUPERSEDED by the Update at the top
+
+> Superseded: the file described here as future work was subsequently
+> created and built (see the Update at the top). The sketch below is the
+> pre-install plan, kept as history.
 
 When a Lean 4 toolchain (core, or with Mathlib if tactics require it) is
 installed, the intended artifact is `proofs/lean/NumericTraps.lean`: a
@@ -143,6 +271,8 @@ that has ever compiled here.
 ## Limits
 
 - **No Lean proof exists.** Do not cite this file as Lean-verified.
+  *(Superseded — see the Update at the top: a scratch-Int add proof now
+  exists and builds; the Python/Z3 limits below still apply to those records.)*
 - Python exhaustion covers the stated corpora (7- and 21-value), not all i64
   operand pairs; the generalisation rests on the spec predicates
   (exact-result range tests), as already stated in `NUMERIC-TRAPS.md` *Limits*.
@@ -155,7 +285,8 @@ that has ever compiled here.
 
 ## Verdict
 
-Lean/Lake: **UNAVAILABLE — not built, nothing claimed.**
+Lean/Lake: **SUPERSEDED — see the Update at the top (installed Lean/Lake
+4.36.0 via elan; `proofs/lean/NumericTraps.lean` created and built).**
 Python: add/mul overflow ⟺ exact-out-of-range **PASS** on the 7-value corpus
 (49/49 each op), enlarged 21-value corpus (441/441 each op), and pivotal
 instances; existing verifier **1232/1232 cases pass** (freshness of its `.md`

@@ -1,0 +1,49 @@
+# `proofs/` — index of proof artifacts
+
+Inventory as of 2026-12-11. This file only indexes the artifacts in
+`proofs/`; it is not itself a proof. Read the **Limitations** column
+before quoting any claim: no artifact here proves anything about a
+production Nova compiler (none exists in-tree), and the three numeric
+artifacts (executable oracle corpus, Z3, Lean) have different,
+non-interchangeable scopes — see *Relationship between the numeric
+artifacts* below.
+
+Generated-vs-written key: **generated** = produced by the adjacent
+script (`--check` fails if stale); **written** = hand-authored prose/code.
+
+| # | Artifact(s) | Claim scope | Verify command (from repo root) | Limitations (headline) |
+|---|---|---|---|---|
+| 1 | `SOUNDNESS.md` (written, 669 lines) | Conditional, formal-ish safety theorems **SN-1…SN-7** about the language *as specified* in `spec/` + explicit global assumptions **G1–G6**: SN-1 no UB in checked safe code; SN-2 data-race freedom (HB-ordered conflicts); SN-3 managed scopes never hang / no lock-only cycles / `par_*` progress; SN-4 bare integer ops trap, never wrap; SN-5 `Str`/`String`/`char` always valid UTF-8; SN-6 inferred effects ⊆ declared; SN-7 linear consumed once / owned dropped once (5 named exceptions). | No machine-checked verifier — this is prose sketches. Re-run the cited skeleton evidence, e.g. `python3 -m pytest src/checker/tests/test_checker.py src/oracle/tests/test_oracle.py tests/test_oracle_fuzz.py tests/test_scheduler.py -q`, plus corpus state via `python3 tools/run_conformance.py` and `PYTHONPATH=src python3 -m nova_conformance verify`. Per-theorem evidence/gaps are in each SN §. | Not machine-checked; every theorem is conditional on G1–G6 (full checker, runtime primitives, stdlib conformance, optimizer/codegen trap preservation) that are unimplemented today. Evidence labels are **SPEC / SKELETON / FIXTURE / TEST** and must not be conflated — fixtures pin intent, skeleton tests cover only named subsets. Biggest gaps per theorem are tabulated in its Summary table. |
+| 2 | `LEXER-FORMATTER.md` (written) + witnesses `src/lexer/lib.rs`, `tools/nova_fmt.py`, `tools/lsp_server.py` | **T1** Rust lexer losslessness: for valid UTF-8 `s` and any `LexerConfig`, successful lex ⇒ `reconstruct() == s` byte-for-byte (partition invariant). **T2** formatter idempotence `F(F(x)) = F(x)`, scoped to the 137-file in-repo corpus + mutations/synthetics, for both `nova_fmt` and the LSP formatter. **Boundary counterexample stated:** unconditional `∀x` idempotence is false for `nova_fmt` (double-BOM input, outside T2's ≤1-BOM lex-valid domain). | `python3 -m pytest tests/test_lexer_formatter_props.py -v` (16 tests) and `(cd src/lexer && cargo test)` (29 unit + 3 integration). See §*Reproduce* in the file. | Not machine-checked (invariant sketches + exhaustive in-repo corpus/mutations). T2 holds only on the scoped domain; idempotence ≠ formatter correctness/canonical output. Rust lexer Unicode-17 XID/NFC tables are placeholders (affects identifier acceptance, not losslessness). Python oracle lexer is explicitly *not* a losslessness witness. Both formatters are heuristic line-based rewriters, not the lossless CST formatter. |
+| 3 | `NUMERIC-TRAPS.md` (**generated**) + `numeric_traps.py` (verifier script) | Executable i64 proof: for the 7-value boundary corpus `{MIN, MAX, -1, 0, 1, MIN+1, MAX-1}`, every bare i64 op `+ - * / %`, unary `-`, `<<`/`>>` (incl. 70-amount shift sweep, 1232/1232 cases) executed by the **real Python oracle** traps **iff** the spec condition holds (kind included: `overflow`/`div0`/`bad-shift`) and otherwise yields the exact result — never a wrap. Exercises SN-4's i64 fragment. | `python3 proofs/numeric_traps.py --check` (run + fail if `NUMERIC-TRAPS.md` stale); `python3 proofs/numeric_traps.py` regenerates the `.md`. | **i64 subset only**, boundary corpus (not all 2¹²⁸ pairs). Dynamic (let-bound) shift amounts only — CL-0 constant-bad-shift `NOVA-OP004` out of scope. `<<` value-overflow and `MIN % -1` trap are oracle/spec-§4-pinned interpretations (flagged in *Limits*). No other widths, floats, conversions, `wrapping_/checked_/saturating_` forms, compile-time numerics, checker/MIR/optimizer/codegen behaviour. Python host arithmetic assumed. |
+| 4 | `z3_numeric.py` (script; generated `Z3-NUMERIC.md` **absent at index time**) | Universal SMT proof, modulo Z3 soundness: for **all** operands at signed widths **i8/i16/i32/i64/i128**, trap *conditions* for `+ - * / %` and unary `-` — overflow iff exact result outside `[MIN, MAX]`; neg overflows iff operand is `MIN`; `/` and `%` trap iff `B = 0` or (`A = MIN` ∧ `B = -1`), and are exact truncating ops otherwise. Complements (does not replace) #3. | `python3 proofs/z3_numeric.py --check` (run + fail if `Z3-NUMERIC.md` stale/missing); `python3 proofs/z3_numeric.py` regenerates it. Exit 2 if no Z3 binary/module (script never installs). Backend sanity (`true`/`false`) is checked first. | **No generated report on disk yet** — `Z3-NUMERIC.md` does not exist, so `--check` currently reports stale until the script is run once to generate it. Truth is modulo (i) Z3 soundness (no independently kernel-re-checked certificate) and (ii) SMT-encoding fidelity (hand-generated, auditable). Trap *conditions* only, signed widths only: no implementation claim, no shifts/unsigned/floats/conversions/literals/optimizer/codegen. `MIN % -1` follows the spec quotient rule (remainder `0` itself is representable). Z3 was **not re-run** for this index. |
+| 5 | `lean/NumericTraps.lean` (752 lines, written) + `LEAN-STATUS.md` (written status/history) + Lake project (`lean/lakefile.toml`, `lean/lean-toolchain` pinned `leanprover/lean4:v4.36.0`, `lean/lake-manifest.json`, `lean/.gitignore` = `/.lake/`) | Kernel-checked **scratch-`Int` i64** characterizations (core Lean 4 only, no Mathlib): universal `add/sub_overflow_iff`, `mul_overflow_iff`, `neg_overflow_iff` (in-range operand: iff `= MIN`), div/mod trap predicate `b = 0 ∨ (MIN, -1)` (`div_traps_iff`/`mod_traps_iff`, incl. oracle-pinned `MIN % -1`), shift-amount bounds (`bad_shift_amount_iff`: bad iff `¬(0 ≤ s < 64)`) + natural-amount `ShlOverflows`, Boolean bridges, 7-value boundary-corpus kernel counts (add 12/49, sub 13/49, mul 18/49, neg 1/7, div/mod traps 8/49 each, bad shift 5/7) and pivotal instances. | With Lean on `PATH`: `export PATH="$HOME/.elan/bin:$PATH"`, then `lean proofs/lean/NumericTraps.lean` (from root) and `(cd proofs/lean && lake build)` — both exit 0 on this host (Lean/Lake 4.36.0, 2026-12-11). `#print axioms` in-file: universal `omega` theorems depend only on `[propext, Classical.choice, Quot.sound]`; boundary/div/mod-trap theorems on no axioms. No `sorry`/`admit`/`native_decide`. | Scratch unbounded-`Int` model **only** — not Nova/oracle/codegen semantics, and not a compiler proof. Div/mod is the trap *condition* only (no truncating-quotient/remainder value theorems); shifts are amount bounds + `<<` exact-overflow only (no `>>` values). i64 only: no other widths, floats, conversions, wrapping/checked/saturating forms. `LEAN-STATUS.md` interleaves superseded history — its early "Lean UNAVAILABLE / no Lean proof exists" sections are superseded by the **Update at the top**; also records the earlier supplementary Python/Z3 scratch checks (its Appendices A/B), which predate artifacts #3/#4 as now written. |
+| 6 | `REVIEW.md` (written, adversarial review — **not a proof artefact**, per its own §0) | Audits `proofs/` (as it then stood) and SPEC-0001 "best/fastest/proven" surface: findings **P-01…P-22** (BLOCKER/MAJOR/MINOR) requiring present-tense proof/guarantee/ceiling/fixpoint claims in `spec/` to be downgraded to requirement/roadmap tense; §4 lists the narrowly supported claims; §5 gives required replacement wording verbatim. | No verifier — it is a review. Reproduction commands are in its §7 (superlative grep, conformance counts, `nova_conformance verify`/`gate`, bench) — **re-run before acting**: counts/gate results are a 2026-12-11 snapshot of a concurrently edited tree. | Historical snapshot: §0's "`proofs/` contained nothing" and §7's live-run results (e.g. manifest verify/gate failures, corpus counts) describe the tree *at review time* and predate artifacts #1–#5 as they now stand. Its downgrade prescriptions are recommendations, not applied edits. Do not cite its §7 numbers as current without re-running. |
+
+Support files in `proofs/lean/` are part of artifact #5 (Lake project
+scaffolding, not separate proofs). `proofs/__pycache__/` is generated
+Python bytecode and is not a proof artifact.
+
+## Relationship between the numeric artifacts (#3, #4, #5)
+
+All three concern SN-4 (bare integer ops trap, never wrap) but prove
+different statements — do not substitute one for another:
+
+| | #3 `NUMERIC-TRAPS.md` | #4 `z3_numeric.py` | #5 `NumericTraps.lean` |
+|---|---|---|---|
+| Kind | Executable oracle corpus | Universal SMT (modulo Z3) | Kernel-checked Lean |
+| Quantification | 1232 boundary-corpus cases, real oracle runs | All operands, signed i8…i128 | All `Int` operands (i64 range predicate) |
+| Object | Oracle *implementation* behaviour vs spec model | Trap *conditions* in a BV/`Int` model | Overflow/trap *predicates* in scratch `Int` |
+| Shifts | `<<`/`>>` executed (980 cases) | Out of scope | Amount bounds + `<<` overflow predicate only |
+| Implementation claim | About the Python oracle skeleton only | None | None |
+
+## Checks run when this index was written (2026-12-11)
+
+- `lean proofs/lean/NumericTraps.lean` — exit 0 (Lean 4.36.0 via
+  `~/.elan/bin`); `#print axioms` output as in row #5.
+- `(cd proofs/lean && lake build)` — exit 0, "Build completed
+  successfully (4 jobs)".
+- `python3 proofs/numeric_traps.py --check` — exit 0, `NUMERIC-TRAPS.md`
+  up to date, **1232/1232 pass (100.0%)**.
+- Z3 (#4) was not re-run for this index; its generated report
+  `proofs/Z3-NUMERIC.md` is absent (see row #4).

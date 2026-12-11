@@ -5,8 +5,11 @@
 //! only meaningful after unary `-`, handled by the parser). String
 //! literals support `\n \r \t \\ \" \0` and `\u{...}` escapes; there
 //! are no interpolation holes in this subset (a `{` in a string is a
-//! literal character). Line (`//`) and non-nested block (`/* */`)
-//! comments are skipped. A leading BOM is stripped.
+//! literal character). Byte-string literals (`b"..."`, GRAMMAR SS2.3)
+//! lex to the same `Str` token in this narrowed subset (documented
+//! conflation; there is no distinct `Bytes` value yet). Line (`//`)
+//! and non-nested block (`/* */`) comments are skipped. A leading
+//! BOM is stripped.
 
 use crate::{parse_error, CompileError, Result};
 
@@ -27,6 +30,14 @@ pub enum Kind {
     TrueLit,
     FalseLit,
     StructKw,
+    EnumKw,
+    MatchKw,
+    WhenKw,
+    FailKw,
+    Question,
+    Pipe,
+    FatArrow,
+    At,
     LBracket,
     RBracket,
     Dot,
@@ -84,6 +95,14 @@ impl Kind {
             Kind::TrueLit => "`true`".to_string(),
             Kind::FalseLit => "`false`".to_string(),
             Kind::StructKw => "`struct`".to_string(),
+            Kind::EnumKw => "`enum`".to_string(),
+            Kind::MatchKw => "`match`".to_string(),
+            Kind::WhenKw => "`when`".to_string(),
+            Kind::FailKw => "`fail`".to_string(),
+            Kind::Question => "`?`".to_string(),
+            Kind::Pipe => "`|`".to_string(),
+            Kind::FatArrow => "`=>`".to_string(),
+            Kind::At => "`@`".to_string(),
             Kind::LBracket => "`[`".to_string(),
             Kind::RBracket => "`]`".to_string(),
             Kind::Dot => "`.`".to_string(),
@@ -206,6 +225,10 @@ impl Lexer {
             "true" => Kind::TrueLit,
             "false" => Kind::FalseLit,
             "struct" => Kind::StructKw,
+            "enum" => Kind::EnumKw,
+            "match" => Kind::MatchKw,
+            "when" => Kind::WhenKw,
+            "fail" => Kind::FailKw,
             _ => Kind::Ident(name),
         };
         Ok(Token { kind, pos: start })
@@ -260,7 +283,9 @@ impl Lexer {
             return Err(self.err("invalid integer literal (no digits)"));
         }
         if let Some(c) = self.peek() {
-            if c == '.' {
+            if c == '.' && self.peek2() != Some('.') {
+                // `1..3` (slice/range) lexes as Int DotDot Int; a
+                // lone `.` after digits is a float/method spelling.
                 return Err(self.err(
                     "`.` after an integer literal is outside the S0 subset (floats/ranges/methods not supported)",
                 ));
@@ -366,6 +391,28 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
                 lx.i += 1;
                 Kind::RParen
             }
+            '[' => {
+                lx.i += 1;
+                Kind::LBracket
+            }
+            ']' => {
+                lx.i += 1;
+                Kind::RBracket
+            }
+            '.' => {
+                lx.i += 1;
+                if lx.peek() == Some('.') {
+                    lx.i += 1;
+                    if lx.peek() == Some('=') {
+                        lx.i += 1;
+                        Kind::DotDotEq
+                    } else {
+                        Kind::DotDot
+                    }
+                } else {
+                    Kind::Dot
+                }
+            }
             '{' => {
                 lx.i += 1;
                 Kind::LBrace
@@ -416,9 +463,20 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
                 if lx.peek() == Some('=') {
                     lx.i += 1;
                     Kind::EqEq
+                } else if lx.peek() == Some('>') {
+                    lx.i += 1;
+                    Kind::FatArrow
                 } else {
                     Kind::Eq
                 }
+            }
+            '?' => {
+                lx.i += 1;
+                Kind::Question
+            }
+            '@' => {
+                lx.i += 1;
+                Kind::At
             }
             '!' => {
                 lx.i += 1;
@@ -460,8 +518,14 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
                     lx.i += 2;
                     Kind::OrOr
                 } else {
-                    return Err(lx.err("unexpected character `|` (did you mean `||`?)"));
+                    lx.i += 1;
+                    Kind::Pipe
                 }
+            }
+            'b' if lx.peek2() == Some('"') => {
+                lx.i += 1; // `b` prefix; lex_string consumes the quote
+                tokens.push(lx.lex_string()?);
+                continue;
             }
             '"' => {
                 tokens.push(lx.lex_string()?);

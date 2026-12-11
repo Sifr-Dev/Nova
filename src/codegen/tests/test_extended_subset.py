@@ -22,14 +22,15 @@ CODEGEN_DIR = Path(__file__).resolve().parents[1]
 SRC_DIR = CODEGEN_DIR.parent
 sys.path.insert(0, str(SRC_DIR))
 
-from codegen import CodegenError, ParseError, compile_file, compile_source  # noqa: E402
+from codegen import CodegenError, compile_file, compile_source  # noqa: E402
 
 EXAMPLES = CODEGEN_DIR / "examples"
 RUN_OK = sys.platform.startswith("linux") \
     and platform.machine() in ("x86_64", "AMD64")
 
 __all__ = ["TestStructs", "TestEnumsMatch", "TestArraysFor",
-           "TestExtendedRejection", "TestExtendedExamples"]
+           "TestExtendedRejection", "TestExtendedFallback",
+           "TestExtendedExamples"]
 
 
 def run_source(source):
@@ -86,6 +87,15 @@ class TestStructs(unittest.TestCase):
             RECT + "fn main() { let p = Point { x: 1, y: 2 }; "
             "let mut q = p; q.x = 99; print(p.x); print(q.x); }",
             b"1\n99\n")
+
+    def test_struct_param_recursion(self):
+        self.assert_run(
+            RECT +
+            "fn down(p: Point, n: i64) -> i64 { "
+            "if n == 0 { return p.x; } "
+            "return down(Point { x: p.x + 1, y: p.y }, n - 1); } "
+            "fn main() { print(down(Point { x: 0, y: 0 }, 50)); }",
+            b"50\n")
 
     def test_struct_in_let_and_tail_return(self):
         self.assert_run(
@@ -147,8 +157,8 @@ class TestEnumsMatch(unittest.TestCase):
         self.assert_run(
             "enum E { .A(i64), .B(i64) } "
             "fn main() { let e = .B(8); "
-            "print(match e { .A(n) | .B(n) => n, _ => 0 }); "
-            "print(match 3 { 1 => 10, 3 => 30, _ => 99 }); }",
+            "print(match e { .A(n) | .B(n) => n, _ => 0, }); "
+            "print(match 3 { 1 => 10, 3 => 30, _ => 99, }); }",
             b"8\n30\n")
 
     def test_enum_payload_struct_binding(self):
@@ -170,7 +180,7 @@ class TestEnumsMatch(unittest.TestCase):
     def test_annotated_ctor_disambiguates(self):
         self.assert_run(
             "enum A { .Same } enum B { .Same } "
-            "fn which(a: A) -> i64 { match a { .Same => 1 } } "
+            "fn which(a: A) -> i64 { match a { .Same => 1, } } "
             "fn main() { let x: A = .Same; print(which(x)); }",
             b"1\n")
 
@@ -214,6 +224,12 @@ class TestArraysFor(unittest.TestCase):
             "for j in 1..=3 { s = s + j; } print(s); }",
             b"6\n12\n")
 
+    def test_index_out_of_bounds_traps_101(self):
+        r = run_source("fn main() { let xs = [1, 2]; print(xs[5]); }")
+        self.assertEqual((r.stdout, r.returncode), (b"", 101))
+        r = run_source("fn main() { let xs = [1, 2]; print(xs[0 - 1]); }")
+        self.assertEqual((r.stdout, r.returncode), (b"", 101))
+
     def test_array_param(self):
         self.assert_run(
             "fn first(xs: Array[i64, 3]) -> i64 { return xs[2]; } "
@@ -249,7 +265,7 @@ class TestExtendedRejection(unittest.TestCase):
             ".Circle(r) => r, } } fn main() { print(f(.Circle(1))); }",
             "non-exhaustive")
         self.assert_codegen_error(
-            "fn main() { print(match 1 { x when x > 5 => 1 }); }",
+            "fn main() { print(match 1 { x when x > 5 => 1, }); }",
             "non-exhaustive")
 
     def test_array_field_and_recursive_type_rejected(self):
@@ -273,10 +289,29 @@ class TestExtendedRejection(unittest.TestCase):
             RECT + "fn main() { let p = Point { x: 1, y: 2 }; "
             "print(p); }", "print")
 
-    def test_tuple_pattern_is_parse_error(self):
-        with self.assertRaises(ParseError):
-            compile_source(
-                "fn main() { match 1 { (x) => print(x), _ => print(0), } }")
+    def test_tuple_pattern_rejected(self):
+        # `(x, y)` is a real tuple pattern (checker parses it); the
+        # codegen subset rejects tuple patterns.
+        self.assert_codegen_error(
+            "fn main() { match 1 { (x, y) => print(x), _ => print(0), } }",
+            "tuple")
+
+
+class TestExtendedFallback(unittest.TestCase):
+    def test_fallback_assembler_matches_tools_bytes(self):
+        from codegen import compiler as _compiler
+        from codegen import lower_source as _lower
+        src = (SHAPE +
+               "fn area(s: Shape) -> i64 { match s { "
+               ".Rect(w, h) => w * h, .Circle(r) => r * r, } } "
+               "fn main() { print(area(.Rect(3, 4))); }")
+        prog = _lower(src)
+        via_fallback = _compiler._generate_general_elf(
+            prog.decls, use_tools=False)
+        self.assertEqual(via_fallback, prog.to_bytes())
+        if RUN_OK:
+            r = run_source(src)
+            self.assertEqual((r.stdout, r.returncode), (b"12\n", 0))
 
 
 class TestExtendedExamples(unittest.TestCase):
