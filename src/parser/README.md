@@ -48,7 +48,11 @@ span-annotated CST (tokens with leading trivia are retained on
   non-associative, bitwise, shift, additive, multiplicative, cast
   (`is`/`as`/`as?`/`as!`, dynamic.md), unary,
   postfix call/index/field/`?`); tuples, lists, struct literals,
-  closures, `if`/`while`/`for`. Indexed additions: multi-dimensional
+  closures, and trailing blocks after a call (`Expr::TrailingCall`:
+  `f(args) { ... }`, optionally `f(args) { |x| ... }`; only after
+  call-args, and never eating the body block of an
+  `if`/`while`/`for`/`match` condition), `if`/`while`/`for`.
+  Indexed additions: multi-dimensional
   index `t[i, j]` (`Expr::MultiIndex`; single index stays `Expr::Index`)
   and the square-bracket generic calls `reshape[Target](x)` /
   `reshape_checked[Target](x)` (target kept in `PathExpr::type_args`,
@@ -93,7 +97,7 @@ diverge on decomposed spellings by design.
 
 ## Not covered (minimal subset, rejected with SV200/SV205)
 
-trailing closures, string-interpolation hole
+string-interpolation hole
 sub-parsing (holes stay inside the string token), macro forms, and
 `async`/`await` (diagnosed elsewhere as E2001–E2003). The rest of
 dynamic.md (`Erased`/`.erased()`, `TypeId`/`type_id<T>()`, `reflect<T>`,

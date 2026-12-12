@@ -28,7 +28,9 @@ Supported subset (mirrors the Python parser's subset):
   access, indexing/multi-index, unary ``-``/``!``, borrows ``&``/``&mut``,
   the binary ops the Python parser knows, postfix ``?``, ``if``,
   ``match`` (incl. ``fail`` arms and block arms), ``scope``/``spawn``,
-  bare blocks, and grouping (unwrapped).
+  trailing-block timer calls (``timeout``/``retry``/``every`` with an
+  optional ``|tick|`` header, as ``TrailingCall``), bare blocks, and
+  grouping (unwrapped).
 * patterns: wildcard/binding/int/str/char/bool literals, dotted ctors,
   struct patterns, tuples, ``name @ pat``, ``&``/``inout``/``move`` modes.
 
@@ -761,6 +763,8 @@ class _Converter:
                             self.expr(self.need(node, "right")), line, col)
         if k == "Call":
             return self.call(node, line, col)
+        if k == "TrailingCall":
+            return self.trailing_call(node, line, col)
         if k == "Field":
             if node.get("type_args"):
                 self.unsupported(node, "method type arguments are outside "
@@ -918,6 +922,61 @@ class _Converter:
         type_args = list(getattr(callee, "type_args", []) or []) \
             if isinstance(callee, A.Var) else []
         return A.Call(callee, args, line, col, type_args)
+
+    def trailing_call(self, node, line, col):
+        """`timeout(d) { }` / `retry(budget:) { }` / `every(...) {
+        |tick| }` (GRAMMAR §5 trailing closure; spec/timers.md) ->
+        checker ``TrailingCall``.
+
+        Mirrors ``parser.py``'s ``_parse_trailing_block`` exactly: only
+        a bare-name ``Var`` callee (no path segments) named
+        ``timeout``/``retry``/``every`` becomes a ``TrailingCall``;
+        its ``|name|`` pipe header (plain identifiers only) is
+        accepted for ``every`` alone. Any other trailing call (e.g.
+        generic ``par_map(...) { |x| ... }`` closures, method calls)
+        is outside the checker subset, like a ``Closure`` -- the
+        direct parser rejects those at parse time too."""
+        call_raw = self.need(node, "call")
+        if self.kind(call_raw) != "Call":
+            self.malformed(node, "TrailingCall.call must be a Call node")
+        call = self.call(call_raw, *self.lc(call_raw))
+        callee = getattr(call, "callee", None)
+        name = getattr(callee, "name", None)
+        segments = getattr(callee, "segments", ()) or ()
+        if not isinstance(call, A.Call) or not isinstance(callee, A.Var) \
+                or len(segments) > 1 \
+                or name not in ("timeout", "retry", "every"):
+            self.unsupported(
+                node, "trailing-block calls other than bare "
+                      "`timeout`/`retry`/`every` are outside the "
+                      "checker subset")
+        params = []
+        if node.get("lpipe") is not None or node.get("params"):
+            if name != "every":
+                self.unsupported(
+                    node, "a `|...|` header on a trailing block is "
+                          "only supported for `every`")
+            for p in node.get("params") or []:
+                if p.get("mutable") is not None or p.get("ty") is not None:
+                    self.unsupported(
+                        p, "`every` tick parameters are plain names "
+                           "only")
+                pat = self.pattern(self.need(p, "pattern"))
+                if isinstance(pat, A.BindingPat):
+                    params.append(pat.name)
+                elif isinstance(pat, A.WildcardPat):
+                    params.append("_")
+                else:
+                    self.unsupported(
+                        p, "`every` tick parameters are plain names "
+                           "only")
+        block_raw = self.need(node, "block")
+        body = self.block(block_raw)
+        # parser.py positions a TrailingCall at its `{`.
+        if isinstance(block_raw, dict) and block_raw.get("lbrace") \
+                is not None:
+            line, col = self.lc(block_raw["lbrace"])
+        return A.TrailingCall(name, call.args, body, line, col, params)
 
     def match_arm(self, node):
         line, col = self.lc(node)

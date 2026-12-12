@@ -1364,3 +1364,263 @@ fn multi_index_vs_single_index() {
         "chained: {value:?}"
     );
 }
+
+// -- trailing closures (GRAMMAR §5 postfix-op = call-args [trailing-closure]) --
+
+/// Unpack a let value that must be a trailing call; returns
+/// `(callee name, call args, block)`.
+fn trailing_parts(expr: &Expr) -> (&str, &[CallArg], &Block) {
+    let Expr::TrailingCall {
+        call,
+        lpipe,
+        params,
+        rpipe,
+        block,
+        ..
+    } = expr
+    else {
+        panic!("expected trailing call, got {expr:?}")
+    };
+    let _ = (lpipe, params, rpipe);
+    let Expr::Call { callee, args, .. } = call.as_ref() else {
+        panic!("trailing call must wrap a call, got {call:?}")
+    };
+    let Expr::Path(p) = callee.as_ref() else {
+        panic!("expected path callee, got {callee:?}")
+    };
+    (p.segments[0].text.as_str(), args.as_slice(), block.as_ref())
+}
+
+const TIMER03_FIXTURE: &str =
+    include_str!("../../../conformance/legal/TIMER-legal-03-timeout-retry-budget.nova");
+
+#[test]
+fn timer03_timeout_retry_budget_fixture_parses() {
+    // conformance/legal/TIMER-legal-03-timeout-retry-budget.nova:
+    // two `retry(budget: ...) { ... }` trailing blocks in `run`.
+    let f = ok(TIMER03_FIXTURE);
+    assert_eq!(f.reconstruct(), TIMER03_FIXTURE);
+    let Decl::Fn(run) = &f.items[1] else {
+        panic!("expected run fn, got {:?}", f.items[1])
+    };
+    assert_eq!(run.name.text, "run");
+    assert_eq!(run.body.stmts.len(), 9);
+
+    // let r = retry(budget: budget) { flaky(&state) };
+    let (_, value) = let_parts(&run.body.stmts[2]);
+    assert_eq!(
+        value.span().slice(TIMER03_FIXTURE),
+        "retry(budget: budget) { flaky(&state) }"
+    );
+    let (name, args, block) = trailing_parts(value);
+    assert_eq!(name, "retry");
+    assert_eq!(args.len(), 1);
+    assert!(matches!(&args[0].label, Some(l) if l.text == "budget"));
+    assert!(
+        matches!(block.tail.as_deref(), Some(Expr::Call { callee, .. })
+            if matches!(callee.as_ref(), Expr::Path(p) if p.segments[0].text == "flaky")),
+        "retry body tail is the flaky call: {:?}",
+        block.tail
+    );
+
+    // let always = retry(budget: budget2) { let k = ...; ...; return ...; };
+    let (_, value) = let_parts(&run.body.stmts[6]);
+    assert_eq!(
+        value.span().slice(TIMER03_FIXTURE),
+        "retry(budget: budget2) {\n        let k = state2.get() + 1;\n        state2.set(k);\n        return Err(AttemptsErr.Io);\n    }"
+    );
+    let (name, args, block) = trailing_parts(value);
+    assert_eq!(name, "retry");
+    assert_eq!(args.len(), 1);
+    assert!(matches!(&args[0].label, Some(l) if l.text == "budget"));
+    assert_eq!(block.stmts.len(), 3);
+    assert!(matches!(&block.stmts[0], Stmt::Let { .. }));
+    assert!(matches!(&block.stmts[2], Stmt::Return { .. }));
+    assert!(block.tail.is_none());
+}
+
+#[test]
+fn trailing_timeout_retry_every_examples() {
+    // The checker-oracle trailing forms (spec/timers.md §4-§6):
+    // plain blocks for timeout/retry, `|tick|` header for every.
+    let src = r#"fn run() -> Result<i64, TimeError> !{ClockRead, Suspend, IoWrite} {
+    let r = timeout(Duration::millis_const(10)) {
+        return sleep(Duration::millis_const(1));
+    };
+    let r2 = retry(budget: budget) { return Err("x"); }?;
+    let a = every(start: now(), period: Duration::millis_const(10),
+        policy: .SkipMissed) { |tick|
+        print(tick.index);
+        return Ok(());
+    };
+    Ok(0)
+}
+"#;
+    let f = ok(src);
+    assert_eq!(f.reconstruct(), src);
+    let Decl::Fn(run) = &f.items[0] else {
+        panic!("expected fn")
+    };
+
+    // timeout: plain block, no pipe header.
+    let (_, value) = let_parts(&run.body.stmts[0]);
+    let (name, args, block) = trailing_parts(value);
+    assert_eq!(name, "timeout");
+    assert_eq!(args.len(), 1);
+    assert!(args[0].label.is_none());
+    assert!(matches!(&block.stmts[0], Stmt::Return { .. }));
+
+    // retry under postfix `?`: the trailing call is the `?` operand.
+    let (_, value) = let_parts(&run.body.stmts[1]);
+    let Expr::Try { expr, .. } = value else {
+        panic!("expected postfix ? over trailing retry, got {value:?}")
+    };
+    let (name, args, _) = trailing_parts(expr);
+    assert_eq!(name, "retry");
+    assert!(matches!(&args[0].label, Some(l) if l.text == "budget"));
+
+    // every: `|tick|` header preserved (pipes + one binding param).
+    let (_, value) = let_parts(&run.body.stmts[2]);
+    let Expr::TrailingCall {
+        lpipe,
+        params,
+        rpipe,
+        block: ev_block,
+        ..
+    } = value
+    else {
+        panic!("expected trailing every, got {value:?}")
+    };
+    assert!(lpipe.is_some() && rpipe.is_some());
+    assert_eq!(params.len(), 1);
+    assert!(matches!(&params[0].pattern, Pattern::Binding { tok, .. } if tok.text == "tick"));
+    assert!(params[0].mutable.is_none() && params[0].ty.is_none());
+    assert_eq!(ev_block.stmts.len(), 2);
+    assert_eq!(
+        value.span().slice(src),
+        "every(start: now(), period: Duration::millis_const(10),\n        policy: .SkipMissed) { |tick|\n        print(tick.index);\n        return Ok(());\n    }"
+    );
+}
+
+#[test]
+fn trailing_closure_generic_call_with_pipe_params() {
+    // GRAMMAR §5 worked form: par_map(on: xs, budget: 2) { |x| Ok(x) }.
+    let src = "fn f() -> Result<i64, str> { let v = par_map(on: [1, 2, 3], budget: 2) { |x| Ok(x + 1) }; Ok(0) }";
+    let f = ok(src);
+    assert_eq!(f.reconstruct(), src);
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    let (_, value) = let_parts(&func.body.stmts[0]);
+    let (name, args, block) = trailing_parts(value);
+    assert_eq!(name, "par_map");
+    assert_eq!(args.len(), 2);
+    let Expr::TrailingCall { params, .. } = value else {
+        panic!("trailing");
+    };
+    assert_eq!(params.len(), 1);
+    assert!(matches!(&params[0].pattern, Pattern::Binding { tok, .. } if tok.text == "x"));
+    // The closure body is the block tail: `Ok(x + 1)`.
+    assert_eq!(
+        block.tail.as_deref().unwrap().span().slice(src),
+        "Ok(x + 1)"
+    );
+}
+
+#[test]
+fn trailing_block_only_after_call_args() {
+    // A bare path followed by `{` is still a struct literal, not a
+    // trailing call (postfix trailing applies only after call-args).
+    let f = ok("fn f() -> i64 { let s = S { x: 1 }; s.x }");
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    let (_, value) = let_parts(&func.body.stmts[0]);
+    assert!(matches!(value, Expr::StructLit { .. }), "got {value:?}");
+
+    // A group or a field followed by `{` does not take a trailing
+    // block: the enclosing let then fails for its missing `;`.
+    assert_eq!(err_code("fn f() { let x = (foo()) { 1 }; }"), "SV201");
+    assert_eq!(err_code("fn f() { let x = foo.bar { a: 1 }; }"), "SV201");
+
+    // Method calls do take trailing blocks, and a trailing call used
+    // as a statement is block-headed (no `;`, like the Python checker).
+    ok("fn f() { let x = obj.run(1) { work() }; }");
+    ok("fn f() { timeout(d) { work(); } }");
+    assert_eq!(err_code("fn f() { timeout(d) { work(); }; }"), "SV203");
+    // ... and as a block tail.
+    let f = ok("fn f() -> i64 { retry(budget: b) { 1 } }");
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    assert!(matches!(
+        func.body.tail.as_deref(),
+        Some(Expr::TrailingCall { .. })
+    ));
+}
+
+#[test]
+fn trailing_block_does_not_eat_if_while_for_match_bodies() {
+    // In an if/while/for condition or match scrutinee, the `{` after
+    // a call opens the body/arms (GRAMMAR §4, no_struct_lit) — it must
+    // not be consumed as a trailing block.
+    let f = ok("fn f() -> i64 { if ready() { 1 } else { 2 } }");
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    let Expr::If {
+        cond, then_block, ..
+    } = func.body.tail.as_deref().unwrap()
+    else {
+        panic!("expected if tail");
+    };
+    assert!(matches!(cond.as_ref(), Expr::Call { .. }), "cond: {cond:?}");
+    assert!(matches!(
+        then_block.tail.as_deref(),
+        Some(Expr::Literal { .. })
+    ));
+
+    // A lone while/for in a body is the block tail (block-headed).
+    let f = ok("fn f() { while check() { tick(); } }");
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    assert!(func.body.stmts.is_empty());
+    let Expr::While { cond, .. } = func.body.tail.as_deref().unwrap() else {
+        panic!("expected while tail, got {:?}", func.body.tail)
+    };
+    assert!(matches!(cond.as_ref(), Expr::Call { .. }), "cond: {cond:?}");
+
+    let f = ok("fn f() { for x in items() { consume(x); } }");
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    assert!(func.body.stmts.is_empty());
+    let Expr::For { pattern, iter, .. } = func.body.tail.as_deref().unwrap() else {
+        panic!("expected for tail, got {:?}", func.body.tail)
+    };
+    assert!(matches!(pattern.as_ref(), Pattern::Binding { tok, .. } if tok.text == "x"));
+    assert!(matches!(iter.as_ref(), Expr::Call { .. }), "iter: {iter:?}");
+
+    let f = ok("fn f() -> i64 { match compute() { _ => 0, } }");
+    let Decl::Fn(func) = &f.items[0] else {
+        panic!("expected fn")
+    };
+    let Expr::Match {
+        scrutinee, arms, ..
+    } = func.body.tail.as_deref().unwrap()
+    else {
+        panic!("expected match tail")
+    };
+    assert!(
+        matches!(scrutinee.as_ref(), Expr::Call { .. }),
+        "scrutinee: {scrutinee:?}"
+    );
+    assert_eq!(arms.len(), 1);
+
+    // An unparenthesised struct literal remains banned as a condition.
+    assert_eq!(
+        err_code("fn f() -> Bool { if S { x: 1 } == y { true } else { false } }"),
+        "SV201"
+    );
+}

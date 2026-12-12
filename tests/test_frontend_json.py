@@ -317,6 +317,76 @@ fn main() -> i64 !{} { let p = P { x: 4 }; p.show() }
         self.assertFalse(d.accepted or j.accepted, (d, j))
         self.assertEqual(d.codes, j.codes)
 
+    def test_trailing_timer_calls_equivalent(self):
+        # GRAMMAR §5 trailing-closure postfix (`call-args { ... }`):
+        # Rust parser now produces TrailingCall CST nodes and the
+        # converter maps the timer forms to checker TrailingCall, so
+        # TIMER-legal-03 (two `retry(budget:) { ... }` blocks) is
+        # equivalent on both paths -- accepted, with no PINNED_GAPS
+        # entry.
+        self.assert_equivalent(
+            LEGAL_DIR / "TIMER-legal-03-timeout-retry-budget.nova")
+        cases = {
+            "timeout_ok": """
+        fn run() -> Result<i64, TimeError> !{ClockRead, Suspend, IoWrite} {
+            let r = timeout(Duration::millis_const(10)) {
+                return sleep(Duration::millis_const(1));
+            };
+            match r {
+                .Ok(_) => print("ok"),
+                .Err(_) => print("err"),
+            }
+            Ok(0)
+        }
+        """,
+            "retry_ok": """
+        fn run() -> Result<i64, str> !{ClockRead, IoWrite} {
+            let budget = RetryBudget::new(2, Duration::millis_const(100),
+                Backoff::Fixed(Duration::millis_const(1))) ?;
+            let r = retry(budget: budget) { return Err("x"); };
+            match r {
+                .Ok(v) => print(v),
+                .Err(.Failed(e)) => print(e),
+                .Err(_) => print("e"),
+            }
+            Ok(0)
+        }
+        """,
+            "every_ok": """
+        fn run() -> i64 !{ClockRead, Suspend, IoWrite} {
+            let a = every(start: now(),
+                period: Duration::millis_const(10),
+                policy: .SkipMissed) { |tick|
+                print(tick.index);
+                return Ok(());
+            };
+            0
+        }
+        """,
+            "every_missing_policy": """
+        fn run() -> i64 !{ClockRead, Suspend} {
+            let a = every(start: now(), period: Duration::millis_const(10)) {
+                return Ok(());
+            };
+            0
+        }
+        """,
+        }
+        for name, src in cases.items():
+            with self.subTest(case=name):
+                d, j = self.outcome_pair(src)
+                self.assertEqual(d.accepted, j.accepted, (name, d, j))
+                if not d.accepted and d.mode == j.mode == "reject":
+                    self.assertEqual(d.codes, j.codes, (name, d, j))
+        # A generic (non-timer) trailing closure is outside the
+        # checker subset on both paths: direct parse error, JSON
+        # unsupported:TrailingCall.
+        src = ("fn f() -> i64 !{} { let v = par_map(on: [1, 2], "
+               "budget: 2) { |x| Ok(x) }; 0 }")
+        d, j = self.outcome_pair(src)
+        self.assertFalse(d.accepted or j.accepted, (d, j))
+        self.assertEqual(j.mode, "unsupported:TrailingCall", (d, j))
+
     def test_decomposed_identifier_nfc(self):
         # e + combining acute U+0301 in both the binding and the use;
         # the Python lexer NFC-folds it and the converter must too.

@@ -435,6 +435,25 @@ pub enum Expr {
         callee: Box<Expr>,
         args: Vec<CallArg>,
     },
+    /// Call with a trailing closure/block (GRAMMAR §5 postfix-op =
+    /// `call-args [trailing-closure]`): `f(args) { ... }`, optionally
+    /// with a `|params|` header inside the braces
+    /// (`f(args) { |x| ... }`, `every(...) { |tick| ... }`). Only a
+    /// call's closing `)` may take a trailing block — a bare primary
+    /// followed by `{` is a struct literal / block, never this node —
+    /// so `call` is always an [`Expr::Call`]. `lpipe`/`rpipe` are
+    /// `Some` exactly when a pipe header was written (the plain timer
+    /// block form `timeout(d) { ... }` has none); `block` holds the
+    /// statements/tail after any header, and its span (with `call`'s)
+    /// bounds this node's span, pipes included.
+    TrailingCall {
+        span: Span,
+        call: Box<Expr>,
+        lpipe: Option<Token>,
+        params: Vec<ClosureParam>,
+        rpipe: Option<Token>,
+        block: Box<Block>,
+    },
     Field {
         span: Span,
         base: Box<Expr>,
@@ -503,6 +522,7 @@ impl Expr {
             | Expr::Binary { span, .. }
             | Expr::Range { span, .. }
             | Expr::Call { span, .. }
+            | Expr::TrailingCall { span, .. }
             | Expr::Field { span, .. }
             | Expr::Index { span, .. }
             | Expr::MultiIndex { span, .. }
@@ -530,6 +550,7 @@ impl Expr {
                 | Expr::Spawn { .. }
                 | Expr::Shield { .. }
                 | Expr::Select { .. }
+                | Expr::TrailingCall { .. }
                 | Expr::BlockExpr(_)
         )
     }

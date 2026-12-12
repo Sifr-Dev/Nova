@@ -38,7 +38,8 @@
 //! - Exprs: `Literal`, `Path`, `Unit`, `Tuple`, `Group`, `List`,
 //!   `StructLit`, `Closure`, `If`, `While`, `For`, `Match`, `Scope`,
 //!   `Spawn`, `Shield`, `Select`, `BlockExpr`, `Unary`, `Binary`, `Range`,
-//!   `Call`, `Field`, `Index`, `MultiIndex`, `Slice`, `Cast`, `Try`.
+//!   `Call`, `TrailingCall`, `Field`, `Index`, `MultiIndex`, `Slice`,
+//!   `Cast`, `Try`.
 //! - Stmts: `LetStmt`, `AssignStmt`, `ExprStmt`, `ReturnStmt`, `FailStmt`,
 //!   `BreakStmt`, `ContinueStmt`, `DeferExprStmt`, `DeferBlockStmt`,
 //!   `BlockStmt`; blocks are `Block`.
@@ -1737,6 +1738,36 @@ fn expr_json(e: &Expr) -> Json {
             {
                 let mut c = vec![expr_json(callee)];
                 c.extend(args.iter().map(call_arg_json));
+                c
+            },
+        ),
+        Expr::TrailingCall {
+            span,
+            call,
+            lpipe,
+            params,
+            rpipe,
+            block,
+        } => node(
+            "TrailingCall",
+            *span,
+            vec![
+                ("call".into(), expr_json(call)),
+                ("lpipe".into(), opt_tok(lpipe)),
+                ("params".into(), arr_of(params, closure_param_json)),
+                ("rpipe".into(), opt_tok(rpipe)),
+                ("block".into(), block_json(block)),
+            ],
+            {
+                let mut c = vec![expr_json(call)];
+                if let Some(lp) = lpipe {
+                    c.push(token_json(lp));
+                }
+                c.extend(params.iter().map(closure_param_json));
+                if let Some(rp) = rpipe {
+                    c.push(token_json(rp));
+                }
+                c.push(block_json(block));
                 c
             },
         ),

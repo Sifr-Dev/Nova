@@ -1542,6 +1542,13 @@ impl Parser {
     // -- blocks & statements ------------------------------------------------
     pub fn parse_block(&mut self) -> Result<Block> {
         let lbrace = self.expect_kind(TokenKind::LBrace, "`{`")?;
+        self.parse_block_after_lbrace(lbrace)
+    }
+
+    /// Block contents after an already-consumed `{` (shared by
+    /// [`Self::parse_block`] and trailing-call blocks, whose optional
+    /// `|params|` header sits between the brace and the contents).
+    fn parse_block_after_lbrace(&mut self, lbrace: Token) -> Result<Block> {
         let mut stmts = Vec::new();
         let mut tail: Option<Box<Expr>> = None;
         loop {
@@ -2211,6 +2218,16 @@ impl Parser {
                         args,
                     };
                 }
+                // Trailing closure (GRAMMAR §5 postfix-op =
+                // `call-args [trailing-closure]`): only a just-parsed
+                // call may take a following `{...}` block — never a
+                // bare primary, field, index, or group. While
+                // `no_struct_lit` is set (an if/while/for condition or
+                // match scrutinee) the `{` opens the following body /
+                // arms instead, so it is left unconsumed here.
+                TokenKind::LBrace if matches!(expr, Expr::Call { .. }) && !self.no_struct_lit => {
+                    expr = self.parse_trailing_call(expr)?;
+                }
                 TokenKind::LBracket => {
                     self.bump();
                     if self.at(TokenKind::DotDot) || self.at(TokenKind::DotDotEq) {
@@ -2741,7 +2758,10 @@ impl Parser {
         })
     }
 
-    fn parse_closure(&mut self) -> Result<Expr> {
+    /// `| [closure-param {',' closure-param} [',']] |` at the current
+    /// `|`; returns `(opening pipe, params, closing pipe)`. Shared by
+    /// closure expressions and trailing-call headers.
+    fn parse_pipe_params(&mut self) -> Result<(Token, Vec<ClosureParam>, Token)> {
         let lp = self.bump(); // |
         let mut params = Vec::new();
         if !self.at(TokenKind::Pipe) {
@@ -2775,7 +2795,37 @@ impl Parser {
                 }
             }
         }
-        self.expect_kind(TokenKind::Pipe, "closing `|` of closure parameters")?;
+        let rp = self.expect_kind(TokenKind::Pipe, "closing `|` of closure parameters")?;
+        Ok((lp, params, rp))
+    }
+
+    /// Trailing closure/block after a call (GRAMMAR §5): at the `{`
+    /// following a call's `)`. An optional `|params|` header may
+    /// intervene (`every(...) { |tick| ... }`,
+    /// `par_map(...) { |x| ... }`); the rest is a statement block
+    /// (`timeout(d) { ... }`, `retry(budget: b) { ... }`).
+    fn parse_trailing_call(&mut self, call: Expr) -> Result<Expr> {
+        let lbrace = self.bump(); // {
+        let (lpipe, params, rpipe) = if self.at(TokenKind::Pipe) {
+            let (lp, ps, rp) = self.parse_pipe_params()?;
+            (Some(lp), ps, Some(rp))
+        } else {
+            (None, Vec::new(), None)
+        };
+        let block = self.parse_block_after_lbrace(lbrace)?;
+        let span = call.span().join(block.span);
+        Ok(Expr::TrailingCall {
+            span,
+            call: Box::new(call),
+            lpipe,
+            params,
+            rpipe,
+            block: Box::new(block),
+        })
+    }
+
+    fn parse_closure(&mut self) -> Result<Expr> {
+        let (lp, params, _rp) = self.parse_pipe_params()?;
         let body = if self.at(TokenKind::LBrace) {
             Expr::BlockExpr(Box::new(self.parse_block()?))
         } else {
