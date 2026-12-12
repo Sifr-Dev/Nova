@@ -167,6 +167,59 @@ checker/codegen widening (Stage 4/5 per `src/s1/README.md` §6)
 plus seed-arena/driver-cap relief for single-process
 whole-TU compilation, not front-end acceptance.
 
+Update 2026-12-12 (checker widening; blocker 3a below):
+`src/s1/checker.nova` (62,493 B / 2,000 lines, was 27,066 B)
+now registers struct/enum/type/const/use declarations from the
+parser record arena, types struct literals/field access (aux
+struct/enum identity beside flat codes; global field-name
+fallback when identity is unknown), enum ctors (leading-dot,
+dotted `Enum.Ctor(..)` resolved by last name segment), `match`
+(bind/`@`/literal/ctor patterns, `when` guards Bool, basic
+exhaustiveness only), `for`/range iteration, `defer` (no type
+effect), `?`/`fail`, bitwise/shift ops, `&`/`&mut`/`*` (basic),
+Result/Option annotations at flat-code level (parser discards
+payloads), and labelled args. New checker codes: 109
+non-exhaustive match (Bool/Result/known-enum only), 110 unknown
+struct/enum/ctor or missing field on a known custom type; 103
+extends to duplicate type/const declarations. Two documented
+own-source exceptions: Array-vs-i64 `if` branches accept as
+Array (seed reinterpret idiom — a frozen F0 checker must reject
+it) and Index-assign places skip the immutability check.
+Evidence (both `src/s0seed/target/debug/s0seed` and
+`build/bootstrap/s0`; all binaries `elf_check.py --strict`
+clean): check driver unchanged `0/103/101`; lexparse unchanged
+`0/91/0/46` (binary byte-identical); asm-test binary
+byte-identical; codegen-driver stdout byte-identical (incl.
+925 B fib ELF, sha256 `6ab5daa8…69d`, via the B3 driver);
+new probe `src/s1/tests/selfcheck_main.nova`
+(lex+parse+`check_program_chunk`) checks all eight
+`src/s1/*.nova` (243,377 B) with lexer/parser/checker errors 0
+over 312 per-declaration chunks in separate processes (asm 55,
+buffer 23, checker 66, codegen 38, elf 5, lexer 36, main 12,
+parser 77 — baseline pre-widening: 214/282 chunks failed, all
+first-error 102); whole-file selfcheck passes only `elf.nova`
+(err 0), the other seven trap 101 on the seed arena. Chunk
+mode relaxes only cross-chunk resolution (101/102/110 →
+Unknown); strict `check_program` (the B3 path) keeps them —
+pinned by the new `tests/checkwide_main.nova` (17 snippets,
+one process each: `0 0 0 109 109 0 0 0 0 0 110 110 110 109 102
+105 103`, observed exactly). Through the rebuilt B3 driver
+(S1 now 244,529 B, sha256 `f646f302…713`, strict-clean, both
+seeds byte-identical): fib snippet exit 0 as above; a match
+snippet passes checker, codegen rejects 201 (next stage); an
+unknown-struct snippet is checker-rejected 110. Canonical
+fixpoint tool rerun: still FAIL exit 1 — S1 rebuilt by S0
+(sha256 `f646f302…713`), S2 NOT-READY because the driver's
+49,152 B combined-source cap rejects the eight files after
+three reads (cumulative 85,935 printed) before lexing; a
+single-process combined strict check of all eight files is
+arena-impossible under the seed (8×65,545 B read charges +
+input-sized packed arenas + checker arenas vs 256 KiB), so
+chunk-mode acceptance is not combined-TU proof. **No fixpoint
+claim:** S2/S3 still do not exist; next blockers in driver
+order are (1) seed-arena/driver-cap relief, (2) codegen
+widening (201 on match etc.), not checker acceptance of forms.
+
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS
 additionally requires the strict ELF profile (BS-E), the syscall
@@ -378,6 +431,15 @@ healthy today. They do not show multi-file `src(S1)` compilation
    u64 magnitudes; readback saturates ≥2^63).
    Exit check: S1's own checker accepts all of `src/s1/*.nova`
    (dogfood rule) and rejects the seed e2e negative cases.
+   *Status 2026-12-12: own-source forms accepted — all eight
+   files check err 0 per-declaration-chunked (312 chunks,
+   §0 update; strict whole-program mode retained via
+   `check_program`, chunk tolerance only in
+   `check_program_chunk`). Still open in this step: effects,
+   borrows, full exhaustiveness (109 is basic-only), width
+   lattice beyond flat codes, and the seed-e2e negative corpus
+   — plus single-process combined-TU checking, which the seed
+   arena makes impossible today.*
 6. **Codegen completion (Stages 5b–5e).** Emit own source:
    struct/enum layouts, `match`, `Result`/`?`/`fail`, array and
    `str`/`Bytes` *values* (today only direct print literals),

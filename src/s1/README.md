@@ -41,6 +41,62 @@ snippet) and the B3 driver's own combined-source cap is now
 49,152 B, so S2/S3 still do not exist and no fixpoint is claimed.
 Evidence and remaining blockers: `docs/BOOTSTRAP-STATUS.md` §0.
 
+**Status update 2026-12-12 (checker widening, blocker 3a):**
+`checker.nova` (now 62,493 B / 2,000 lines) registers the parser's
+struct/enum/type/const/use declaration records (names, field and
+variant record heads in the shared record arena; duplicate
+type/const names are error 103 like fns), types struct literals
+and field access (a struct/enum `aux` identity channel beside the
+flat type codes; custom-annotated params with aux 0 fall back to
+global field-name search), enum ctors (`.Ctor`, dotted
+`Enum.Ctor(..)` — parser Call name spans cover the whole dotted
+path, the checker resolves by last segment), `match` (bind/`@`/
+literal/ctor alternatives, `when` guards must be Bool, basic
+exhaustiveness: error 109 for Bool/Result/known-enum scrutinees
+only, other scrutinees Unknown), `for` over ranges/Bytes/str,
+`defer` (walked, Unit result, no type effect), `?`/`fail`,
+bitwise/shift operators, `&`/`&mut`/`*` (reference 21; deref
+Unknown since the parser discards ref payloads), Result/Option
+annotations at flat-code level (payload types are discarded by
+the parser), labelled args (already values-only), and the seed
+intrinsics own sources call (`argv_len`/`argv_get`/`read_file`/
+`write_file`/`bump_alloc`). New error codes: 109 non-exhaustive
+match (basic cases), 110 unknown struct/enum/ctor or missing
+field on a known custom type. Two narrow own-source exceptions
+are documented in the checker header: Array-vs-i64 `if` branches
+accept as Array (the seed reinterpret idiom in `buffer.nova` —
+a frozen F0 checker must reject it), and Index-place assignments
+are exempt from the immutability check (element stores through
+params). Evidence: the new `tests/selfcheck_main.nova` probe
+(lex+parse+`check_program_chunk`) checks every top-level
+declaration chunk of all eight `src/s1/*.nova` (243,377 B total)
+with lexer/parser/checker errors 0 — 312 chunks in separate
+processes (asm 55, buffer 23, checker 66, codegen 38, elf 5,
+lexer 36, main 12, parser 77; baseline with the old checker:
+214 of 282 chunks failed, all first-error 102). Whole-file
+selfcheck passes only for `elf.nova`; the other seven trap 101
+on the seed arena in one process (read charge + input-sized
+packed arenas + checker arenas — see probe note in §3).
+Chunk mode (`tol`, only via `check_program_chunk`) relaxes
+exactly the cross-chunk resolution the chunk cannot see
+(101/102/110 become Unknown); strict `check_program` — the B3
+driver's path — keeps them and gains the new checks. The new
+`tests/checkwide_main.nova` driver pins 17 strict-mode snippet
+verdicts (one case per process, same arena ceiling), including
+109/110/102/105/103 negatives; expected sequence is in its
+header and was observed exactly. Existing drivers are
+unchanged: check `0/103/101`, lexparse `0/91/0/46` (binary
+byte-identical), asm and codegen driver stdout byte-identical,
+B3 fib ELF still 925 B sha256 `6ab5daa8…69d` and strict-clean
+under both seed binaries. Rebuilt S1 is 244,529 B, sha256
+`f646f302…713`, strict-clean; the canonical fixpoint tool still
+reports FAIL (exit 1): the B3 driver's combined-source cap
+rejects all eight files after three reads (85,935 cumulative
+bytes printed) before lexing, and on a match snippet that fits
+the cap the checker now passes and codegen rejects with 201 —
+codegen widening is the next stage, S2/S3 still do not exist,
+no fixpoint is claimed. Evidence: `docs/BOOTSTRAP-STATUS.md` §0.
+
 **Status: plan + hello/Stage 1/Stage 2/Stage 3-checker/Stage 5a codegen skeleton fragments. There is no S1 compiler.**
 `main.nova` in this directory began as the full extent of S1 code: the
 hello program of the oracle/Python-codegen/pre-freeze seed
@@ -105,13 +161,15 @@ in the next clause: lexer/parser arenas are packed input-sized
 `buf_packed` arenas with explicit overflow errors 20/30 — toks
 7*src+4096 logical bytes, pool src+16, nodes src*10+4096,
 record arena src/2+2048; checker/codegen arenas unchanged apart
-from `buf_new`/`buf_big` growing to 4096/16384 packed bytes),
+from `buf_new`/`buf_big` growing to 4096/16384 packed bytes and,
+since the checker widening, four further `buf_new` checker
+arenas (structs/enums/consts/aliases) beside fns/locals),
 and the lexer/parser/checker gaps are listed in their
 file headers (interpolation holes, ASCII idents, >255-byte
 idents rejected; let patterns/closures unsupported, types kept
-as flat codes; checker has no effects/borrows/
-exhaustiveness/struct-enum resolution and several permissive
-Unknown-typed corners). Everything else
+as flat codes; checker has no effects/borrows and only basic
+exhaustiveness, with several permissive Unknown-typed corners
+documented in its header). Everything else
 in this document is the staged plan for growing
 it into `S1` per `spec/BOOTSTRAP.md` §5 — a compiler written in the Nova
 F0 subset, compiled by S0, which then compiles itself:
@@ -262,7 +320,8 @@ src/s1/
   diag.nova        diagnostic record + rendering (stderr, BS-*/NOVA-*)   [Stage 2+]
   tests/           driver mains (modules tests.asm_test_main /
                    tests.lexparse_main / tests.check_main /
-                   tests.codegen_main / tests.selfparse_main), each compiled multi-file
+                   tests.checkwide_main / tests.codegen_main /
+                   tests.selfparse_main / tests.selfcheck_main), each compiled multi-file
                    with its library subset; harness spec §7       [per stage]
 ```
 
@@ -342,7 +401,9 @@ travel as numeric ordinals, the enums document them);
 `param_total`), `ty_code_of`, `ast_count`, `parse_lexed`
 (`AstTag`, `ps_new`/`parse_program` behind `parse_lexed`, and
 `ps_*`/`parse_*` private); `checker` exports `Checked`,
-`check_program` and the helpers codegen reuses over `Checked`
+`check_program`, `check_program_chunk` (the per-declaration
+chunk-mode entry the selfcheck probe uses) and the helpers
+codegen reuses over `Checked`
 (`ck_idx`, `ck_buf_trunc`, `ck_name_eq`, `ck_word_eq`,
 `ck_suffix_start` — exported rather than duplicated in
 codegen); `codegen` exports `Codegen` and `cg_compile`.
@@ -359,6 +420,8 @@ s0seed buffer.nova lexer.nova parser.nova checker.nova tests/check_main.nova -o 
 s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova tests/codegen_main.nova -o /tmp/s1stage5 && /tmp/s1stage5
 s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova main.nova -o /tmp/s1 && /tmp/s1 -o /tmp/fibelf fib.nova   # B3 driver (2026-12-12): exits 0, /tmp/fibelf strict-clean, chmod +x to run
 s0seed buffer.nova lexer.nova parser.nova tests/selfparse_main.nova -o /tmp/s1selfparse && /tmp/s1selfparse elf.nova   # front-end probe (2026-12-12): path / 0 / 1206 / 0 / 732
+s0seed buffer.nova lexer.nova parser.nova checker.nova tests/selfcheck_main.nova -o /tmp/s1selfcheck && /tmp/s1selfcheck elf.nova   # checker probe: path / 0 / 0 / 0 / 0 for elf.nova whole-file
+s0seed buffer.nova lexer.nova parser.nova checker.nova tests/checkwide_main.nova -o /tmp/s1checkwide && for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do /tmp/s1checkwide $i; done   # 0 0 0 109 109 0 0 0 0 0 110 110 110 109 102 105 103
 ```
 
 **Front-end probe (2026-12-12, widening evidence).** The probe
@@ -389,6 +452,57 @@ bitwise/shift, and `&mut`/`*` also parses err 0 (388 tokens /
 141 nodes) through the same driver; through the B3 driver it
 is rejected by the checker (105) and a match-only snippet by
 codegen (201) — checker/codegen widening is the next stage.
+
+**Checker probe (2026-12-12, blocker 3a evidence).** The
+selfcheck driver lexes+parses+checks argv files with
+`check_program_chunk` (chunk mode, checker.nova header: only
+cross-chunk resolution — 101 undefined var, 102 undefined call,
+110 unknown struct/enum/ctor/missing field — is relaxed to
+Unknown; everything chunk-local is checked normally, and
+strict `check_program` keeps all of it). Same chunking as the
+front-end probe (per-declaration chunks, separate processes;
+the checker's own arenas — six `buf_new` buffers per check —
+plus the read charge and the input-sized packed lex/parse
+arenas put the single-process ceiling at roughly 6–7 KB of
+source, which is also why `checker.nova`'s header is kept short
+like `parser.nova`'s): every chunk of every file checks err 0
+— 312 chunks total (asm 55, buffer 23, checker 66, codegen 38,
+elf 5, lexer 36, main 12, parser 77), 243,377 B of source.
+Baseline (pre-widening checker, same probe in strict mode):
+214 of 282 chunks failed, every one first-error 102 (the next
+layers — 105s on the seed reinterpret idiom and on `str +
+index-result`, 106 on indexed stores through params — surfaced
+only after unknown-call tolerance, and are the widened rules
+documented in the checker header). Whole-file selfcheck in one
+process: `elf.nova` (5,792 B) passes err 0; the other seven
+files trap 101 on arena exhaustion mid-lex/parse/check — an
+arena trap, not a checker error. A single-process combined
+strict check of all eight files remains impossible under the
+seed runtime (eight 65,545 B read charges alone exceed the
+256 KiB arena, before any packed arenas); the B3 driver
+therefore still rejects the combined set at its 49,152 B cap
+(exit 1 after three reads, cumulative 85,935 printed) and
+chunk-mode acceptance must not be read as combined-TU proof.
+Strict-mode behaviour on the new forms is pinned separately by
+`tests/checkwide_main.nova` (17 snippets, one per process for
+the same arena reason; codes `0 0 0 109 109 0 0 0 0 0 110 110
+110 109 102 105 103` — observed exactly, including preserved
+102 for unknown calls and 105 for bitwise-on-Bool). Through
+the rebuilt B3 driver (244,529 B, sha256 `f646f302…713`,
+strict-clean under both seed binaries, byte-identical to each
+other): the canonical fib snippet still yields the 925 B ELF
+sha256 `6ab5daa8…69d` (strict-clean, runs `fib:`/`55`/`true`/
+`1`/`5`); a match snippet passes the checker and is rejected
+by codegen (201, as expected — codegen widening is next); an
+unknown-struct snippet is rejected by the checker (110).
+Driver outputs unchanged: lexparse `0/91/0/46` (binary
+byte-identical sha256 `585bcd0e…08b5`), check `0/103/101`,
+asm-test and codegen-driver stdout byte-identical (codegen
+stdout sha256 `a0f9b3ff…`), asm-test binary byte-identical.
+Updated selfparse aggregation for the grown `checker.nova`
+(66 chunks): checker 13215 tok / 7105 nodes (was 5814/3158 at
+36 chunks); all other files' counts unchanged; totals
+51,759 tokens / 27,501 nodes over 243,377 B.
 
 The codegen recipe's driver set is the full seven-module library set.
 Verified 2026-12-12 against the pre-migration concatenation

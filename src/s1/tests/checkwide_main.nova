@@ -1,0 +1,96 @@
+// Stage 3+ widening test driver: lex + parse + check (strict
+// whole-program mode, check_program) ONE embedded snippet selected
+// by argv case number 1..17, printing its checker error code.
+// One case per process is required: each snippet check allocates
+// fresh lexer/parser/checker packed arenas from the seed's
+// never-freed 256 KiB bump arena, so a handful of snippets per
+// process is the ceiling (the check_main driver checks three).
+// Run all cases (from src/s1/, after building to /tmp/s1checkwide
+// as below):
+//   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do /tmp/s1checkwide $i; done
+// Expected output (one code per line):
+//   0 0 0 109 109 0 0 0 0 0 110 110 110 109 102 105 103
+// Cases, in order:
+//   1 struct decl/lit/field access          -> 0
+//   2 enum decl, dotted + leading-dot ctors,
+//     exhaustive enum match                 -> 0
+//   3 Bool match with both literals         -> 0
+//   4 Bool match missing `false`            -> 109 (non-exhaustive)
+//   5 enum match missing a variant          -> 109
+//   6 match int lits + `@` bind + `when`
+//     guard + `_`                           -> 0
+//   7 for-over-range, defer, bitwise/shift,
+//     `&mut` param + `*` deref              -> 0
+//   8 use/type/const decls, Result/Option
+//     annotations, None                     -> 0
+//   9 labelled call arguments               -> 0
+//  10 `?` on Result, `fail` statement       -> 0
+//  11 unknown struct literal                -> 110
+//  12 unknown leading-dot ctor              -> 110
+//  13 missing field on a known struct       -> 110
+//  14 Result match missing `.Err`           -> 109
+//  15 unknown call (strict mode preserved)  -> 102
+//  16 bitwise `&` on Bool operands          -> 105
+//  17 duplicate struct declaration          -> 103
+//
+// Multi-file build (from src/s1/, s0seed binary from
+// ../s0seed/target/debug/ after `cargo build` there; listing
+// order does not matter, modules are sorted before use):
+//   s0seed buffer.nova lexer.nova parser.nova checker.nova tests/checkwide_main.nova -o /tmp/s1checkwide
+//
+// Snippets are Nova string literals, so braces are doubled.
+
+use checker;
+use lexer;
+use parser;
+
+fn check_snippet(s: str) -> i64 {
+    let lx: Lexed = lex_text(s);
+    let p: Parser = parse_lexed(lx);
+    let ck: Checked = check_program(p);
+    return ck.err;
+}
+
+fn pick(n: str) -> str {
+    if n ==
+    "1" { return "struct S {{ a: i64, b: Bool }} fn main() {{ let s: S = S {{ a: 1, b: true }}; print(s.a); print(s.b); }}"; }
+    if n ==
+    "2" { return "enum E {{ .A(i64), .B }} fn m(e: E) -> i64 {{ return match e {{ .A(v) => v, .B => 0, }}; }} fn main() {{ let x = E.A(3); let y = .B; print(m(x) + m(y)); }}"; }
+    if n ==
+    "3" { return "fn m(b: Bool) -> i64 {{ return match b {{ true => 1, false => 0, }}; }} fn main() {{ print(m(true)); }}"; }
+    if n ==
+    "4" { return "fn m(b: Bool) -> i64 {{ return match b {{ true => 1, }}; }} fn main() {{ print(m(true)); }}"; }
+    if n ==
+    "5" { return "enum E {{ .A, .B }} fn main() {{ let x = .A; print(match x {{ .A => 1, }}); }}"; }
+    if n ==
+    "6" { return "fn m(x: i64) -> i64 {{ return match x {{ 0 => 1, y @ 2 => y, y when y > 3 => 4, _ => 5, }}; }} fn main() {{ print(m(2)); }}"; }
+    if n ==
+    "7" { return "fn f(p: &mut i64) -> i64 {{ let mut x: i64 = *p; x = x << 2 | 3 & 1 ^ 4 >> 1; for i in 0..3 {{ x = x + i; }} defer {{ x = x + 1; }} return x; }} fn main() {{ let mut y: i64 = 5; print(f(&mut y)); }}"; }
+    if n ==
+    "8" { return "use buffer; type Small = u8; const C: i64 = 41; fn f() -> Result<i64, str> {{ return Ok(C + 1); }} fn main() {{ let r: Result<i64, str> = f(); let o: Option<i64> = None; let s: Small = 7; print(len(\"hi\")); }}"; }
+    if n ==
+    "9" { return "fn add(a: i64, b: i64) -> i64 {{ return a + b; }} fn main() {{ print(add(a: 1, b: 2)); }}"; }
+    if n ==
+    "10" { return "fn f() -> Result<i64, str> {{ return Ok(1); }} fn g() -> Result<i64, str> {{ let x = f()?; fail \"x\"; }} fn main() {{ print(1); }}"; }
+    if n == "11" { return "fn main() {{ let x = Nope {{ a: 1 }}; print(1); }}"; }
+    if n == "12" { return "fn main() {{ let x = .Nope(1); print(1); }}"; }
+    if n ==
+    "13" { return "struct S {{ a: i64 }} fn main() {{ let s = S {{ a: 1 }}; print(s.b); }}"; }
+    if n ==
+    "14" { return "fn f() -> Result<i64, str> {{ return Ok(1); }} fn main() {{ let r = f(); print(match r {{ .Ok(v) => v, }}); }}"; }
+    if n == "15" { return "fn main() {{ print(nope(1)); }}"; }
+    if n == "16" { return "fn main() {{ let b: Bool = true & false; print(b); }}"; }
+    return "struct S {{ a: i64 }} struct S {{ b: i64 }} fn main() {{ print(1); }}";
+}
+
+fn main() -> i64 !{IoWrite, alloc} {
+    if argv_len() < 2 {
+        print("usage: checkwide CASE");
+        return 2;
+    }
+    match argv_get(1) {
+        .Ok(sel) => { print(check_snippet(pick(sel))); },
+        .Err(_) => { return 2; },
+    }
+    return 0;
+}

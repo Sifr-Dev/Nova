@@ -1,77 +1,107 @@
-// Stage 3 (skeleton, feeds Stage 4): checker walking the parser.nova
-// AST arena records. Written only in the s0seed-accepted subset (same
-// rules as lexer.nova's header). Multi-file module `checker`
-// (`use buffer; use parser;`): `Checked` and `check_program` are
-// `pub`, as are the shared helpers `ck_idx`, `ck_buf_trunc`,
-// `ck_name_eq`, `ck_word_eq` and `ck_suffix_start`, which
-// codegen.nova reuses over the `Checked` record (arena-index
-// NONE conversion, locals-buffer truncation, source-span name
-// comparison) -- keep them here rather than duplicating them in
-// codegen. All other `ck_*` machinery stays module-private.
-// Build recipes: tests/check_main.nova header and README build
-// section.
+// Stage 3 (skeleton, feeds Stage 4): checker over parser.nova AST
+// arena records, in the s0seed subset. Module `checker`
+// (`use buffer; use parser;`): `Checked`, `check_program`,
+// `check_program_chunk` and the shared helpers `ck_idx`,
+// `ck_buf_trunc`, `ck_name_eq`, `ck_word_eq`, `ck_suffix_start`
+// (reused by codegen.nova) are `pub`; other `ck_*` stay private.
+// Header kept short on purpose: it counts toward the seed
+// bump-arena budget of a whole-file/chunk parse (parser.nova).
 //
-// Entry point: `check_program(p) -> Checked`. If the parser already
-// failed (p.err != 0, incl. lexer error 90), that error is propagated
-// unchanged. Otherwise two passes over the Program fn chain:
-//   pass 1 registers fn names (for forward refs / recursion) and
-//     rejects duplicate fn declarations;
-//   pass 2 binds each fn's parameters, then walks its body block.
-// Locals are sequential: a `let` binds AFTER its initializer is
-// walked (an outer shadowed name still resolves in the initializer),
-// a later `let` in the same block shadows an earlier one (SC-SH1),
-// and lookup scans newest-first. Block exit truncates the locals
-// arena back to its entry length, so inner lets never leak. Params
-// and annotated lets take their type from the flat type codes the
-// parser now retains (parser.nova header: 0 unknown, 1..5 i8..i128,
-// 6..10 u8..u128, 11 Bool, 12 str, 13 Bytes, 14 char, 15 Unit,
-// 16 Array, 17 Result, 18 Option, 19 other/custom). Unannotated
-// lets take the checker's inferred type; 0 (unknown) and 19
-// (custom) are compatible with everything — this skeleton has no
-// struct/enum declarations to resolve them against.
+// `check_program` is strict whole-program mode;
+// `check_program_chunk` is per-declaration-chunk mode (`tol`):
+// names not present in the chunk (calls/vars/struct/enum ctors)
+// are Unknown instead of 101/102/110, because the seed-arena
+// probe (tests/selfcheck_main.nova, README) checks one top-level
+// declaration per process. Everything chunk-local is checked in
+// both modes. Parser failure (incl. lexer 90) propagates.
+// Pass 1 registers fns (dup = 103) and the parser's struct/enum/
+// type/const/use records (dup type/const name = 103; `use` paths
+// are recorded by alias only, never resolved -- merged namespace).
+// Pass 2 checks const inits vs declared types, then fn params and
+// bodies. Lets bind after their init; later lets shadow; block
+// exit truncates locals. Types are the parser's flat codes
+// (0 unknown, 1..5 i8..i128, 6..10 u8..u128, 11 Bool, 12 str,
+// 13 Bytes, 14 char, 15 Unit, 16 Array, 17 Result, 18 Option,
+// 19 custom, 20 tuple, 21 ref); 0/19 are compatible with
+// everything. Custom identity rides an `aux` channel (`laux`,
+// locals/consts +16): struct idx+1, enum idx+1000000, 0 unknown;
+// it flows from struct lits/ctors into lets, resets when a field
+// type is itself custom-named. Params annotated with a custom
+// type have aux 0 (parser keeps no name span), so field access
+// on them uses a global field-name search (first match wins;
+// sound today while colliding field names share types --
+// `err`/`count`/`len` are i64 everywhere in src/s1).
 //
-// Checked: undefined Var (101) and undefined Call target (102),
-// duplicate fn (103), duplicate param (104), type mismatch (105:
-// annotation/param/return vs value, non-Bool condition, bad binop/
-// unary operands, out-of-range int literal for an annotated width),
-// assignment to an immutable let/param (106, incl. through a
-// Field/Index place root), call arity (107), checker arena overflow
-// (108). Inferred types: IntLit->i64, StrLit->str, ByteStrLit->Bytes,
-// CharLit->char, BoolLit->Bool, UnitLit->Unit; `+` on two strs ->
-// str; comparisons/equality/&&/|| -> Bool; calls -> the callee's
-// retained return code (builtins print->Unit, len->i64, Ok/Err->
-// Result, Some->Option, int-width names->that width); ArrayLit->
-// Array; If->then-tail type (else-tail when then is Unit/unknown);
-// Block->tail type (Unit when absent); a bare `None` Var->Option.
-// First error wins (err/err_pos sticky, like the lexer/parser).
+// Codes: 101 undefined var, 102 undefined call, 103 duplicate
+// decl, 104 duplicate param, 105 type mismatch (annot/param/
+// return vs value, non-Bool cond/guard, bad binop/unary incl.
+// bitwise/shift on non-ints, deref of known non-ref, int pattern
+// vs known non-int scrutinee, width range), 106 assign to
+// immutable (Field roots included; Index roots exempt -- element
+// stores through params are the own-source idiom), 107 arity,
+// 108 arena overflow, 109 non-exhaustive match (basic only:
+// Bool missing a literal, Result missing Ok/Err, known enum
+// missing variants; other scrutinees = Unknown, no diagnostic),
+// 110 unknown struct/enum/ctor or missing field on a known
+// custom type. 101/102/110 are off in chunk mode. First wins.
 //
-// Skeleton limits (honest Stage 3 status, README §Stage 3): no
-// effect/borrow/exhaustiveness checking (Stage 4), no struct/enum/
-// use resolution (parser rejects those decls), Field access and
-// Index results are Unknown, Array inner types are discarded by the
-// parser so element types beyond literal shapes are unchecked,
-// `::`-qualified call names match by their last path segment only
-// (no module resolution), print accepts any argument type, string/
-// Bytes ordering comparisons are accepted by the same-type rule
-// above, break/continue outside loops are not diagnosed, and there
-// is no recursion-depth cap. Int-width literal ranges use the
-// lexer-capped magnitudes (u32::MAX), so i64/i128/u64/u128 literal
-// range errors are not reachable from this lexer yet.
+// Inference highlights: literals as before; str `+` str (or str +
+// Unknown, e.g. an index result) -> str; comparisons/&&/|| ->
+// Bool; | & ^ << >> -> int operand (shift: left); calls -> callee
+// return code (builtins print/len/Ok/Err/Some + seed intrinsics
+// argv_len->i64, argv_get->Result, read_file->str,
+// write_file->i64, bump_alloc->i64, int-width conversions);
+// dotted `Enum.Ctor(..)`/`.Ctor` -> that enum (custom); struct
+// lit -> its struct, field values checked vs declared fields;
+// If/Match -> common branch/arm type (one narrow exception:
+// Array-vs-i64 If branches accept as Array -- the seed
+// reinterpret idiom in buffer.nova, a frozen F0 checker must
+// reject it); `&x`/`&mut x` -> ref (21, keeps aux), `*r` ->
+// Unknown; `?` -> Unknown (operand must be Result/Option-shaped),
+// `fail` -> Unknown; For binds i64 over ranges, u8 over Bytes,
+// char over str, else Unknown; Defer walks its body, Unit result;
+// Match binds bind/`@`/ctor-payload/alternatives (payloads at
+// Unknown), guards must be Bool. Labelled args are discarded by
+// the parser (values only reach here).
+//
+// Limits: no effects/borrows (Stage 4); no exhaustiveness witness;
+// alias targets keep only flat codes (custom = 19 wildcard);
+// Array/Result/Option/ref inner types are discarded by the
+// parser (payload/element checks are code-level only); Index
+// results Unknown; `::`/dotted names match by last segment (the
+// base node of a dotted call is discarded by the parser); print
+// takes any type; break/
+// continue outside loops undiagnosed; no recursion-depth cap;
+// literal ranges use lexer magnitudes (readback saturates >=2^63).
+
 
 use buffer;
 use parser;
 
 pub struct Checked { p: Parser, fns: Buffer, locals: Buffer, err: i64,
-    err_pos: i64, last_ty: i64, ret_ty: i64, }
+    err_pos: i64, last_ty: i64, ret_ty: i64, structs: Buffer,
+    enums: Buffer, consts: Buffer, aliases: Buffer, tol: i64,
+    laux: i64, }
 
-// The checker arenas are buf_new() buffers (282 slots: at most 14
-// fn records, 11 live local records — sized for the seed bump-arena
-// budget alongside the lexer/parser arenas, see lexer.nova).
+// The checker arenas are buf_new() buffers (4096 logical bytes
+// since the front-end widening: at most 204 fn records, 170 live
+// local records, 256 struct/enum/alias records per check -- chunk
+// checks hold one declaration, whole-program checks of snippet
+// size are far below these caps; overflow is error 108).
 // Record layouts in the checker arenas (u32le fields):
-//   fns    20 bytes: +0 name start, +4 name end, +8 param count,
-//          +12 return type code, +16 param-head record index/NONE
-//   locals 24 bytes: +0 name start, +4 name end, +8 type code,
-//          +12 mutable (1/0), +16/+20 unused (0)
+//   fns     20 bytes: +0 name start, +4 name end, +8 param count,
+//           +12 return type code, +16 param-head record index/NONE
+//   locals  24 bytes: +0 name start, +4 name end, +8 type code,
+//           +12 mutable (1/0), +16 aux (see header), +20 unused (0)
+//   consts  24 bytes: same layout as locals, mutable always 0
+//   structs 16 bytes: +0 name start, +4 name end, +8 field count,
+//           +12 first field record index in the parser record
+//           arena (param_* accessors read name/type/next there)
+//   enums   16 bytes: +0 name start, +4 name end, +8 variant
+//           count, +12 first variant record index (record code =
+//           payload type count, per parser.nova header)
+//   aliases 16 bytes: +0 name start, +4 name end, +8 flat type
+//           code of the alias target (0 for `use ... as` names)
 
 fn ck_fail(ck: Checked, code: i64, at: i64) -> Checked {
     let mut out: Checked = ck;
@@ -161,15 +191,67 @@ fn ck_push_fn(ck: Checked, s: i64, e: i64, pcount: i64, retty: i64,
 }
 
 fn ck_push_local(ck: Checked, s: i64, e: i64, ty: i64,
-    mutable: i64,) -> Checked {
+    mutable: i64, aux: i64,) -> Checked {
     let mut out: Checked = ck;
     out.locals = buf_push_u32_le(out.locals, s);
     out.locals = buf_push_u32_le(out.locals, e);
     out.locals = buf_push_u32_le(out.locals, ty);
     out.locals = buf_push_u32_le(out.locals, mutable);
-    out.locals = buf_push_u32_le(out.locals, 0);
+    out.locals = buf_push_u32_le(out.locals, aux);
     out.locals = buf_push_u32_le(out.locals, 0);
     if out.locals.err != 0 {
+        out = ck_fail(out, 108, s);
+    }
+    return out;
+}
+
+fn ck_push_const(ck: Checked, s: i64, e: i64, ty: i64) -> Checked {
+    let mut out: Checked = ck;
+    out.consts = buf_push_u32_le(out.consts, s);
+    out.consts = buf_push_u32_le(out.consts, e);
+    out.consts = buf_push_u32_le(out.consts, ty);
+    out.consts = buf_push_u32_le(out.consts, 0);
+    out.consts = buf_push_u32_le(out.consts, 0);
+    out.consts = buf_push_u32_le(out.consts, 0);
+    if out.consts.err != 0 {
+        out = ck_fail(out, 108, s);
+    }
+    return out;
+}
+
+fn ck_push_struct(ck: Checked, s: i64, e: i64, count: i64,
+    head: i64,) -> Checked {
+    let mut out: Checked = ck;
+    out.structs = buf_push_u32_le(out.structs, s);
+    out.structs = buf_push_u32_le(out.structs, e);
+    out.structs = buf_push_u32_le(out.structs, count);
+    out.structs = buf_push_u32_le(out.structs, head);
+    if out.structs.err != 0 {
+        out = ck_fail(out, 108, s);
+    }
+    return out;
+}
+
+fn ck_push_enum(ck: Checked, s: i64, e: i64, count: i64,
+    head: i64,) -> Checked {
+    let mut out: Checked = ck;
+    out.enums = buf_push_u32_le(out.enums, s);
+    out.enums = buf_push_u32_le(out.enums, e);
+    out.enums = buf_push_u32_le(out.enums, count);
+    out.enums = buf_push_u32_le(out.enums, head);
+    if out.enums.err != 0 {
+        out = ck_fail(out, 108, s);
+    }
+    return out;
+}
+
+fn ck_push_alias(ck: Checked, s: i64, e: i64, code: i64) -> Checked {
+    let mut out: Checked = ck;
+    out.aliases = buf_push_u32_le(out.aliases, s);
+    out.aliases = buf_push_u32_le(out.aliases, e);
+    out.aliases = buf_push_u32_le(out.aliases, code);
+    out.aliases = buf_push_u32_le(out.aliases, 0);
+    if out.aliases.err != 0 {
         out = ck_fail(out, 108, s);
     }
     return out;
@@ -199,6 +281,179 @@ fn ck_local_ty(ck: Checked, idx: i64) -> i64 {
 
 fn ck_local_mut(ck: Checked, idx: i64) -> i64 {
     return buf_u32_le(ck.locals, idx * 24 + 12);
+}
+
+fn ck_local_aux(ck: Checked, idx: i64) -> i64 {
+    return buf_u32_le(ck.locals, idx * 24 + 16);
+}
+
+// Struct record index for a (possibly `::`-qualified) type name,
+// or -1. Same suffix rule as ck_fn_lookup.
+fn ck_struct_lookup(ck: Checked, s: i64, e: i64) -> i64 {
+    let mut total: i64 = ck.structs.len / 16;
+    let mut i: i64 = 0;
+    while i < total {
+        let mut fs: i64 = buf_u32_le(ck.structs, i * 16);
+        let mut fe: i64 = buf_u32_le(ck.structs, i * 16 + 4);
+        if ck_name_eq(ck, s, e, fs, fe) {
+            return i;
+        }
+        i = i + 1;
+    }
+    let mut ss: i64 = ck_suffix_start(ck, s, e);
+    if ss == s {
+        return 0 - 1;
+    }
+    i = 0;
+    while i < total {
+        let mut fs2: i64 = buf_u32_le(ck.structs, i * 16);
+        let mut fe2: i64 = buf_u32_le(ck.structs, i * 16 + 4);
+        if ck_name_eq(ck, ss, e, fs2, fe2) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ck_enum_lookup(ck: Checked, s: i64, e: i64) -> i64 {
+    let mut total: i64 = ck.enums.len / 16;
+    let mut i: i64 = 0;
+    while i < total {
+        let mut fs: i64 = buf_u32_le(ck.enums, i * 16);
+        let mut fe: i64 = buf_u32_le(ck.enums, i * 16 + 4);
+        if ck_name_eq(ck, s, e, fs, fe) {
+            return i;
+        }
+        i = i + 1;
+    }
+    let mut ss: i64 = ck_suffix_start(ck, s, e);
+    if ss == s {
+        return 0 - 1;
+    }
+    i = 0;
+    while i < total {
+        let mut fs2: i64 = buf_u32_le(ck.enums, i * 16);
+        let mut fe2: i64 = buf_u32_le(ck.enums, i * 16 + 4);
+        if ck_name_eq(ck, ss, e, fs2, fe2) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ck_alias_lookup(ck: Checked, s: i64, e: i64) -> i64 {
+    let mut total: i64 = ck.aliases.len / 16;
+    let mut i: i64 = 0;
+    while i < total {
+        let mut fs: i64 = buf_u32_le(ck.aliases, i * 16);
+        let mut fe: i64 = buf_u32_le(ck.aliases, i * 16 + 4);
+        if ck_name_eq(ck, s, e, fs, fe) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ck_const_lookup(ck: Checked, s: i64, e: i64) -> i64 {
+    let mut total: i64 = ck.consts.len / 24;
+    let mut i: i64 = 0;
+    while i < total {
+        let mut fs: i64 = buf_u32_le(ck.consts, i * 24);
+        let mut fe: i64 = buf_u32_le(ck.consts, i * 24 + 4);
+        if ck_name_eq(ck, s, e, fs, fe) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ck_const_ty(ck: Checked, idx: i64) -> i64 {
+    return buf_u32_le(ck.consts, idx * 24 + 8);
+}
+
+fn ck_const_aux(ck: Checked, idx: i64) -> i64 {
+    return buf_u32_le(ck.consts, idx * 24 + 16);
+}
+
+// Parser record index of field `fs..fe` in struct `sidx`, or -1.
+fn ck_field_in_struct(ck: Checked, sidx: i64, fs: i64, fe: i64) -> i64 {
+    let mut rec: i64 = ck_idx(buf_u32_le(ck.structs, sidx * 16 + 12));
+    let mut steps: i64 = 0;
+    let mut out: i64 = 0 - 1;
+    while rec >= 0 && out == 0 - 1 && steps < 4096 {
+        if ck_name_eq(ck, fs, fe, param_s(ck.p, rec), param_e(ck.p, rec)) {
+            out = rec;
+        } else {
+            rec = ck_idx(param_next(ck.p, rec));
+        }
+        steps = steps + 1;
+    }
+    return out;
+}
+
+// First field record named `fs..fe` across all registered
+// structs, or -1 (aux-unknown field access fallback, see header).
+fn ck_field_anywhere(ck: Checked, fs: i64, fe: i64) -> i64 {
+    let mut total: i64 = ck.structs.len / 16;
+    let mut i: i64 = 0;
+    let mut out: i64 = 0 - 1;
+    while i < total && out == 0 - 1 {
+        out = ck_field_in_struct(ck, i, fs, fe);
+        i = i + 1;
+    }
+    return out;
+}
+
+// True when variant `s..e` is declared by enum `ei`.
+fn ck_variant_in_enum(ck: Checked, ei: i64, s: i64, e: i64) -> Bool {
+    let mut rec: i64 = ck_idx(buf_u32_le(ck.enums, ei * 16 + 12));
+    let mut steps: i64 = 0;
+    let mut found: Bool = false;
+    while rec >= 0 && found == false && steps < 4096 {
+        if ck_name_eq(ck, s, e, param_s(ck.p, rec), param_e(ck.p, rec)) {
+            found = true;
+        } else {
+            rec = ck_idx(param_next(ck.p, rec));
+        }
+        steps = steps + 1;
+    }
+    return found;
+}
+
+// Enum record index declaring variant `s..e`, or -1.
+fn ck_variant_enum(ck: Checked, s: i64, e: i64) -> i64 {
+    let mut total: i64 = ck.enums.len / 16;
+    let mut i: i64 = 0;
+    let mut out: i64 = 0 - 1;
+    while i < total && out == 0 - 1 {
+        if ck_variant_in_enum(ck, i, s, e) {
+            out = i;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Token record fields (lexer.nova header: 24-byte records).
+fn ck_tok_tag(ck: Checked, tidx: i64) -> i64 {
+    return buf_u32_le(ck.p.lx.toks, tidx * 24);
+}
+
+// Walk a next-chained expression list (call args, ctor payloads,
+// tuple elements), checking each element.
+fn ck_walk_args(ck: Checked, head: i64) -> Checked {
+    let mut out: Checked = ck;
+    let mut cur: i64 = head;
+    while cur >= 0 && out.err == 0 {
+        let mut nxt: i64 = ck_idx(node_next(out.p, cur));
+        out = ck_expr(out, cur);
+        cur = nxt;
+    }
+    return out;
 }
 
 // Fn record index for a (possibly `::`-qualified) call name, or -1.
@@ -270,6 +525,28 @@ fn ck_lit_in_range(ty: i64, v: i64) -> Bool {
     return false;
 }
 
+// Offset just past the last '.' or `::` in src[s..e], or s if
+// there is none. Dotted calls `a.b(...)` reach the checker as a
+// Call whose name span covers the whole dotted path text (the
+// base node itself is discarded by the parser); the tail segment
+// is the method/variant name (see ck_call).
+fn ck_tail_start(ck: Checked, s: i64, e: i64) -> i64 {
+    let mut out: i64 = s;
+    let mut i: i64 = s;
+    while i < e {
+        if buf_get(ck.p.lx.src, i) == 46 {
+            out = i + 1;
+        }
+        if buf_get(ck.p.lx.src, i) == 58 && i + 1 < e &&
+            buf_get(ck.p.lx.src, i + 1) == 58 {
+            out = i + 2;
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 // True for an IntLit node, or unary-minus applied to one (tag 13,
 // operator token tag 41 = Minus).
 fn ck_is_int_lit(p: Parser, idx: i64) -> Bool {
@@ -321,14 +598,26 @@ fn ck_var(ck: Checked, idx: i64) -> Checked {
     let mut e: i64 = node_b(out.p, idx);
     let mut li: i64 = ck_local_lookup(out, s, e);
     if li == 0 - 1 {
+        let mut ci: i64 = ck_const_lookup(out, s, e);
+        if ci >= 0 {
+            out.last_ty = ck_const_ty(out, ci);
+            out.laux = ck_const_aux(out, ci);
+            return out;
+        }
         if ck_word_eq(out, s, e, "None") {
             out.last_ty = 18;
+            out.laux = 0;
             return out;
         }
         out.last_ty = 0;
+        out.laux = 0;
+        if out.tol == 1 {
+            return out;
+        }
         return ck_fail(out, 101, s);
     }
     out.last_ty = ck_local_ty(out, li);
+    out.laux = ck_local_aux(out, li);
     return out;
 }
 
@@ -343,6 +632,7 @@ fn ck_binop(ck: Checked, idx: i64) -> Checked {
         return out;
     }
     let mut rt: i64 = out.last_ty;
+    out.laux = 0;
     let mut op: i64 = node_a(out.p, idx);
     let mut at: i64 = node_span_s(out.p, idx);
     if op == 53 || op == 54 {
@@ -368,8 +658,50 @@ fn ck_binop(ck: Checked, idx: i64) -> Checked {
         }
         return ck_fail(out, 105, at);
     }
-    if op == 40 && lt == 12 && rt == 12 {
+    if op == 58 || op == 62 || op == 63 {
+        // Bitwise | & ^ : int operands, int result (left if int).
+        let mut lok2: Bool = ck_is_int_ty(lt) || lt == 0 || lt == 19;
+        let mut rok2: Bool = ck_is_int_ty(rt) || rt == 0 || rt == 19;
+        if lok2 && rok2 {
+            if ck_is_int_ty(lt) {
+                out.last_ty = lt;
+            } else if ck_is_int_ty(rt) {
+                out.last_ty = rt;
+            } else {
+                out.last_ty = 4;
+            }
+            out.laux = 0;
+            return out;
+        }
+        out.last_ty = 4;
+        out.laux = 0;
+        return ck_fail(out, 105, at);
+    }
+    if op == 64 || op == 65 {
+        // Shifts << >> : int operands, result is the left type.
+        let mut lok3: Bool = ck_is_int_ty(lt) || lt == 0 || lt == 19;
+        let mut rok3: Bool = ck_is_int_ty(rt) || rt == 0 || rt == 19;
+        if lok3 && rok3 {
+            if ck_is_int_ty(lt) {
+                out.last_ty = lt;
+            } else {
+                out.last_ty = 4;
+            }
+            out.laux = 0;
+            return out;
+        }
+        out.last_ty = 4;
+        out.laux = 0;
+        return ck_fail(out, 105, at);
+    }
+    if op == 40 && lt == 12 && (rt == 12 || rt == 0 || rt == 19) {
         out.last_ty = 12;
+        out.laux = 0;
+        return out;
+    }
+    if op == 40 && rt == 12 && (lt == 0 || lt == 19) {
+        out.last_ty = 12;
+        out.laux = 0;
         return out;
     }
     let mut lok: Bool = ck_is_int_ty(lt) || lt == 0 || lt == 19;
@@ -394,7 +726,26 @@ fn ck_unary(ck: Checked, idx: i64) -> Checked {
         return out;
     }
     let mut ot: i64 = out.last_ty;
+    let mut oaux: i64 = out.laux;
+    out.laux = 0;
     let mut op: i64 = node_a(out.p, idx);
+    if op == 62 {
+        // `&x` / `&mut x`: reference type, keeps operand aux.
+        out.last_ty = 21;
+        out.laux = oaux;
+        return out;
+    }
+    if op == 42 {
+        // `*r` deref: reference payload types are discarded by the
+        // parser (&T is flat 21), so the result is Unknown. A known
+        // non-reference operand is a type error.
+        if ot == 21 || ot == 0 || ot == 19 {
+            out.last_ty = 0;
+            return out;
+        }
+        out.last_ty = 0;
+        return ck_fail(out, 105, node_span_s(out.p, idx));
+    }
     if op == 41 {
         if ck_is_int_ty(ot) {
             out.last_ty = ot;
@@ -419,6 +770,14 @@ fn ck_call(ck: Checked, idx: i64) -> Checked {
     let mut out: Checked = ck;
     let mut s: i64 = node_a(out.p, idx);
     let mut e: i64 = node_b(out.p, idx);
+    // Dotted/qualified call names: resolve by the last segment
+    // (`E.A(..)` -> A, `a.b(..)` -> b, `a::b(..)` -> b). Fn decl
+    // names never contain separators, so narrowing is safe;
+    // error positions point at the segment.
+    let mut ts: i64 = ck_tail_start(out, s, e);
+    if ts != s {
+        s = ts;
+    }
     let mut argc: i64 = node_d(out.p, idx);
     let mut head: i64 = ck_idx(node_c(out.p, idx));
     let mut fi: i64 = ck_fn_lookup(out, s, e);
@@ -445,6 +804,7 @@ fn ck_call(ck: Checked, idx: i64) -> Checked {
             }
         }
         out.last_ty = retty;
+        out.laux = 0;
         return out;
     }
     if ck_word_eq(out, s, e, "print") {
@@ -455,6 +815,7 @@ fn ck_call(ck: Checked, idx: i64) -> Checked {
             out = ck_expr(out, head);
         }
         out.last_ty = 15;
+        out.laux = 0;
         return out;
     }
     if ck_word_eq(out, s, e, "len") {
@@ -472,6 +833,7 @@ fn ck_call(ck: Checked, idx: i64) -> Checked {
             }
         }
         out.last_ty = 4;
+        out.laux = 0;
         return out;
     }
     if ck_word_eq(out, s, e, "Ok") || ck_word_eq(out, s, e, "Err") {
@@ -482,6 +844,7 @@ fn ck_call(ck: Checked, idx: i64) -> Checked {
             out = ck_expr(out, head);
         }
         out.last_ty = 17;
+        out.laux = 0;
         return out;
     }
     if ck_word_eq(out, s, e, "Some") {
@@ -492,6 +855,7 @@ fn ck_call(ck: Checked, idx: i64) -> Checked {
             out = ck_expr(out, head);
         }
         out.last_ty = 18;
+        out.laux = 0;
         return out;
     }
     let mut wty: i64 = ty_code_of(out.p, s, e);
@@ -503,6 +867,81 @@ fn ck_call(ck: Checked, idx: i64) -> Checked {
             out = ck_expr(out, head);
         }
         out.last_ty = wty;
+        out.laux = 0;
+        return out;
+    }
+    // Seed intrinsics used by own-source programs (s0seed surface:
+    // argv_len/argv_get/read_file/write_file/bump_alloc).
+    if ck_word_eq(out, s, e, "argv_len") {
+        if argc != 0 {
+            return ck_fail(out, 107, s);
+        }
+        out.last_ty = 4;
+        out.laux = 0;
+        return out;
+    }
+    if ck_word_eq(out, s, e, "argv_get") {
+        if argc != 1 {
+            return ck_fail(out, 107, s);
+        }
+        if head >= 0 {
+            out = ck_expr(out, head);
+        }
+        out.last_ty = 17;
+        out.laux = 0;
+        return out;
+    }
+    if ck_word_eq(out, s, e, "read_file") {
+        if argc != 1 {
+            return ck_fail(out, 107, s);
+        }
+        if head >= 0 {
+            out = ck_expr(out, head);
+        }
+        out.last_ty = 12;
+        out.laux = 0;
+        return out;
+    }
+    if ck_word_eq(out, s, e, "write_file") {
+        if argc != 2 {
+            return ck_fail(out, 107, s);
+        }
+        if head >= 0 {
+            out = ck_walk_args(out, head);
+        }
+        out.last_ty = 4;
+        out.laux = 0;
+        return out;
+    }
+    if ck_word_eq(out, s, e, "bump_alloc") {
+        if argc != 1 {
+            return ck_fail(out, 107, s);
+        }
+        if head >= 0 {
+            out = ck_expr(out, head);
+        }
+        out.last_ty = 4;
+        out.laux = 0;
+        return out;
+    }
+    // Dotted enum ctor call `Enum.Ctor(args)`: the Call name span
+    // covers the whole dotted path; `s` was narrowed to the last
+    // segment at ck_call entry, so this matches the variant name.
+    let mut cei: i64 = ck_variant_enum(out, s, e);
+    if cei >= 0 {
+        if head >= 0 {
+            out = ck_walk_args(out, head);
+        }
+        out.last_ty = 19;
+        out.laux = cei + 1000000;
+        return out;
+    }
+    if out.tol == 1 {
+        if head >= 0 {
+            out = ck_walk_args(out, head);
+        }
+        out.last_ty = 0;
+        out.laux = 0;
         return out;
     }
     return ck_fail(out, 102, s);
@@ -522,9 +961,11 @@ fn ck_if(ck: Checked, idx: i64) -> Checked {
         return out;
     }
     let mut tt: i64 = out.last_ty;
+    let mut taux: i64 = out.laux;
     let mut els: i64 = ck_idx(node_e(out.p, idx));
     if els == 0 - 1 {
         out.last_ty = 15;
+        out.laux = 0;
         return out;
     }
     if node_tag(out.p, els) == 3 {
@@ -536,13 +977,31 @@ fn ck_if(ck: Checked, idx: i64) -> Checked {
         return out;
     }
     let mut et: i64 = out.last_ty;
+    let mut eaux: i64 = out.laux;
     if tt != 15 && et != 15 && ck_ty_compat(tt, et) == false {
-        return ck_fail(out, 105, node_span_s(out.p, idx));
+        // Narrow seed-reinterpret exception (see header): an
+        // Array branch vs an i64 branch is the buffer.nova
+        // Array-from-bump-pointer idiom, accepted as Array.
+        let mut seed_idiom: Bool = false;
+        if tt == 16 && et == 4 {
+            seed_idiom = true;
+        }
+        if tt == 4 && et == 16 {
+            seed_idiom = true;
+        }
+        if seed_idiom == false {
+            return ck_fail(out, 105, node_span_s(out.p, idx));
+        }
+        out.last_ty = 16;
+        out.laux = 0;
+        return out;
     }
     if tt != 0 && tt != 15 {
         out.last_ty = tt;
+        out.laux = taux;
     } else {
         out.last_ty = et;
+        out.laux = eaux;
     }
     return out;
 }
@@ -558,8 +1017,10 @@ fn ck_expr(ck: Checked, idx: i64) -> Checked {
     let mut out: Checked = ck;
     if idx < 0 || out.err != 0 {
         out.last_ty = 0;
+        out.laux = 0;
         return out;
     }
+    out.laux = 0;
     let mut tag: i64 = node_tag(out.p, idx);
     if tag == 4 {
         out.last_ty = 4;
@@ -617,9 +1078,7 @@ fn ck_expr(ck: Checked, idx: i64) -> Checked {
         return out;
     }
     if tag == 21 {
-        out = ck_expr(out, ck_idx(node_c(out.p, idx)));
-        out.last_ty = 0;
-        return out;
+        return ck_field(out, idx);
     }
     if tag == 22 {
         out = ck_expr(out, ck_idx(node_c(out.p, idx)));
@@ -692,7 +1151,512 @@ fn ck_expr(ck: Checked, idx: i64) -> Checked {
     if tag == 20 {
         return ck_expr(out, ck_idx(node_c(out.p, idx)));
     }
+    if tag == 30 {
+        return ck_structlit(out, idx);
+    }
+    if tag == 33 {
+        return ck_ctor(out, idx);
+    }
+    if tag == 34 {
+        out = ck_expr(out, ck_idx(node_c(out.p, idx)));
+        if out.err != 0 {
+            return out;
+        }
+        let mut ot2: i64 = out.last_ty;
+        out.laux = 0;
+        if ot2 == 17 || ot2 == 18 || ot2 == 0 || ot2 == 19 {
+            out.last_ty = 0;
+            return out;
+        }
+        out.last_ty = 0;
+        return ck_fail(out, 105, node_span_s(out.p, idx));
+    }
+    if tag == 36 {
+        out = ck_expr(out, ck_idx(node_c(out.p, idx)));
+        out.last_ty = 0;
+        out.laux = 0;
+        return out;
+    }
+    if tag == 35 {
+        let mut thead: i64 = ck_idx(node_c(out.p, idx));
+        if thead >= 0 {
+            out = ck_walk_args(out, thead);
+        }
+        out.last_ty = 20;
+        out.laux = 0;
+        return out;
+    }
+    if tag == 31 {
+        return ck_match(out, idx);
+    }
+    if tag == 37 {
+        return ck_for(out, idx);
+    }
+    if tag == 38 {
+        return ck_defer(out, idx);
+    }
     out.last_ty = 0;
+    out.laux = 0;
+    return out;
+}
+
+// Field access (tag 21). A Var base naming a registered enum is a
+// dotted ctor `Enum.Variant` (no payload), not a variable use.
+fn ck_field(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    let mut base: i64 = ck_idx(node_c(out.p, idx));
+    let mut fs: i64 = node_a(out.p, idx);
+    let mut fe: i64 = node_b(out.p, idx);
+    if base >= 0 && node_tag(out.p, base) == 10 {
+        let mut bs: i64 = node_a(out.p, base);
+        let mut be: i64 = node_b(out.p, base);
+        if ck_local_lookup(out, bs, be) == 0 - 1 &&
+            ck_const_lookup(out, bs, be) == 0 - 1 {
+            let mut ei: i64 = ck_enum_lookup(out, bs, be);
+            if ei >= 0 {
+                if ck_variant_in_enum(out, ei, fs, fe) {
+                    out.last_ty = 19;
+                    out.laux = ei + 1000000;
+                    return out;
+                }
+                out.last_ty = 0;
+                out.laux = 0;
+                if out.tol == 1 {
+                    return out;
+                }
+                return ck_fail(out, 110, fs);
+            }
+        }
+    }
+    out = ck_expr(out, base);
+    if out.err != 0 {
+        return out;
+    }
+    let mut bt: i64 = out.last_ty;
+    let mut baux: i64 = out.laux;
+    let mut rec: i64 = 0 - 1;
+    if baux >= 1 && baux < 1000000 {
+        rec = ck_field_in_struct(out, baux - 1, fs, fe);
+    } else {
+        rec = ck_field_anywhere(out, fs, fe);
+    }
+    if rec >= 0 {
+        out.last_ty = param_ty(out.p, rec);
+        out.laux = 0;
+        return out;
+    }
+    out.last_ty = 0;
+    out.laux = 0;
+    if out.tol == 1 {
+        return out;
+    }
+    if bt == 0 {
+        return out;
+    }
+    return ck_fail(out, 110, fs);
+}
+
+// Struct literal (tag 30): walk field values in record order,
+// check each against the named struct's declared field type.
+fn ck_structlit(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    let mut s: i64 = node_a(out.p, idx);
+    let mut e: i64 = node_b(out.p, idx);
+    let mut si: i64 = ck_struct_lookup(out, s, e);
+    let mut count: i64 = node_d(out.p, idx);
+    let mut vcur: i64 = ck_idx(node_c(out.p, idx));
+    let mut rcur: i64 = 0 - 1;
+    if si >= 0 && count > 0 {
+        rcur = ck_idx(node_pad(out.p, idx));
+    }
+    while vcur >= 0 && out.err == 0 {
+        let mut nxt: i64 = ck_idx(node_next(out.p, vcur));
+        out = ck_expr(out, vcur);
+        if out.err == 0 && si >= 0 && rcur >= 0 {
+            let mut rfs: i64 = param_s(out.p, rcur);
+            let mut rfe: i64 = param_e(out.p, rcur);
+            let mut frec: i64 = ck_field_in_struct(out, si, rfs, rfe);
+            if frec < 0 {
+                if out.tol == 0 {
+                    out = ck_fail(out, 110, rfs);
+                }
+            } else {
+                out = ck_check_annot(out, param_ty(out.p, frec), vcur,
+                    out.last_ty, node_span_s(out.p, vcur),);
+            }
+            if out.err == 0 {
+                rcur = ck_idx(param_next(out.p, rcur));
+            }
+        }
+        vcur = nxt;
+    }
+    if out.err != 0 {
+        return out;
+    }
+    out.last_ty = 19;
+    out.laux = 0;
+    if si < 0 {
+        if out.tol == 0 {
+            return ck_fail(out, 110, s);
+        }
+        return out;
+    }
+    out.laux = si + 1;
+    return out;
+}
+
+// Leading-dot ctor (tag 33): `.Variant(payloads...)`.
+fn ck_ctor(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    let mut s: i64 = node_a(out.p, idx);
+    let mut e: i64 = node_b(out.p, idx);
+    let mut head: i64 = ck_idx(node_c(out.p, idx));
+    if head >= 0 {
+        out = ck_walk_args(out, head);
+    }
+    if out.err != 0 {
+        return out;
+    }
+    if ck_word_eq(out, s, e, "Ok") || ck_word_eq(out, s, e, "Err") {
+        out.last_ty = 17;
+        out.laux = 0;
+        return out;
+    }
+    if ck_word_eq(out, s, e, "Some") {
+        out.last_ty = 18;
+        out.laux = 0;
+        return out;
+    }
+    let mut ei: i64 = ck_variant_enum(out, s, e);
+    if ei >= 0 {
+        out.last_ty = 19;
+        out.laux = ei + 1000000;
+        return out;
+    }
+    out.last_ty = 0;
+    out.laux = 0;
+    if out.tol == 1 {
+        return out;
+    }
+    return ck_fail(out, 110, s);
+}
+
+// Bind one match pattern (tag 39) at context type `ty`/`aux`.
+// Sets laux=1 when the pattern itself is a catch-all (kind 0 `_`
+// or kind 1 bind, incl. the `@` form which also recurses into its
+// sub-pattern in c). Ctor payloads and tuple/list elements bind
+// at Unknown. Kinds per parser.nova header.
+fn ck_bind_pattern(ck: Checked, idx: i64, ty: i64, aux: i64) -> Checked {
+    let mut out: Checked = ck;
+    out.laux = 0;
+    if idx < 0 || out.err != 0 {
+        return out;
+    }
+    let mut kind: i64 = node_e(out.p, idx);
+    if kind == 0 {
+        out.laux = 1;
+        return out;
+    }
+    if kind == 1 {
+        out = ck_push_local(out, node_a(out.p, idx), node_b(out.p, idx),
+            ty, 0, aux,);
+        out.laux = 1;
+        if out.err == 0 && node_d(out.p, idx) == 1 {
+            let mut sub: i64 = ck_idx(node_c(out.p, idx));
+            if sub >= 0 {
+                out = ck_bind_pattern(out, sub, ty, aux);
+                out.laux = 1;
+            }
+        }
+        return out;
+    }
+    if kind == 2 || kind == 3 {
+        let mut s: i64 = node_a(out.p, idx);
+        let mut e: i64 = node_b(out.p, idx);
+        let mut ok: Bool = true;
+        if ck_word_eq(out, s, e, "Ok") || ck_word_eq(out, s, e, "Err") {
+            if ty != 17 && ty != 0 && ty != 19 {
+                ok = false;
+            }
+        } else {
+            let mut ei: i64 = ck_variant_enum(out, s, e);
+            if ei < 0 {
+                ok = false;
+            }
+            if ei >= 0 && aux >= 1000000 && ei != aux - 1000000 {
+                ok = false;
+            }
+        }
+        if ok == false && out.tol == 0 {
+            return ck_fail(out, 110, s);
+        }
+        let mut pcur: i64 = ck_idx(node_c(out.p, idx));
+        while pcur >= 0 && out.err == 0 {
+            let mut pnxt: i64 = ck_idx(node_next(out.p, pcur));
+            out = ck_bind_pattern(out, pcur, 0, 0);
+            pcur = pnxt;
+        }
+        out.laux = 0;
+        return out;
+    }
+    if kind == 4 {
+        if ty != 0 && ty != 19 && ck_is_int_ty(ty) == false {
+            return ck_fail(out, 105, node_span_s(out.p, idx));
+        }
+        return out;
+    }
+    if kind == 6 {
+        let mut pcur2: i64 = ck_idx(node_c(out.p, idx));
+        while pcur2 >= 0 && out.err == 0 {
+            let mut pnxt2: i64 = ck_idx(node_next(out.p, pcur2));
+            out = ck_bind_pattern(out, pcur2, 0, 0);
+            pcur2 = pnxt2;
+        }
+        out.laux = 0;
+        return out;
+    }
+    return out;
+}
+
+// True when any alternative in a pattern chain is a literal
+// pattern whose token tag is `want` (17 true / 18 false).
+fn ck_pat_covers_tok(ck: Checked, head: i64, want: i64) -> Bool {
+    let mut cur: i64 = head;
+    let mut found: Bool = false;
+    while cur >= 0 && found == false {
+        if node_e(ck.p, cur) == 5 && ck_tok_tag(ck, node_a(ck.p, cur)) == want {
+            found = true;
+        } else {
+            cur = ck_idx(node_next(ck.p, cur));
+        }
+    }
+    return found;
+}
+
+// True when any alternative is a ctor pattern named `word`.
+fn ck_pat_covers_word(ck: Checked, head: i64, word: str) -> Bool {
+    let mut cur: i64 = head;
+    let mut found: Bool = false;
+    while cur >= 0 && found == false {
+        let mut kind: i64 = node_e(ck.p, cur);
+        if (kind == 2 || kind == 3) &&
+            ck_word_eq(ck, node_a(ck.p, cur), node_b(ck.p, cur), word) {
+            found = true;
+        } else {
+            cur = ck_idx(node_next(ck.p, cur));
+        }
+    }
+    return found;
+}
+
+// True when any alternative is a ctor pattern with span s..e.
+fn ck_pat_covers_span(ck: Checked, head: i64, s: i64, e: i64) -> Bool {
+    let mut cur: i64 = head;
+    let mut found: Bool = false;
+    while cur >= 0 && found == false {
+        let mut kind: i64 = node_e(ck.p, cur);
+        if (kind == 2 || kind == 3) &&
+            ck_name_eq(ck, node_a(ck.p, cur), node_b(ck.p, cur), s, e) {
+            found = true;
+        } else {
+            cur = ck_idx(node_next(ck.p, cur));
+        }
+    }
+    return found;
+}
+
+// Match (tag 31): bind each arm's patterns, check guard (Bool)
+// and body, combine arm types like If branches, then the basic
+// exhaustiveness check (109) for Bool/Result/known-enum scrutinees.
+fn ck_match(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck_expr(ck, ck_idx(node_c(ck.p, idx)));
+    if out.err != 0 {
+        return out;
+    }
+    let mut st: i64 = out.last_ty;
+    let mut saux: i64 = out.laux;
+    let mut result_ty: i64 = 0;
+    let mut result_aux: i64 = 0;
+    let mut have: Bool = false;
+    let mut exh: Bool = false;
+    let mut arm: i64 = ck_idx(node_d(out.p, idx));
+    while arm >= 0 && out.err == 0 {
+        let mut nxt: i64 = ck_idx(node_next(out.p, arm));
+        let mut saved: i64 = out.locals.len;
+        let mut this_exh: Bool = false;
+        let mut pcur: i64 = ck_idx(node_c(out.p, arm));
+        while pcur >= 0 && out.err == 0 {
+            let mut pnxt: i64 = ck_idx(node_next(out.p, pcur));
+            out = ck_bind_pattern(out, pcur, st, saux);
+            if out.err == 0 && out.laux == 1 {
+                this_exh = true;
+            }
+            pcur = pnxt;
+        }
+        let mut guard: i64 = ck_idx(node_d(out.p, arm));
+        if out.err == 0 && guard >= 0 {
+            out = ck_expr(out, guard);
+            if out.err == 0 {
+                out = ck_whcond(out, out.last_ty,
+                    node_span_s(out.p, guard),);
+            }
+        }
+        let mut body: i64 = ck_idx(node_e(out.p, arm));
+        if out.err == 0 && body >= 0 {
+            out = ck_expr(out, body);
+            if out.err == 0 {
+                let mut aty: i64 = out.last_ty;
+                let mut aaux: i64 = out.laux;
+                if have == false {
+                    result_ty = aty;
+                    result_aux = aaux;
+                    have = true;
+                } else if aty != 15 && result_ty != 15 &&
+                    ck_ty_compat(result_ty, aty) == false {
+                    out = ck_fail(out, 105, node_span_s(out.p, arm));
+                }
+            }
+        }
+        if out.err == 0 && this_exh && guard < 0 {
+            exh = true;
+        }
+        out = ck_trunc_locals(out, saved);
+        arm = nxt;
+    }
+    if out.err != 0 {
+        return out;
+    }
+    if exh == false && st == 11 {
+        let mut covt: Bool = false;
+        let mut covf: Bool = false;
+        let mut arm2: i64 = ck_idx(node_d(out.p, idx));
+        while arm2 >= 0 {
+            if ck_idx(node_d(out.p, arm2)) < 0 {
+                let mut ph: i64 = ck_idx(node_c(out.p, arm2));
+                if ck_pat_covers_tok(out, ph, 17) {
+                    covt = true;
+                }
+                if ck_pat_covers_tok(out, ph, 18) {
+                    covf = true;
+                }
+            }
+            arm2 = ck_idx(node_next(out.p, arm2));
+        }
+        if covt && covf {
+            exh = true;
+        }
+    }
+    if exh == false && st == 17 {
+        let mut covok: Bool = false;
+        let mut coverr: Bool = false;
+        let mut arm3: i64 = ck_idx(node_d(out.p, idx));
+        while arm3 >= 0 {
+            if ck_idx(node_d(out.p, arm3)) < 0 {
+                let mut ph3: i64 = ck_idx(node_c(out.p, arm3));
+                if ck_pat_covers_word(out, ph3, "Ok") {
+                    covok = true;
+                }
+                if ck_pat_covers_word(out, ph3, "Err") {
+                    coverr = true;
+                }
+            }
+            arm3 = ck_idx(node_next(out.p, arm3));
+        }
+        if covok && coverr {
+            exh = true;
+        }
+    }
+    if exh == false && saux >= 1000000 {
+        let mut ei2: i64 = saux - 1000000;
+        let mut vcount: i64 = buf_u32_le(out.enums, ei2 * 16 + 8);
+        let mut vrec: i64 = ck_idx(buf_u32_le(out.enums, ei2 * 16 + 12));
+        let mut vi: i64 = 0;
+        let mut missing: Bool = false;
+        while vrec >= 0 && vi < vcount && missing == false {
+            let mut vs: i64 = param_s(out.p, vrec);
+            let mut ve: i64 = param_e(out.p, vrec);
+            let mut covered: Bool = false;
+            let mut arm4: i64 = ck_idx(node_d(out.p, idx));
+            while arm4 >= 0 && covered == false {
+                if ck_idx(node_d(out.p, arm4)) < 0 {
+                    let mut ph4: i64 = ck_idx(node_c(out.p, arm4));
+                    if ck_pat_covers_span(out, ph4, vs, ve) {
+                        covered = true;
+                    }
+                }
+                arm4 = ck_idx(node_next(out.p, arm4));
+            }
+            if covered == false {
+                missing = true;
+            }
+            vrec = ck_idx(param_next(out.p, vrec));
+            vi = vi + 1;
+        }
+        if missing == false {
+            exh = true;
+        }
+    }
+    if exh == false && (st == 11 || st == 17 || saux >= 1000000) {
+        out.last_ty = 0;
+        out.laux = 0;
+        return ck_fail(out, 109, node_span_s(out.p, idx));
+    }
+    if have {
+        out.last_ty = result_ty;
+        out.laux = result_aux;
+    } else {
+        out.last_ty = 0;
+        out.laux = 0;
+    }
+    return out;
+}
+
+// For (tag 37): check the iterable, bind the loop variable for
+// the body block. Range iterables (BinOp 38/39) bind i64; Bytes
+// binds u8; str binds char; everything else Unknown (Array inner
+// types are discarded by the parser).
+fn ck_for(ck: Checked, idx: i64) -> Checked {
+    let mut iter: i64 = ck_idx(node_c(ck.p, idx));
+    let mut out: Checked = ck_expr(ck, iter);
+    if out.err != 0 {
+        return out;
+    }
+    let mut it: i64 = out.last_ty;
+    let mut elem: i64 = 0;
+    if iter >= 0 && node_tag(out.p, iter) == 12 {
+        let mut rtag: i64 = node_a(out.p, iter);
+        if rtag == 38 || rtag == 39 {
+            elem = 4;
+        }
+    }
+    if it == 12 {
+        elem = 14;
+    }
+    if it == 13 {
+        elem = 6;
+    }
+    let mut saved: i64 = out.locals.len;
+    out = ck_push_local(out, node_a(out.p, idx), node_b(out.p, idx),
+        elem, node_e(out.p, idx), 0,);
+    out = ck_block(out, ck_idx(node_d(out.p, idx)));
+    out = ck_trunc_locals(out, saved);
+    out.last_ty = 15;
+    out.laux = 0;
+    return out;
+}
+
+// Defer (tag 38): walk the deferred block/expr with the locals
+// live at the defer point; Unit result, no other type effect.
+fn ck_defer(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    let mut body: i64 = ck_idx(node_c(out.p, idx));
+    if node_e(out.p, idx) == 1 {
+        out = ck_block(out, body);
+    } else {
+        out = ck_expr(out, body);
+    }
+    out.last_ty = 15;
+    out.laux = 0;
     return out;
 }
 
@@ -702,6 +1666,7 @@ fn ck_let(ck: Checked, idx: i64) -> Checked {
         return out;
     }
     let mut vt: i64 = out.last_ty;
+    let mut vaux: i64 = out.laux;
     let mut val_idx: i64 = ck_idx(node_c(out.p, idx));
     let mut annot: i64 = 0;
     if node_e(out.p, idx) == 1 {
@@ -716,9 +1681,17 @@ fn ck_let(ck: Checked, idx: i64) -> Checked {
     if annot != 0 {
         bind_ty = annot;
     }
+    // Keep the initializer's struct/enum identity when the
+    // annotation does not pin a concrete non-custom type (custom
+    // annotations are flat 19; &T annotations are flat 21).
+    let mut bind_aux: i64 = 0;
+    if annot == 0 || annot == 19 || annot == 21 {
+        bind_aux = vaux;
+    }
     out = ck_push_local(out, node_a(out.p, idx), node_b(out.p, idx),
-        bind_ty, node_d(out.p, idx),);
+        bind_ty, node_d(out.p, idx), bind_aux,);
     out.last_ty = 15;
+    out.laux = 0;
     return out;
 }
 
@@ -730,9 +1703,14 @@ fn ck_assign(ck: Checked, idx: i64) -> Checked {
     if out.err != 0 {
         return out;
     }
+    let mut place_ty: i64 = out.last_ty;
     let mut root: i64 = place;
     let mut rtag: i64 = node_tag(out.p, root);
+    let mut has_index: Bool = false;
     while rtag == 21 || rtag == 22 || rtag == 23 {
+        if rtag == 22 {
+            has_index = true;
+        }
         root = ck_idx(node_c(out.p, root));
         if root < 0 {
             rtag = 0;
@@ -746,7 +1724,10 @@ fn ck_assign(ck: Checked, idx: i64) -> Checked {
             node_b(out.p, root),);
         if li >= 0 {
             bind_ty = ck_local_ty(out, li);
-            if ck_local_mut(out, li) == 0 {
+            // Index places are exempt from the mutability check:
+            // element stores through a (possibly param) array or
+            // buffer are the own-source idiom (see header).
+            if ck_local_mut(out, li) == 0 && has_index == false {
                 return ck_fail(out, 106, node_span_s(out.p, root));
             }
         }
@@ -755,14 +1736,20 @@ fn ck_assign(ck: Checked, idx: i64) -> Checked {
     if out.err != 0 {
         return out;
     }
-    if node_tag(out.p, place) == 10 {
-        out = ck_check_annot(out, bind_ty, val_idx, out.last_ty,
+    let mut ptag2: i64 = node_tag(out.p, place);
+    if ptag2 == 10 || ptag2 == 21 {
+        let mut annot2: i64 = place_ty;
+        if ptag2 == 10 {
+            annot2 = bind_ty;
+        }
+        out = ck_check_annot(out, annot2, val_idx, out.last_ty,
             node_span_s(out.p, idx),);
         if out.err != 0 {
             return out;
         }
     }
     out.last_ty = 15;
+    out.laux = 0;
     return out;
 }
 
@@ -837,9 +1824,21 @@ fn ck_block(ck: Checked, idx: i64) -> Checked {
 }
 
 pub fn check_program(p: Parser) -> Checked {
+    return ck_check(p, 0);
+}
+
+// Per-declaration-chunk mode for the selfcheck probe (see header):
+// cross-chunk names (calls, vars, struct/enum names not present in
+// this chunk) are Unknown instead of 101/102/110.
+pub fn check_program_chunk(p: Parser) -> Checked {
+    return ck_check(p, 1);
+}
+
+fn ck_check(p: Parser, tol: i64) -> Checked {
     let mut ck: Checked = Checked { p: p, fns: buf_new(),
         locals: buf_new(), err: 0, err_pos: 0, last_ty: 0,
-        ret_ty: 0, };
+        ret_ty: 0, structs: buf_new(), enums: buf_new(),
+        consts: buf_new(), aliases: buf_new(), tol: tol, laux: 0, };
     if p.err != 0 {
         ck.err = p.err;
         ck.err_pos = p.err_pos;
@@ -857,10 +1856,12 @@ pub fn check_program(p: Parser) -> Checked {
         return ck_fail(ck, 105, 0);
     }
     let mut head: i64 = ck_idx(node_a(p, prog));
-    // Pass 1: register fn names, rejecting duplicates.
+    // Pass 1: register fn names, rejecting duplicates; register
+    // struct/enum/type/const/use records (duplicates are 103 too).
     let mut cur: i64 = head;
     while cur >= 0 && ck.err == 0 {
-        if node_tag(ck.p, cur) == 1 {
+        let mut dtag: i64 = node_tag(ck.p, cur);
+        if dtag == 1 {
             let mut ns: i64 = node_a(ck.p, cur);
             let mut ne: i64 = node_b(ck.p, cur);
             if ck_fn_lookup(ck, ns, ne) >= 0 {
@@ -875,8 +1876,97 @@ pub fn check_program(p: Parser) -> Checked {
             ck = ck_push_fn(ck, ns, ne, node_d(ck.p, cur),
                 node_value(ck.p, cur), phead_enc,);
         }
+        if dtag == 26 {
+            let mut sns: i64 = node_a(ck.p, cur);
+            let mut sne: i64 = node_b(ck.p, cur);
+            if ck_struct_lookup(ck, sns, sne) >= 0 ||
+                ck_enum_lookup(ck, sns, sne) >= 0 ||
+                ck_alias_lookup(ck, sns, sne) >= 0 {
+                let mut dup2: Checked = ck_fail(ck, 103, sns);
+                return dup2;
+            }
+            let mut shead_enc: i64 = node_pad(ck.p, cur);
+            if node_d(ck.p, cur) == 0 {
+                shead_enc = 4294967295;
+            }
+            ck = ck_push_struct(ck, sns, sne, node_d(ck.p, cur),
+                shead_enc,);
+        }
+        if dtag == 27 {
+            let mut ens: i64 = node_a(ck.p, cur);
+            let mut ene: i64 = node_b(ck.p, cur);
+            if ck_struct_lookup(ck, ens, ene) >= 0 ||
+                ck_enum_lookup(ck, ens, ene) >= 0 ||
+                ck_alias_lookup(ck, ens, ene) >= 0 {
+                let mut dup3: Checked = ck_fail(ck, 103, ens);
+                return dup3;
+            }
+            let mut ehead_enc: i64 = node_pad(ck.p, cur);
+            if node_d(ck.p, cur) == 0 {
+                ehead_enc = 4294967295;
+            }
+            ck = ck_push_enum(ck, ens, ene, node_d(ck.p, cur),
+                ehead_enc,);
+        }
+        if dtag == 28 {
+            let mut tns: i64 = node_a(ck.p, cur);
+            let mut tne: i64 = node_b(ck.p, cur);
+            if ck_struct_lookup(ck, tns, tne) >= 0 ||
+                ck_enum_lookup(ck, tns, tne) >= 0 ||
+                ck_alias_lookup(ck, tns, tne) >= 0 {
+                let mut dup4: Checked = ck_fail(ck, 103, tns);
+                return dup4;
+            }
+            ck = ck_push_alias(ck, tns, tne, node_pad(ck.p, cur));
+        }
+        if dtag == 29 {
+            let mut cns: i64 = node_a(ck.p, cur);
+            let mut cne: i64 = node_b(ck.p, cur);
+            if ck_const_lookup(ck, cns, cne) >= 0 {
+                let mut dup5: Checked = ck_fail(ck, 103, cns);
+                return dup5;
+            }
+            ck = ck_push_const(ck, cns, cne, node_pad(ck.p, cur));
+        }
+        if dtag == 25 {
+            // Record a `use ... as name` alias (parser: pad =
+            // alias start, value = alias end; both absent/0 when
+            // there is no alias). Paths themselves are not
+            // resolved: the seed merged namespace resolves bare
+            // names directly (see header limits).
+            if node_value(ck.p, cur) != 0 &&
+                ck_alias_lookup(ck, node_pad(ck.p, cur),
+                node_value(ck.p, cur),) < 0 {
+                ck = ck_push_alias(ck, node_pad(ck.p, cur),
+                    node_value(ck.p, cur), 0,);
+            }
+        }
         cur = ck_idx(node_next(ck.p, cur));
     }
+    if ck.err != 0 {
+        return ck;
+    }
+    // Pass 2a: check const initialisers against declared types.
+    // All consts are already registered, so initialisers may use
+    // consts and fns declared later in the chain.
+    cur = head;
+    while cur >= 0 && ck.err == 0 {
+        if node_tag(ck.p, cur) == 29 {
+            ck = ck_trunc_locals(ck, 0);
+            ck.ret_ty = node_pad(ck.p, cur);
+            let mut cval: i64 = ck_idx(node_c(ck.p, cur));
+            if cval >= 0 {
+                ck = ck_expr(ck, cval);
+                if ck.err == 0 {
+                    ck = ck_check_annot(ck, node_pad(ck.p, cur), cval,
+                        ck.last_ty, node_span_s(ck.p, cur),);
+                }
+            }
+        }
+        cur = ck_idx(node_next(ck.p, cur));
+    }
+    ck = ck_trunc_locals(ck, 0);
+    ck.ret_ty = 0;
     if ck.err != 0 {
         return ck;
     }
@@ -894,7 +1984,7 @@ pub fn check_program(p: Parser) -> Checked {
                     ck = ck_fail(ck, 104, pns);
                 } else {
                     ck = ck_push_local(ck, pns, pne,
-                        param_ty(ck.p, pidx), 0,);
+                        param_ty(ck.p, pidx), 0, 0,);
                 }
                 pidx = ck_idx(param_next(ck.p, pidx));
             }
