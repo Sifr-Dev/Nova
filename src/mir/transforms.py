@@ -862,10 +862,10 @@ def _licm_use_ok(result, pre_id, dom, reachable, by_id) -> bool:
                     continue
                 if b.id == pre_id or pre_id not in dom.get(b.id, set()):
                     return False
-        if result in M.terminator_uses(b.terminator):
-            if b.id in reachable and b.id != pre_id \
-                    and pre_id not in dom.get(b.id, set()):
-                return False
+        if result in M.terminator_uses(b.terminator) \
+                and b.id in reachable and b.id != pre_id \
+                and pre_id not in dom.get(b.id, set()):
+            return False
     return True
 
 

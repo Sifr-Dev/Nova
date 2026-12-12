@@ -15,6 +15,9 @@
 //! stmt     := "let" ["mut"] ident [":" ty] "=" expr ";"
 //!           | place ("="|"+="|"-="|"*="|"/="|"%=") expr ";"
 //!           | "return" [expr] ";" | "while" expr block
+//!           | "for" ident "in" expr block (ranges `lo..hi`/`lo..=hi`
+//!             parsed only here, explicit bounds required)
+//!           | "defer" expr ";" | "defer" block
 //!           | "break" ";" | "continue" ";" | expr [";"]
 //! expr     := "||" / "&&" / "==" "!=" / "<" "<=" ">" ">=" / "+" "-"
 //!             / "*" "/" "%" / unary "-" "!" / postfix
@@ -1031,11 +1034,12 @@ impl Parser {
         match self.peek().clone() {
             Kind::Int(mag) => {
                 self.pos += 1;
-                if mag == 9_223_372_036_854_775_808 {
-                    Err(self.err(
-                        "integer literal out of range (9223372036854775808 is only allowed as `-9223372036854775808`)",
-                    ))
-                } else if mag > i64::MAX as u64 {
+                // Magnitudes in `(i64::MAX, u64::MAX]` (including
+                // exactly `2^63`) parse as `u64` literals; typing
+                // sites reject them unless the expected type is
+                // `u64`. `-9223372036854775808` never reaches here:
+                // unary minus folds it in `parse_unary`.
+                if mag > i64::MAX as u64 {
                     Ok(Expr::UInt(mag))
                 } else {
                     Ok(Expr::Int(mag as i64))
@@ -1493,6 +1497,12 @@ mod tests {
         assert!(
             matches!(&prog.fns[0].body.stmts[0], Stmt::ExprStmt(Expr::Call{args, ..}) if matches!(&args[0], Expr::Int(i64::MIN)))
         );
-        assert!(parse_src("fn main() { print(9223372036854775808); }").is_err());
+        // Bare `2^63` parses as a `u64` magnitude; codegen rejects it
+        // in unconstrained/`i64` positions (see e2e width tests).
+        let prog = parse_src("fn main() { print(9223372036854775808); }").unwrap();
+        assert!(matches!(
+            &prog.fns[0].body.stmts[0],
+            Stmt::ExprStmt(Expr::Call { args, .. }) if matches!(&args[0], Expr::UInt(9223372036854775808))
+        ));
     }
 }

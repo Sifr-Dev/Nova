@@ -11,7 +11,8 @@ frozen subset F0 (structs, enums, `match`, `Result`/`?`, strings,
 collections surface, effects, comptime, …). This crate implements
 the narrowed core below — `i64`/`Bool` functions plus **structs,
 enums/`match`, builtin `Result`/`Option` with `?`/`fail`, arrays,
-string values, file write/read intrinsics, and a bump
+string values, integer widths `i8`–`u64`, `for` over arrays/ranges,
+`defer`, file write/read intrinsics, and a bump
 allocator** — chosen stepwise so each added feature is exercised
 end-to-end against oracle-pinned or spec-pinned expected output
 (see `tests/e2e.rs` header for which expectations the O0 oracle
@@ -29,7 +30,9 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   generics), and `enum Name { .Ctor[(T, ...)], .Ctor { f: T, ... },
   .Unit }` (leading-dot variants: tuple payloads, struct payloads,
   and unit variants; no generic user enums).
-  Types `i64`, `Bool` (`bool` also accepted), `()`/unit (`Unit`
+  Types `i8`/`i16`/`i32`/`i64`/`u8`/`u16`/`u32`/`u64` (no
+  `i128`/`u128`/`isize`/`usize`), `Bool` (`bool` also accepted),
+  `()`/unit (`Unit`
   also accepted as a type name; `()` literal expression),
   `str` (spelled `str` or `String` — one type in this subset),
   `Array[T]` / `Array[T, N]` (indexed square spelling per GRAMMAR
@@ -46,12 +49,23 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   assignment to variables, struct fields (`p.x = e;`, `p.x += e;`)
   and array indices (`a[i] = e;`); `if`/`else` (statement,
   expression, `else if`); `while` with `break`/`continue`;
+  `for x in <Array|range> { ... }` with an immutable plain-identifier
+  loop variable (ranges require explicit bounds: `lo..hi` /
+  `lo..=hi`); `defer <expr>;` / `defer { ... }` (LIFO per block
+  frame on every structured exit — fallthrough, `break`,
+  `continue`, `return`, `fail`, `?` — capturing places, not
+  values; a trap exits 101 without running defers, a narrowed
+  divergence from SM-U1);
   `return [e];` (lightly type-checked when the value type is
   inferable); expression statements; bare blocks. `let` binds
   immutably by default: assigning to (or through) an immutable
   `let` is a compile error.
-- Expressions: i64 literals (decimal/`0x`/`0o`/`0b`, `_` between
-  digits, no suffixes; `-9223372036854775808` via unary minus),
+- Expressions: integer literals (decimal/`0x`/`0o`/`0b`, `_` between
+  digits, no suffixes, magnitude `<= u64::MAX`; magnitudes above
+  `i64::MAX` are valid only in `u64`-typed positions;
+  `-9223372036854775808` via unary minus), checked conversion
+  calls `i8(x)`/`u16(x)`/`u64(x)`/... (runtime range trap 101),
+  ranges `lo..hi`/`lo..=hi` (only as a `for` iterable),
   `true`/`false`, string literals and `b"..."` byte-string literals
   (both produce `str` values here; escapes `\n \r \t \\ \" \0
   \u{...}`; **no interpolation holes** — `{` in a string is a
@@ -62,7 +76,8 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   (`[1, 2, 3]`, homogeneous element types, `[]` allowed),
   field access (`p.x`), checked indexing/slicing (`a[i]`,
   `a[lo..hi]`, `a[lo..]`, `a[..hi]`, `a[..]`; `..=` rejected),
-  `+ - * / %` (signed, truncating), `== != < <= > >=`,
+  `+ - * / %` (checked per operand width, signed or unsigned,
+  truncating), `== != < <= > >=`,
   short-circuit `&&`/`||`, unary `-`/`!`, parentheses, blocks.
   Left-to-right evaluation throughout (matching the oracle).
   String operators: `str + str` concatenates (oracle semantics);
@@ -91,8 +106,9 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   **Exhaustiveness is checked statically and non-exhaustive
   matches are compile errors** (guarded arms never count toward
   coverage; `i64`/`str` scrutinees need a catch-all).
-- `print(e);` as a statement only: `i64` (decimal + `\n` via a
-  runtime itoa), `Bool` (`true`/`false` + `\n`, oracle Display),
+- `print(e);` as a statement only: any integer width (mathematical
+  decimal + `\n` via a runtime itoa; `u64` prints unsigned),
+  `Bool` (`true`/`false` + `\n`, oracle Display),
   or a `str` value (bytes + `\n`). Printing an `Array`/struct is
   a compile error.
 - Intrinsics (value expressions; these names are reserved and may
@@ -106,10 +122,14 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   | `write_file(path, data)` | `str, str` → `i64` | `openat(O_WRONLY|O_CREAT|O_TRUNC, 0644)` + write-all + close; returns bytes written; traps 101 on any IO error. |
 
 - Checked arithmetic and bounds (SPEC-0001 Numerics / BOOTSTRAP
-  BS-O3): overflow, `x / 0`, `x % 0`, `i64::MIN / -1`,
-  `-(i64::MIN)`, out-of-bounds index/slice (including negative
-  indices), non-scalar-boundary string slices, and IO failures
-  trap to exit code **101** at runtime; never wrap.
+  BS-O3): overflow at the operand width, `x / 0`, `x % 0`,
+  `MIN_w / -1`, `-(MIN_w)` (and any nonzero unsigned negation),
+  out-of-range conversion calls, out-of-bounds index/slice
+  (including negative indices), non-scalar-boundary string
+  slices, and IO failures trap to exit code **101** at runtime;
+  never wrap. Literal range failures in typed positions
+  (`let x: u8 = 256;`) and mixed-width operations are compile
+  errors; unconstrained literals default to `i64`.
 - Lexical: `//` and non-nested `/* */` comments, BOM strip,
   identifiers ≤ 255 bytes. `;` termination per GRAMMAR §4 (SV201):
   simple statements require `;`, a final expression before `}` is
@@ -117,12 +137,19 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
 - `fn main()` (no parameters) is the entry point; its return value
   becomes the process exit code (low 8 bits by OS convention).
   `main` may instead return `Result<i64/Bool/Unit, E>`: `Ok(v)`
-  exits with `v` (unit → 0), `Err(..)` exits 101 (narrowed: the
-  oracle discards main's value, so this is not oracle-pinned).
+  exits with `v` (unit → 0), `Err(..)` exits 1 (mirroring the
+  Python `src/codegen/compiler.py` main-`Result` mapping; the
+  oracle discards main's value, so the `Ok` payload exit is not
+  oracle-pinned).
 
 ## Runtime representation (narrowed — read this before relying on it)
 
-Every value occupies one 8-byte slot. Extended values are pointers
+Every value occupies one 8-byte slot. Integer widths are stored
+canonicalised in that slot — sign-extended (signed) or
+zero-extended (unsigned) from the width's top bit — so the slot
+ABI and the `Array`/struct/enum layouts below are
+width-independent; every producer (literal, operation, call,
+store, conversion) normalises. Extended values are pointers
 into a 256 KiB bump arena `mmap`ed at process entry
 (`PROT_READ|PROT_WRITE`, `MAP_PRIVATE|MAP_ANONYMOUS`), except
 string literals, which point into read-only data:
@@ -139,9 +166,12 @@ string literals, which point into read-only data:
 
 Assignment/passing of structs, enums, arrays and strings copies the
 pointer (**aliasing**, not deep value copy); mutation through one
-binding is visible through others. There is no move/drop/`defer`
+binding is visible through others. There is no move/drop
 discipline and no freeing: the arena only grows, so long-running
 programs that allocate in loops eventually trap 101 on exhaustion.
+`defer` bodies are inlined at structured exits (LIFO per block
+frame); a trap does not run pending defers (narrowed divergence
+from SM-U1, pinned in `tests/e2e.rs`).
 Emitted programs use only BOOT-tier syscalls (BOOTSTRAP §8.1):
 `mmap` (9) at entry, plus `write` (1), `read` (0), `openat` (257),
 `close` (3) and `exit` (60) as needed. The ELF layout is unchanged
@@ -155,14 +185,20 @@ listed above, e.g.: `use`/`pub`/modules, multiple files,
 `type` aliases, `const` declarations, comptime,
 generic user structs/enums/fns (`enum E<T>`, `Wrap<i64>`
 user types), traits/impls, closures,
-`for ... in`, `scope`/`spawn`/`select`/`chan`, `defer`, references
-(`&T`), tuples beyond `()`, integer widths other than `i64`,
-`char` literals, a distinct `Bytes` type, floats, bitwise/shift
+`scope`/`spawn`/`select`/`chan`, references
+(`&T`), tuples beyond `()`, integer widths `i128`/`u128` and
+`isize`/`usize`, `char` literals, a distinct `Bytes` type, floats,
+bitwise/shift
 operators, string ordering comparisons, string interpolation
 execution, method calls (`x.len()` — use `len(x)`), labelled
 arguments, `mut` parameters, destructuring `let` patterns,
 enum/`Result`/`Option` equality or ordering, nested `|`
 alternatives inside patterns, pattern modes (`&`/`move`/`inout`),
+`for` destructuring patterns, omitted range bounds (`lo..`/`..hi`
+as a `for` iterable — slices still allow them), ranges as values,
+`for` over `str`/`chars(...)`, `defer` bodies containing
+`return`/`break`/`continue`/`fail`/`?` out of the body, and
+trap-unwind `defer` execution,
 tuple patterns/expressions beyond `()`, redundant-arm analysis,
 and `From` conversions for `?` beyond identity.
 Type checking is minimal (subset validation plus the light
@@ -182,7 +218,7 @@ instead of typed.
 | Non-generic `fn` | Implemented (no `mut`/receiver params, no `comptime`) |
 | `struct` named fields | Implemented (no generics; aliasing records) |
 | `enum` leading-dot variants | Implemented narrowed (tuple/struct/unit payloads; no generic user enums; variant names unique at each use site; `Ok`/`Err`/`Some`/`None` reserved for builtins) |
-| Integer widths beyond `i64`; `char` | Rejected |
+| Integer widths beyond `i64`; `char` | Widths `i8`–`u64` implemented narrowed (checked ops trap 101, checked conversions, canonical 8-byte slots; literal range errors are compile errors); `i128`/`u128`/`isize`/`usize`/`char` rejected |
 | `Bool`, `Unit`, tuples beyond `()` | Bool/Unit implemented; tuples rejected |
 | `str` borrowed view / owned `String`/`Bytes` | One narrowed `str` type (header buffer) |
 | `&T`/`&mut T` references | Rejected |
@@ -190,16 +226,16 @@ instead of typed.
 | `let` patterns beyond plain identifiers | Rejected for `let` (plain idents only); richer patterns exist inside `match` only |
 | Assignment/compound, field/index assignment | Implemented |
 | `if`/`else`, `while`, `return`, `break`, `continue` | Implemented |
-| `for ... in`, `defer` | Rejected |
+| `for ... in`, `defer` | Implemented narrowed (`for` over arrays/ranges with explicit bounds, immutable loop var, `continue` steps; `defer` LIFO on structured exits only — traps do not unwind defers) |
 | `;` SV201/SV202/SV203 | SV201 implemented; empty-`;` forms rejected as parse errors |
 | Calls, field access, struct literals | Implemented |
 | Index/slice with checked bounds (trap 101) | Implemented (incl. str scalar-boundary check; `..=` rejected) |
 | List literals (u8 byte buffers) | Implemented for homogeneous slots; no distinct `Bytes` |
 | `match` (alternatives/guards/@/fail arms) | Implemented narrowed (`.Ctor`/literal/bind/`_`/`@`/struct patterns, arm-level `\|` only, `when` guards, `fail` arms; **static exhaustiveness required**, guarded arms do not count) |
 | Effects `!{...}` ⊆ declared | Parsed/validated, **not enforced** |
-| Checked numerics, literal range errors, default `i64` | Implemented (`i64` only) |
+| Checked numerics, literal range errors, default `i64` | Implemented per width (`i8`–`u64`; literal/mixed-width errors are compile errors, runtime overflow/div0 traps 101) |
 | Concurrency spellings rejected | Implemented (rejected as outside subset) |
-| Runtime: bump allocation, UTF-8 len/slice, file+stdout, exit 0/101 | Implemented narrowed (256 KiB arena, 64 KiB read cap; see above) |
+| Runtime: bump allocation, UTF-8 len/slice, file+stdout, exit 0/1/101 | Implemented narrowed (256 KiB arena, 64 KiB read cap; exit 1 is `main -> Result` `Err`, 101 is trap; see above) |
 
 ## Layout
 
@@ -212,7 +248,7 @@ instead of typed.
 | `src/codegen.rs` | naive stack-machine codegen over `[rbp-slot]` locals + arena intrinsics |
 | `src/lib.rs` | `compile_source(&str) -> Result<Vec<u8>, CompileError>` |
 | `src/main.rs` | CLI `s0seed [INPUT.nova\|-] [-o OUTPUT]` (exit 0/2) |
-| `examples/*.nova` | oracle fixtures (`hello`, `fib`) + `structs`/`arrays`/`strings` + `enum_match`/`option_match`/`result` (mirrors of first10 02/09/01) |
+| `examples/*.nova` | oracle fixtures (`hello`, `fib`) + `structs`/`arrays`/`strings` + `enum_match`/`option_match`/`result` (mirrors of first10 02/09/01) + `for_defer_widths` |
 | `tests/e2e.rs` | ELF-header, run-vs-oracle/expected, trap-101, file-IO, rejection tests |
 
 ## Build, test, run
@@ -227,15 +263,18 @@ cargo run -- examples/strings.nova -o /tmp/strings # hi hiab 2 true 105 h
 cargo run -- examples/enum_match.nova -o /tmp/enum_match # 12 75 (first10/02)
 cargo run -- examples/result.nova -o /tmp/result # 42 (first10/01)
 cargo run -- examples/option_match.nova -o /tmp/option_match # 42 -1 (first10/09)
+cargo run -- examples/for_defer_widths.nova -o /tmp/for_defer_widths # 10 200 55 2 1 3 999
 python3 ../../tools/elf_check.py --strict /tmp/fib
 ```
 
 Milestone status: `hello` and `fib` (oracle-pinned), the
 struct/array/string examples, the first10 enum/`Option`/`Result`
 programs (oracle-pinned via `examples/first10` 02/09/01 and their
-`.out` files), and the checked-arithmetic, bounds,
-bump-allocation and file-IO cases in `tests/e2e.rs` compile and
-run with matching stdout/exit codes. Differential testing over
+`.out` files), the integer-width/`for`/`defer` cases (pinned from
+SPEC-0001 Numerics, GRAMMAR §4 and SEMANTICS SM-R3/SM-R4; traps
+pin exit 101, `main` `Err` pins exit 1), and the
+checked-arithmetic, bounds, bump-allocation and file-IO cases in
+`tests/e2e.rs` compile and run with matching stdout/exit codes. Differential testing over
 the F0 corpus (BS-G1), effect enforcement, and any fixpoint
 statement (BS-G3/G4) remain future work; this crate is still
 **not** frozen F0 (see the checklist above).

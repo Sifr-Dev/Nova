@@ -12,6 +12,7 @@ Run from <Nova>/:
     python3 -m unittest discover -s src/mir/tests -v
     python3 -m unittest tests.test_mir -v      (shim, same tests)
 """
+import copy
 import sys
 import unittest
 from pathlib import Path
@@ -29,10 +30,14 @@ from mir import (  # noqa: E402
     cse,
     dead_code_eliminate,
     format_module,
+    inline_module,
     is_dce_removable,
+    is_licm_hoistable,
+    licm,
     lower_source,
     optimize_copy,
     optimize_module,
+    optimize_o1,
     run_function,
     run_module,
     simplify_phis,
@@ -41,7 +46,8 @@ from mir import (  # noqa: E402
 from mir.transforms import eval_binop, eval_unary  # noqa: E402,F401 (re-exported)
 
 __all__ = ["TestConstantFolding", "TestCopyPropPhi", "TestCSE", "TestDCE",
-           "TestEquivalence", "TestInterpreter", "TestPipeline"]
+           "TestEquivalence", "TestInterpreter", "TestPipeline",
+           "TestLICM", "TestInlining", "TestO1Pipeline"]
 
 
 def lower(src):
@@ -600,6 +606,499 @@ class TestPipeline(unittest.TestCase):
             d["total"],
             d["const_folds"] + d["copies_propagated"]
             + d["phis_simplified"] + d["cse_eliminated"] + d["dce_removed"])
+
+
+def _o1_copy(mod, level=1):
+    new = copy.deepcopy(mod)
+    stats = optimize_o1(new, level=level, verify=True)
+    return new, stats
+
+
+def _run_o1_both(src, entry="main", args=(), level=1):
+    """(o0, o1, o0 result, o1 result, stats) like run_both, full -O1."""
+    o0 = lower(src)
+    o1, stats = _o1_copy(o0, level)
+    runner = run_module if entry == "main" else run_function
+    return o0, o1, runner(o0, entry, args), runner(o1, entry, args), stats
+
+
+def _calls_to(fn, name=None):
+    return [i for i in of_type(fn, M.Call)
+            if name is None or i.callee == name]
+
+
+def _loop_shape(fn):
+    """(preheader id, loop block ids, header id) for a single-loop fn."""
+    from mir.transforms import _natural_loops_by_header
+
+    loops, _dom, _reach, preds = _natural_loops_by_header(fn)
+    assert len(loops) == 1, loops
+    header = next(iter(loops))
+    blocks = loops[header]
+    outside = {p for p in preds[header] if p not in blocks}
+    assert len(outside) == 1, outside
+    return outside.pop(), blocks, header
+
+
+def _block_containing(fn, instr):
+    for b in fn.blocks:
+        if any(i is instr for i in b.instrs):
+            return b
+    return None
+
+
+class TestLICM(unittest.TestCase):
+    def test_purity_predicate_pure_non_trapping_only(self):
+        cases = [
+            (M.Const(result="%1", value=1), True),
+            (M.Copy(result="%1", src="%0"), True),
+            (M.Phi(result="%1", inputs=[]), False),
+            (M.BinOp(result="%1", op="<", lhs="%0", rhs="%0"), True),
+            (M.BinOp(result="%1", op="==", lhs="%0", rhs="%0"), True),
+            (M.BinOp(result="%1", op="+", lhs="%0", rhs="%0"), True),
+            (M.BinOp(result="%1", op="+", lhs="%0", rhs="%0",
+                     checked=True), False),
+            (M.BinOp(result="%1", op="*", lhs="%0", rhs="%0",
+                     checked=True), False),
+            (M.BinOp(result="%1", op="/", lhs="%0", rhs="%0"), False),
+            (M.BinOp(result="%1", op="%", lhs="%0", rhs="%0"), False),
+            (M.Unary(result="%1", op="!"), True),
+            (M.Unary(result="%1", op="-"), False),
+            (M.IsErr(result="%1", src="%0"), True),
+            (M.UnwrapOk(result="%1", src="%0"), False),
+            (M.UnwrapErr(result="%1", src="%0"), False),
+            (M.Call(result="%1", callee="Ok", args=["%0"]), True),
+            (M.Call(result="%1", callee="f", args=[]), False),
+            (M.Effect(result="%1", name="print", atom="IoWrite",
+                      args=["%0"]), False),
+        ]
+        for instr, want in cases:
+            self.assertEqual(is_licm_hoistable(instr), want, instr)
+
+    def test_invariant_comparison_hoisted_to_preheader(self):
+        src = ("fn f(n: i64, x: i64) -> i64 !{} { let mut i: i64 = 0; "
+               "let mut s: i64 = 0; while (i < n) { if x < 100 { s = s + 1; } "
+               "i = i + 1; } s }")
+        mod = lower(src)
+        fn = fn_of(mod, "f")
+        pre_id, loop_blocks, _header = _loop_shape(fn)
+        (inv,) = [b for b in binops(fn, "<") if b.lhs == fn.params[1]]
+        self.assertIn(_block_containing(fn, inv).id, loop_blocks)
+
+        self.assertGreater(licm(fn), 0)
+        verify_module(mod)
+        self.assertEqual(_block_containing(fn, inv).id, pre_id)
+        self.assertEqual(run_function(mod, "f", (5, 3)).value, 5)
+        self.assertEqual(run_function(mod, "f", (0, 3)).value, 0)
+        self.assertEqual(run_function(mod, "f", (5, 300)).value, 0)
+
+    def test_invariant_chain_hoists_in_dependency_order(self):
+        src = ("fn f(n: i64, x: i64) -> i64 !{} { let mut i: i64 = 0; "
+               "let mut s: i64 = 0; while (i < n) "
+               "{ if !(x < 100) { s = s + 1; } i = i + 1; } s }")
+        mod = lower(src)
+        fn = fn_of(mod, "f")
+        pre_id, _blocks, _header = _loop_shape(fn)
+        self.assertGreater(licm(fn), 0)
+        verify_module(mod)
+        pre = fn.block_map[pre_id]
+        (inv,) = [b for b in binops(fn, "<") if b.lhs == fn.params[1]
+                  and _block_containing(fn, b) is pre]
+        (neg,) = [u for u in of_type(fn, M.Unary)
+                  if u.op == "!" and _block_containing(fn, u) is pre]
+        self.assertEqual(neg.operand, inv.result)
+        self.assertLess(pre.instrs.index(inv), pre.instrs.index(neg))
+        self.assertEqual(run_function(mod, "f", (4, 300)).value, 4)
+        self.assertEqual(run_function(mod, "f", (4, 3)).value, 0)
+
+    def test_trapping_invariant_never_hoisted(self):
+        src = ("fn f(n: i64, y: i64) -> i64 !{} { let mut i: i64 = 0; "
+               "let mut s: i64 = 0; while (i < n) { s = s + 10 / y; "
+               "i = i + 1; } s }")
+        mod = lower(src)
+        fn = fn_of(mod, "f")
+        pre_id, loop_blocks, _header = _loop_shape(fn)
+        licm(fn)  # may hoist the pure consts, never the division
+        verify_module(mod)
+        (div,) = binops(fn, "/")
+        self.assertIn(_block_containing(fn, div).id, loop_blocks)
+        self.assertNotEqual(_block_containing(fn, div).id, pre_id)
+        # Zero-trip: the un-hoisted division must not trap at all;
+        # entered with y == 0 it traps exactly as at -O0.
+        self.assertEqual(run_function(mod, "f", (0, 0)).value, 0)
+        r = run_function(mod, "f", (3, 0))
+        self.assertEqual((r.kind, r.trap), ("trap", "div-by-zero"))
+
+    def test_o1_pipeline_hoists_and_counts(self):
+        src = ("fn f(n: i64, x: i64) -> i64 !{} { let mut i: i64 = 0; "
+               "let mut s: i64 = 0; while (i < n) { if x < 100 { s = s + 1; } "
+               "i = i + 1; } s }")
+        _o0, o1, r0, r1, stats = _run_o1_both(src, "f", (7, 42))
+        self.assertEqual(r0, r1)
+        self.assertEqual(r1.value, 7)
+        self.assertGreater(stats.licm_hoisted, 0)
+        fn = fn_of(o1, "f")
+        pre_id, _blocks, _header = _loop_shape(fn)
+        (inv,) = [b for b in binops(fn, "<") if b.lhs == fn.params[1]]
+        self.assertEqual(_block_containing(fn, inv).id, pre_id)
+
+
+def _chain_module(n_binops):
+    """big(x) = x + x + ... (n_binops checked adds); main returns big(1).
+
+    Callee cost is exactly n_binops + 1 (return terminator).
+    """
+    instrs = []
+    prev = "%0"
+    for i in range(1, n_binops + 1):
+        instrs.append(M.BinOp(result=f"%{i}", op="+", lhs=prev, rhs="%0",
+                              checked=True))
+        prev = f"%{i}"
+    callee = M.Function(
+        name="big", param_names=["x"], params=["%0"], ret="i64",
+        effects=frozenset(),
+        blocks=[M.Block(id=0, instrs=instrs,
+                        terminator=M.Return(value=prev))], entry=0)
+    caller = M.Function(
+        name="main", param_names=[], params=[], ret="i64",
+        effects=frozenset(),
+        blocks=[M.Block(id=0, instrs=[
+            M.Const(result="%0", value=1),
+            M.Call(result="%1", callee="big", args=["%0"])],
+            terminator=M.Return(value="%1"))], entry=0)
+    return M.Module(name="t", functions=[callee, caller])
+
+
+class SpawnInstr:
+    """Stand-in for a spawn op (the IR subset has no spawn instr yet)."""
+
+    def __init__(self, result=None):
+        self.result = result
+
+
+class ScopeEnterInstr:
+    """Stand-in for a scope-enter op (barrier spelling check)."""
+
+    def __init__(self, result=None):
+        self.result = result
+
+
+class TestInlining(unittest.TestCase):
+    def test_small_helper_inlined(self):
+        src = ("fn add(a: i64, b: i64) -> i64 !{} { return a + b; } "
+               "fn main() !{IoWrite} { print(add(20, 22)); }")
+        _o0, o1, r0, r1, stats = _run_o1_both(src)
+        self.assertEqual(r0, r1)
+        self.assertEqual(r1.output, ("42",))
+        self.assertGreaterEqual(stats.inlined, 1)
+        self.assertEqual(_calls_to(fn_of(o1, "main"), "add"), [])
+
+    def test_multi_exit_helper_inlined(self):
+        src = ("fn classify(x: i64) -> i64 !{} "
+               "{ if x < 0 { return -1; } return x * 2; } "
+               "fn f(x: i64) -> i64 !{} { return classify(x) + 1; }")
+        for arg, want in ((-5, 0), (0, 1), (21, 43)):
+            _o0, o1, r0, r1, _st = _run_o1_both(src, "f", (arg,))
+            self.assertEqual(r0, r1, arg)
+            self.assertEqual(r1.value, want, arg)
+            self.assertEqual(_calls_to(fn_of(o1, "f"), "classify"), [],
+                             arg)
+
+    def test_loop_helper_inlined(self):
+        src = ("fn sum(n: i64) -> i64 !{} { let mut i: i64 = 0; "
+               "let mut s: i64 = 0; while (i < n) { s = s + i; i = i + 1; } "
+               "s } fn f(n: i64) -> i64 !{} { return sum(n) * 2; }")
+        _o0, o1, r0, r1, _st = _run_o1_both(src, "f", (10,))
+        self.assertEqual(r0, r1)
+        self.assertEqual(r1.value, 90)
+        self.assertEqual(_calls_to(fn_of(o1, "f"), "sum"), [])
+
+    def test_fail_edge_becomes_err_at_call_boundary(self):
+        # Direct return: call result is Err(7), NOT a fail of f.
+        src = ("fn g() -> Result<i64, i64> !{} { fail 7; } "
+               "fn f() -> Result<i64, i64> !{} { let r = g(); r }")
+        _o0, o1, r0, r1, _st = _run_o1_both(src, "f")
+        self.assertEqual(r0, r1)
+        self.assertEqual(r1.kind, "return")
+        self.assertEqual(r1.value, MirResult(False, 7))
+        self.assertEqual(_calls_to(fn_of(o1, "f"), "g"), [])
+        # With `?`: the Err becomes f's fail edge, as at -O0.
+        src2 = ("fn g() -> Result<i64, i64> !{} { fail 7; } "
+                "fn f() -> Result<i64, i64> !{} { let v = g()?; v + 1 }")
+        _o0, o1, r0, r1, _st = _run_o1_both(src2, "f")
+        self.assertEqual(r0, r1)
+        self.assertEqual((r1.kind, r1.value), ("fail", 7))
+        self.assertEqual(_calls_to(fn_of(o1, "f"), "g"), [])
+
+    def test_effectful_helper_preserves_print_order(self):
+        src = ("fn g(x: i64) -> i64 !{IoWrite} { print(x); return x + 1; } "
+               "fn main() !{IoWrite} { print(g(41)); }")
+        _o0, o1, r0, r1, _st = _run_o1_both(src)
+        self.assertEqual(r0, r1)
+        self.assertEqual(r1.output, ("41", "42"))
+        self.assertEqual(_calls_to(fn_of(o1, "main"), "g"), [])
+
+    def test_inline_boundary_25_and_75(self):
+        from mir.optimizer import function_cost
+
+        cases = [  # (binops, level, inlines?) cost = binops + 1
+            (24, 1, True),    # cost 25 == -O1 threshold: boundary inlines
+            (25, 1, False),   # cost 26 > 25
+            (25, 2, True),    # cost 26 <= 75 at -O2
+            (74, 2, True),    # cost 75 == -O2 threshold: boundary inlines
+            (75, 2, False),   # cost 76 > 75
+            (74, 1, False),   # cost 75 > 25 at -O1
+        ]
+        for n_binops, level, want in cases:
+            with self.subTest(cost=n_binops + 1, level=level):
+                mod = _chain_module(n_binops)
+                verify_module(mod)
+                self.assertEqual(
+                    function_cost(fn_of(mod, "big")), n_binops + 1)
+                want_value = run_module(mod).value
+                decisions = []
+                self.assertEqual(
+                    inline_module(mod, level=level,
+                                  decisions=decisions),
+                    1 if want else 0)
+                verify_module(mod)
+                self.assertEqual(
+                    len(_calls_to(fn_of(mod, "main"), "big")),
+                    0 if want else 1)
+                self.assertEqual(run_module(mod).value, want_value)
+                (decision,) = decisions
+                self.assertEqual(decision.should_inline, want)
+                self.assertEqual(decision.cost, n_binops + 1)
+                self.assertEqual(decision.effective_threshold,
+                                 (25 if level == 1 else 75)
+                                 * decision.loop_factor)
+
+    def test_recursive_callee_barrier(self):
+        src = ("fn fib(n: i64) -> i64 !{} { if n < 2 { return n; } "
+               "return fib(n - 1) + fib(n - 2); } "
+               "fn main() !{IoWrite} { print(fib(10)); }")
+        _o0, o1, r0, r1, stats = _run_o1_both(src)
+        self.assertEqual(r0, r1)
+        self.assertEqual(r1.output, ("55",))
+        self.assertEqual(stats.inlined, 0)
+        self.assertEqual(len(_calls_to(fn_of(o1, "main"), "fib")), 1)
+        self.assertEqual(len(_calls_to(fn_of(o1, "fib"), "fib")), 2)
+
+    def test_mutual_recursion_barrier(self):
+        src = ("fn a(n: i64) -> i64 !{} { if n <= 0 { return 0; } "
+               "return b(n - 1); } "
+               "fn b(n: i64) -> i64 !{} { if n <= 0 { return 1; } "
+               "return a(n - 1); } "
+               "fn main() !{IoWrite} { print(a(4)); }")
+        _o0, o1, r0, r1, stats = _run_o1_both(src)
+        self.assertEqual(r0, r1)
+        self.assertEqual(r1.output, ("0",))
+        self.assertEqual(stats.inlined, 0)
+        self.assertEqual(len(_calls_to(fn_of(o1, "main"), "a")), 1)
+
+    def test_spawn_and_scope_barriers(self):
+        for cls in (SpawnInstr, ScopeEnterInstr):
+            with self.subTest(barrier=cls.__name__):
+                callee = M.Function(
+                    name="s", param_names=["x"], params=["%0"], ret="i64",
+                    effects=frozenset(),
+                    blocks=[M.Block(id=0, instrs=[
+                        cls(result="%1"),
+                        M.Copy(result="%2", src="%0")],
+                        terminator=M.Return(value="%2"))], entry=0)
+                caller = M.Function(
+                    name="main", param_names=[], params=[], ret="i64",
+                    effects=frozenset(),
+                    blocks=[M.Block(id=0, instrs=[
+                        M.Const(result="%0", value=3),
+                        M.Call(result="%1", callee="s", args=["%0"])],
+                        terminator=M.Return(value="%1"))], entry=0)
+                mod = M.Module(name="t", functions=[callee, caller])
+                verify_module(mod)
+                decisions = []
+                self.assertEqual(
+                    inline_module(mod, level=1, decisions=decisions), 0)
+                self.assertEqual(len(_calls_to(caller, "s")), 1)
+                self.assertFalse(decisions[0].should_inline)
+                self.assertEqual(decisions[0].reason, "barrier")
+
+    def test_undeclared_effects_barrier(self):
+        # g prints (IoWrite) but f declares !{}: inlining would put an
+        # IoWrite effect into f and fail verification, so it is barred.
+        src = ("fn g() -> i64 !{IoWrite} { print(9); return 5; } "
+               "fn f() -> i64 !{} { return g(); }")
+        _o0, o1, r0, r1, stats = _run_o1_both(src, "f")
+        self.assertEqual(r0, r1)
+        self.assertEqual((r1.value, r1.output), (5, ("9",)))
+        self.assertEqual(stats.inlined, 0)
+        self.assertEqual(len(_calls_to(fn_of(o1, "f"), "g")), 1)
+
+    def test_caller_budget_bounds_inlining(self):
+        # 17 calls to a cost-25 callee: -O1 caller budget is 400, so
+        # exactly 16 fit (16*25 == 400); the 17th stays a call.
+        mod = _chain_module(24)
+        caller_instrs = [M.Const(result="%0", value=1)]
+        ssa = 1
+        acc = None
+        for _ in range(17):
+            caller_instrs.append(
+                M.Call(result=f"%{ssa}", callee="big", args=["%0"]))
+            callr, ssa = f"%{ssa}", ssa + 1
+            if acc is None:
+                acc = callr
+            else:
+                caller_instrs.append(
+                    M.BinOp(result=f"%{ssa}", op="+", lhs=acc, rhs=callr,
+                            checked=True))
+                acc, ssa = f"%{ssa}", ssa + 1
+        caller = fn_of(mod, "main")
+        caller.blocks[0].instrs = caller_instrs
+        caller.blocks[0].terminator = M.Return(value=acc)
+        verify_module(mod)
+        want = run_module(mod)
+        self.assertEqual(inline_module(mod, level=1), 16)
+        verify_module(mod)
+        self.assertEqual(len(_calls_to(caller, "big")), 1)
+        self.assertEqual(run_module(mod), want)
+
+    def test_depth_cap_bounds_nested_inlining(self):
+        # f1 -> f2 -> ... -> f6 (leaf).  -O1 depth cap 3: f1 expands
+        # f2/f3/f4 (depths 1-3) and stops at the f5 call.
+        parts = [f"fn f{i}(x: i64) -> i64 !{{}} "
+                 f"{{ return f{i + 1}(x) + 1; }}" for i in range(1, 6)]
+        parts.append("fn f6(x: i64) -> i64 !{} { return x + 1; }")
+        src = " ".join(parts)
+        _o0, o1, r0, r1, _st = _run_o1_both(src, "f1", (10,))
+        self.assertEqual(r0, r1)
+        self.assertEqual(r1.value, 16)
+        self.assertEqual([c.callee for c in _calls_to(fn_of(o1, "f1"))],
+                         ["f5"])
+
+    def test_loop_factor_doubles_threshold(self):
+        # big26 costs 26 (25 adds + return): refused outside a loop at
+        # -O1 (25), inlined inside one (effective threshold 2*25=50).
+        expr = " + ".join(["x"] * 26)
+        src = (f"fn big26(x: i64) -> i64 !{{}} {{ return {expr}; }} "
+               "fn f(n: i64, x: i64) -> i64 !{} { let mut i: i64 = 0; "
+               "let mut s: i64 = 0; while (i < n) { s = s + big26(x); "
+               "i = i + 1; } s }")
+        mod = lower(src)
+        from mir.optimizer import function_cost
+        self.assertEqual(function_cost(fn_of(mod, "big26")), 26)
+        decisions = []
+        self.assertEqual(inline_module(mod, level=1,
+                                       decisions=decisions), 1)
+        verify_module(mod)
+        (decision,) = [d for d in decisions if d.callee == "big26"]
+        self.assertEqual((decision.loop_factor,
+                          decision.effective_threshold,
+                          decision.should_inline), (2, 50, True))
+        self.assertEqual(run_function(mod, "f", (3, 2)).value, 3 * 52)
+
+
+class TestO1Pipeline(unittest.TestCase):
+    def assert_o1_equiv(self, src, entry="main", args=(), level=1):
+        _o0, _o1, r0, r1, stats = _run_o1_both(src, entry, args, level)
+        self.assertEqual(r0, r1, src)
+        return r1, stats
+
+    def test_o1_equals_o0_battery(self):
+        cases = [
+            ("fn fib(n: i64) -> i64 !{} { if n < 2 { return n; } "
+             "return fib(n - 1) + fib(n - 2); } "
+             "fn main() !{IoWrite} { print(fib(12)); }", "main", ()),
+            ("fn f() -> i64 !{} { let mut i: i64 = 0; let mut s: i64 = 0; "
+             "while i < 10 { s = s + i; i = i + 1; } s }", "f", ()),
+            ("fn main() !{IoWrite} { print(7); print(1 / 0); }",
+             "main", ()),
+            ("fn main() !{IoWrite} { print(7); "
+             "print(9223372036854775807 + 1); }", "main", ()),
+            ("fn f(n: i64, y: i64) -> i64 !{} { let mut i: i64 = 0; "
+             "let mut s: i64 = 0; while (i < n) { s = s + 10 / y; "
+             "i = i + 1; } s }", "f", (0, 0)),
+            ("fn f(n: i64, y: i64) -> i64 !{} { let mut i: i64 = 0; "
+             "let mut s: i64 = 0; while (i < n) { s = s + 10 / y; "
+             "i = i + 1; } s }", "f", (3, 0)),
+            ("fn g() -> Result<i64, i64> !{} { Ok(41 + 1) } "
+             "fn f() -> Result<i64, i64> !{} { let v = g()?; v + 1 }",
+             "f", ()),
+            ("fn main() !{IoWrite} { print(false && (1 / 0 == 0)); "
+             "print(true || (1 / 0 == 0)); }", "main", ()),
+            ("fn h(x: i64) -> i64 !{IoWrite} { print(x); return x * 3; } "
+             "fn main() !{IoWrite} { print(h(2) + h(3)); }", "main", ()),
+        ]
+        for src, entry, args in cases:
+            with self.subTest(src=src, entry=entry, args=args):
+                self.assert_o1_equiv(src, entry, args)
+
+    def test_level_zero_noop_and_invalid_level(self):
+        mod = lower("fn f() -> i64 !{} { return (1 + 2) * 3; }")
+        before = format_module(mod)
+        stats = optimize_o1(mod, level=0)
+        self.assertEqual(stats.total, 0)
+        self.assertEqual(format_module(mod), before)
+        with self.assertRaises(ValueError):
+            optimize_o1(mod, level=3)
+
+    def test_pipeline_flag_matches_optimize_o1(self):
+        src = ("fn add(a: i64, b: i64) -> i64 !{} { return a + b; } "
+               "fn main() !{IoWrite} { print(add(1, 2)); }")
+        mod = lower(src)
+        via_flag = copy.deepcopy(mod)
+        stats_flag = optimize_module(via_flag, level=1, pipeline=True,
+                                     verify=True)
+        via_entry = copy.deepcopy(mod)
+        stats_entry = optimize_o1(via_entry, level=1, verify=True)
+        self.assertEqual(format_module(via_flag), format_module(via_entry))
+        self.assertEqual(stats_flag.to_dict(), stats_entry.to_dict())
+        self.assertGreater(stats_entry.inlined, 0)
+
+    def test_optimize_copy_pipeline_keeps_o0(self):
+        mod = lower("fn f(x: i64) -> i64 !{} { return (x + 0) * 1; }")
+        before = format_module(mod)
+        opt = optimize_copy(mod, level=1, pipeline=True, verify=True)
+        self.assertEqual(format_module(mod), before)
+        self.assertNotEqual(format_module(opt), before)
+
+    def test_stats_include_licm_and_inlined(self):
+        src = ("fn add(a: i64, b: i64) -> i64 !{} { return a + b; } "
+               "fn f(n: i64, x: i64) -> i64 !{} { let mut i: i64 = 0; "
+               "let mut s: i64 = 0; while (i < n) { if x < 100 "
+               "{ s = add(s, 1); } i = i + 1; } s }")
+        r1, stats = self.assert_o1_equiv(src, "f", (6, 5))
+        self.assertEqual(r1.value, 6)
+        d = stats.to_dict()
+        self.assertGreater(d["licm_hoisted"], 0)
+        self.assertGreaterEqual(d["inlined"], 1)
+        self.assertEqual(
+            d["total"],
+            d["const_folds"] + d["copies_propagated"]
+            + d["phis_simplified"] + d["cse_eliminated"]
+            + d["dce_removed"] + d["licm_hoisted"] + d["inlined"])
+
+    def test_o1_idempotent_on_simple_program(self):
+        src = ("fn add(a: i64, b: i64) -> i64 !{} { return a + b; } "
+               "fn f(n: i64, x: i64) -> i64 !{} { let mut i: i64 = 0; "
+               "let mut s: i64 = 0; while (i < n) { if x < 100 "
+               "{ s = add(s, 1); } i = i + 1; } s }")
+        mod = lower(src)
+        optimize_o1(mod, level=1, verify=True)
+        dump = format_module(mod)
+        again = optimize_o1(mod, level=1, verify=True)
+        self.assertEqual(again.total, 0)
+        self.assertEqual(format_module(mod), dump)
+
+    def test_level2_pipeline_uses_75_threshold(self):
+        mod = _chain_module(25)  # cost 26: refused at -O1, in at -O2
+        verify_module(mod)
+        want = run_module(mod)
+        o1, stats_o1 = _o1_copy(mod, level=1)
+        self.assertEqual(stats_o1.inlined, 0)
+        self.assertEqual(run_module(o1), want)
+        o2, stats_o2 = _o1_copy(mod, level=2)
+        self.assertGreaterEqual(stats_o2.inlined, 1)
+        self.assertEqual(run_module(o2), want)
+        self.assertEqual(_calls_to(fn_of(o2, "main"), "big"), [])
 
 
 if __name__ == "__main__":

@@ -266,7 +266,7 @@ MISSING_FEATURE_CASES = [
     # oracle outcome (b"", 101).
     ("bool_arithmetic", "fn main() { print(true + 1); }",
      "Bool arithmetic operands (statically rejected)",
-     ["arithmetic requires i64 operands"], None),
+     ["arithmetic requires integer operands"], None),
     ("print_unit_value", "fn f() { } fn main() { print(f()); }",
      "print of unit", ["unit type"], None),
     ("defer", "fn main() { defer print(1); print(2); }",
@@ -404,6 +404,10 @@ class TestS0Differential(unittest.TestCase):
         "enum_match.nova": (b"12\n75\n", 0),
         "option_match.nova": (b"42\n-1\n", 0),
         "result.nova": (b"42\n", 0),
+        # Oracle parser cannot yet express `..=` ranges / u32(i)
+        # conversions / bare Array[u8]; s0seed output pinned from its
+        # own e2e expectations (verified: 10/200/55/2/1/3/999).
+        "for_defer_widths.nova": (b"10\n200\n55\n2\n1\n3\n999\n", 0),
     }
 
     def test_examples_present_and_match_oracle(self):

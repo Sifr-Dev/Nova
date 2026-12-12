@@ -26,9 +26,14 @@
 //!
 //! Deliberate divergences from the Python general path, all toward
 //! the O0 oracle / BOOTSTRAP semantics:
-//! * checked `i64` arithmetic: overflow, division/modulo by zero and
-//!   `i64::MIN / -1` jump to a trap stub exiting with code 101
-//!   (never wrap; cf. SPEC-0001 Numerics, BOOTSTRAP BS-O3).
+//! * checked per-width arithmetic (`i8`–`u64`, canonical 8-byte
+//!   slots): overflow at the operand width, division/modulo by
+//!   zero and `MIN_w / -1` jump to a trap stub exiting with code
+//!   101 (never wrap; cf. SPEC-0001 Numerics, BOOTSTRAP BS-O3).
+//!   `defer` bodies are inlined LIFO at structured exits only;
+//!   a trap exits 101 without running pending defers (narrowed
+//!   divergence from SM-U1). `main -> Result<..>` maps `Err` to
+//!   exit 1 (Python codegen parity), not the trap stub.
 //! * `print` of a `Bool`-typed expression prints `true`/`false`
 //!   (oracle Display), not `1`/`0`. `Bool` literals go through the
 //!   same runtime branch. `print` of a `str` value writes its bytes
@@ -139,19 +144,116 @@ fn int_bounds(ty: &TyKind) -> Option<(i128, i128)> {
     }
 }
 
-fn is_integer_literal(expr: &Expr) -> bool {
-    matches!(expr, Expr::Int(_) | Expr::UInt(_))
+/// Mathematical value of an integer literal expression, if it is
+/// one (`-lit`/`-(lit)` count, however written; parser folds most
+/// `-lit` forms to `Expr::Int` already). `u64` magnitudes up to
+/// `u64::MAX` fit `i128` exactly.
+fn literal_int_value(expr: &Expr) -> Option<i128> {
+    match expr {
+        Expr::Int(v) => Some(*v as i128),
+        Expr::UInt(v) => Some(*v as i128),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => literal_int_value(inner).map(|v| -v),
+        _ => None,
+    }
 }
 
-fn literal_fits(expr: &Expr, ty: &TyKind) -> bool {
-    let Some((min, max)) = int_bounds(ty) else {
-        return false;
-    };
+fn literal_fits_value(value: i128, ty: &TyKind) -> bool {
+    match int_bounds(ty) {
+        Some((min, max)) => value >= min && value <= max,
+        None => false,
+    }
+}
+
+/// Compile-time value of a constant integer expression built
+/// only from literals (`0 - 1`, `200 - 100`, ...). Such
+/// expressions adapt like literals in annotated positions and
+/// as binary operands. `None` on any non-literal subexpression,
+/// division by zero, or `i128` overflow.
+fn const_int_value(expr: &Expr) -> Option<i128> {
+    if let Some(v) = literal_int_value(expr) {
+        return Some(v);
+    }
     match expr {
-        Expr::Int(v) => (*v as i128) >= min && (*v as i128) <= max,
-        Expr::UInt(v) => (*v as i128) >= min && (*v as i128) <= max,
+        Expr::Binary { op, left, right } => {
+            let a = const_int_value(left)?;
+            let b = const_int_value(right)?;
+            match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => {
+                    if b == 0 {
+                        None
+                    } else {
+                        a.checked_div(b)
+                    }
+                }
+                BinOp::Mod => {
+                    if b == 0 {
+                        None
+                    } else {
+                        a.checked_rem(b)
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether the expression is a `u64`-only magnitude literal (a bare
+/// literal in `(i64::MAX, u64::MAX]`, possibly negated). Such
+/// literals are valid only in `u64` positions.
+fn is_u64_magnitude_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::UInt(_) => true,
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+        } => is_u64_magnitude_literal(inner),
         _ => false,
     }
+}
+
+/// Checked integer-conversion target for a width name used as a
+/// call (`u8(x)`, `i32(x)`, ...; GRAMMAR SS2.3).
+fn conversion_target(name: &str) -> Option<TyKind> {
+    Some(match name {
+        "i8" => TyKind::Int {
+            signed: true,
+            width: 8,
+        },
+        "i16" => TyKind::Int {
+            signed: true,
+            width: 16,
+        },
+        "i32" => TyKind::Int {
+            signed: true,
+            width: 32,
+        },
+        "i64" => TyKind::I64,
+        "u8" => TyKind::Int {
+            signed: false,
+            width: 8,
+        },
+        "u16" => TyKind::Int {
+            signed: false,
+            width: 16,
+        },
+        "u32" => TyKind::Int {
+            signed: false,
+            width: 32,
+        },
+        "u64" => TyKind::Int {
+            signed: false,
+            width: 64,
+        },
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,10 +308,10 @@ fn resolve_ty(
 ) -> Result<TyKind> {
     match ty {
         Ty::I64 => Ok(TyKind::I64),
-        Ty::Int { signed, width } => Err(codegen_error(format!(
-            "outside the S0 subset: {what} has type `{}{width}` (integer widths other than `i64` are not supported in the S0 subset)",
-            if *signed { "i" } else { "u" }
-        ))),
+        Ty::Int { signed, width } => Ok(TyKind::Int {
+            signed: *signed,
+            width: *width,
+        }),
         Ty::Bool => Ok(TyKind::Bool),
         Ty::Unit => Ok(TyKind::Unit),
         Ty::Str => Ok(TyKind::Str),
@@ -245,7 +347,7 @@ fn resolve_ty(
                 )))
             } else {
                 Err(codegen_error(format!(
-                    "outside the S0 subset: {what} has type `{name}` (only i64/Bool/()/str/Array[...]/declared structs/enums/Result<..>/Option<..> supported)"
+                    "outside the S0 subset: {what} has type `{name}` (only i8/i16/i32/i64/u8/u16/u32/u64/Bool/()/str/Array[...]/declared structs/enums/Result<..>/Option<..> supported)"
                 )))
             }
         }
@@ -428,6 +530,28 @@ struct VarInfo {
     mutable: bool,
 }
 
+/// A registered `defer`: body plus the name->place snapshot taken
+/// at registration (captures are slot identities, so later
+/// mutations through the same slot are observed — SM-R4).
+/// `slot_base` is the `next_slot` cursor reserved for the body's
+/// own lets at registration; every emission of the body restarts
+/// allocation there (emissions are on mutually exclusive paths).
+#[derive(Debug, Clone)]
+struct DeferEntry {
+    body: DeferBody,
+    vars: Vec<(String, VarInfo)>,
+    slot_base: i32,
+}
+
+#[derive(Debug, Clone)]
+struct LoopInfo {
+    break_label: String,
+    continue_label: String,
+    /// `defer_frames.len()` before the loop body block pushed its
+    /// frame: break/continue unwind frames at indices `>=` this.
+    defer_base: usize,
+}
+
 struct FnCtx {
     name: String,
     vars: Vec<(String, VarInfo)>,
@@ -435,7 +559,12 @@ struct FnCtx {
     scratch_end: i32,
     ret_label: String,
     ret_ty: TyKind,
-    loops: Vec<(String, String)>, // (break, continue)
+    /// Hidden slot sealing a fn-boundary exit value (`return` /
+    /// `fail` / `?`-Err) across defer execution at that exit.
+    ret_slot: i32,
+    loops: Vec<LoopInfo>,
+    /// Per-block-frame defer stacks, innermost last (SM-R4).
+    defer_frames: Vec<Vec<DeferEntry>>,
 }
 
 fn lookup<'a>(ctx: &'a FnCtx, name: &str) -> Result<&'a VarInfo> {
@@ -463,8 +592,155 @@ fn place_root(place: &Expr) -> Option<String> {
     }
 }
 
+/// A `defer` body must not exit the enclosing activation
+/// (SC-P5): no `return` anywhere inside it, no
+/// `break`/`continue` targeting a loop outside the body, and no
+/// `fail`/`?` escaping it. Loops wholly inside the body are fine.
+fn validate_defer_body(body: &DeferBody) -> Result<()> {
+    match body {
+        DeferBody::Expr(e) => validate_defer_expr(e, 0),
+        DeferBody::Block(b) => validate_defer_block(b, 0),
+    }
+}
+
+fn validate_defer_block(block: &Block, loop_depth: usize) -> Result<()> {
+    for stmt in &block.stmts {
+        validate_defer_stmt(stmt, loop_depth)?;
+    }
+    if let Some(tail) = &block.tail {
+        validate_defer_expr(tail, loop_depth)?;
+    }
+    Ok(())
+}
+
+fn validate_defer_stmt(stmt: &Stmt, loop_depth: usize) -> Result<()> {
+    match stmt {
+        Stmt::Let { value, .. } => validate_defer_expr(value, loop_depth),
+        Stmt::Assign { place, value, .. } => {
+            validate_defer_expr(place, loop_depth)?;
+            validate_defer_expr(value, loop_depth)
+        }
+        Stmt::Return(_) => Err(codegen_error(
+            "`return` inside a `defer` body is not supported in the S0 subset (a defer body cannot exit the enclosing fn)",
+        )),
+        Stmt::While { cond, body } => {
+            validate_defer_expr(cond, loop_depth)?;
+            validate_defer_block(body, loop_depth + 1)
+        }
+        Stmt::For { iterable, body, .. } => {
+            validate_defer_expr(iterable, loop_depth)?;
+            validate_defer_block(body, loop_depth + 1)
+        }
+        Stmt::Defer(inner) => validate_defer_body(inner),
+        Stmt::Break | Stmt::Continue => {
+            if loop_depth == 0 {
+                Err(codegen_error(
+                    "`break`/`continue` inside a `defer` body targeting a loop outside the body is not supported in the S0 subset",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        Stmt::ExprStmt(e) => validate_defer_expr(e, loop_depth),
+    }
+}
+
+fn validate_defer_expr(expr: &Expr, loop_depth: usize) -> Result<()> {
+    match expr {
+        Expr::Fail(_) => Err(codegen_error(
+            "`fail` inside a `defer` body is not supported in the S0 subset (a defer body cannot exit the enclosing fn)",
+        )),
+        Expr::Try(_) => Err(codegen_error(
+            "`?` inside a `defer` body is not supported in the S0 subset (a defer body cannot propagate out of the enclosing fn)",
+        )),
+        Expr::Block(b) => validate_defer_block(b, loop_depth),
+        Expr::If { cond, then, els } => {
+            validate_defer_expr(cond, loop_depth)?;
+            validate_defer_block(then, loop_depth)?;
+            match els {
+                Some(Else::Block(b)) => validate_defer_block(b, loop_depth),
+                Some(Else::If(e)) => validate_defer_expr(e, loop_depth),
+                None => Ok(()),
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            validate_defer_expr(left, loop_depth)?;
+            validate_defer_expr(right, loop_depth)
+        }
+        Expr::Unary { expr, .. } => validate_defer_expr(expr, loop_depth),
+        Expr::Call { args, .. } => {
+            for a in args {
+                validate_defer_expr(a, loop_depth)?;
+            }
+            Ok(())
+        }
+        Expr::Field { base, .. } => validate_defer_expr(base, loop_depth),
+        Expr::Index { base, index } => {
+            validate_defer_expr(base, loop_depth)?;
+            validate_defer_expr(index, loop_depth)
+        }
+        Expr::Slice { base, lo, hi } => {
+            validate_defer_expr(base, loop_depth)?;
+            if let Some(e) = lo {
+                validate_defer_expr(e, loop_depth)?;
+            }
+            if let Some(e) = hi {
+                validate_defer_expr(e, loop_depth)?;
+            }
+            Ok(())
+        }
+        Expr::ArrayLit(elems) => {
+            for e in elems {
+                validate_defer_expr(e, loop_depth)?;
+            }
+            Ok(())
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, e) in fields {
+                validate_defer_expr(e, loop_depth)?;
+            }
+            Ok(())
+        }
+        Expr::Ctor { args, .. } => {
+            match args {
+                CtorArgs::Unit => Ok(()),
+                CtorArgs::Tuple(a) => {
+                    for e in a {
+                        validate_defer_expr(e, loop_depth)?;
+                    }
+                    Ok(())
+                }
+                CtorArgs::Struct(fields) => {
+                    for (_, e) in fields {
+                        validate_defer_expr(e, loop_depth)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Expr::Match { scrutinee, arms } => {
+            validate_defer_expr(scrutinee, loop_depth)?;
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    validate_defer_expr(g, loop_depth)?;
+                }
+                validate_defer_expr(&arm.result, loop_depth)?;
+            }
+            Ok(())
+        }
+        Expr::Range { lo, hi, .. } => {
+            validate_defer_expr(lo, loop_depth)?;
+            validate_defer_expr(hi, loop_depth)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn count_lets_block(block: &Block) -> usize {
-    let mut n: usize = block.stmts.iter().map(count_lets_stmt).sum();
+    // +1: upper bound for this block's `defer` tail-seal slot
+    // (`gen_block` allocates it only when the block registered
+    // defers and its tail value must survive them).
+    let mut n: usize = block.stmts.iter().map(count_lets_stmt).sum::<usize>() + 1;
     if let Some(tail) = &block.tail {
         n += count_lets_expr(tail);
     }
@@ -672,7 +948,7 @@ fn validate_program(prog: &Program) -> Result<()> {
             );
         if f.name == "main" && !main_ok {
             return Err(codegen_error(
-                "fn main() return type must be i64/Bool/Unit or Result<i64/Bool/Unit, E> in the S0 subset (its Ok value becomes the exit code; Err exits 101)",
+                "fn main() return type must be i64/Bool/Unit or Result<i64/Bool/Unit, E> in the S0 subset (its Ok value becomes the exit code; Err exits 1)",
             ));
         }
         for atom in &f.effects {
@@ -937,9 +1213,9 @@ impl<'a> Compiler<'a> {
             Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) | Pattern::Str(_)
             | Pattern::Unit => {
                 match pat {
-                    Pattern::Int(_) if *ty != TyKind::I64 => {
+                    Pattern::Int(v) if *ty != TyKind::I64 && !literal_fits_value(*v as i128, ty) => {
                         return Err(codegen_error(format!(
-                            "integer pattern against non-i64 type `{}` in match",
+                            "integer pattern `{v}` against type `{}` (not an integer type, or out of its range) in match",
                             vty_name(ty)
                         )))
                     }
@@ -1291,12 +1567,44 @@ impl<'a> Compiler<'a> {
     /// type component (`Ok(..)`'s `E`, `Err(..)`'s `T`, `None`'s
     /// payload) match any expected type in that component, and
     /// never-typed expressions (`fail`, all-fail matches) match.
+    fn structural_array_lit_compatible(elems: &[Expr], expected_elem: &TyKind) -> bool {
+        elems.iter().all(|e| {
+            if let Some(v) = const_int_value(e) {
+                return literal_fits_value(v, expected_elem);
+            }
+            match (e, expected_elem) {
+                (Expr::ArrayLit(inner), TyKind::Array(inner_ty)) => {
+                    Self::structural_array_lit_compatible(inner, inner_ty)
+                }
+                _ => false,
+            }
+        })
+    }
+
     fn type_compatible(&self, inferred: &TyKind, expected: &TyKind, expr: &Expr) -> bool {
         if inferred == expected {
             return true;
         }
         if self.expr_is_never(expr) {
             return true;
+        }
+        // Integer literals adapt to an expected integer type iff
+        // they fit it (compile-time range check; see also
+        // `check_int_value` at the sites that do not reach here
+        // because `infer` fails on `u64` magnitudes).
+        if let Some(v) = const_int_value(expr) {
+            return literal_fits_value(v, expected);
+        }
+        if let Expr::ArrayLit(elems) = expr {
+            if let TyKind::Array(expected_elem) = expected {
+                if Self::structural_array_lit_compatible(elems, expected_elem) {
+                    return true;
+                }
+                // Non-literal elements already agreed with the
+                // inferred element type; compatibility then holds
+                // iff every element is a fitting literal (handled
+                // above) — fall through to `false`.
+            }
         }
         let (kind, arg): (Option<&str>, Option<&Expr>) = match expr {
             Expr::Ctor { name, args } => match args {
@@ -1359,6 +1667,290 @@ impl<'a> Compiler<'a> {
         self.asm.mov_r64_r64(RAX, R10);
     }
 
+    /// Canonicalise `reg` to integer width `ty` in place:
+    /// sign-extend (signed) via `shl`/`sar`, zero-extend
+    /// (unsigned) via a mask load into R10. No-op for width 64
+    /// and non-integer types. Clobbers R10 (unsigned < 64 only).
+    fn gen_normalize_int(&mut self, reg: u8, ty: &TyKind) {
+        let Some((signed, width)) = int_parts(ty) else {
+            return;
+        };
+        if width >= 64 {
+            return;
+        }
+        if signed {
+            let s = 64 - width;
+            self.asm.shl_r64_imm(reg, s);
+            self.asm.sar_r64_imm(reg, s);
+        } else {
+            let mask = ((1u64 << width) - 1) as i64;
+            self.asm.mov_r64_imm(R10, mask);
+            self.asm.and_r64_r64(reg, R10);
+        }
+    }
+
+    /// Trap 101 if `reg` (holding a same-width arithmetic result
+    /// in 64-bit form) lies outside `ty`'s range. Width-64 types
+    /// are checked by the arithmetic itself (`jo` / carry /
+    /// pre-checks in `gen_alu`). Clobbers R10 for unsigned < 64.
+    fn gen_range_check_int(&mut self, reg: u8, ty: &TyKind) {
+        let Some((signed, width)) = int_parts(ty) else {
+            return;
+        };
+        if width >= 64 {
+            return;
+        }
+        let (min, max) = int_bounds(ty).unwrap();
+        if signed {
+            self.asm.cmp_r64_imm(reg, min as i64);
+            self.asm.jcc(CC_L, TRAP_LABEL);
+            self.asm.cmp_r64_imm(reg, max as i64);
+            self.asm.jcc(CC_G, TRAP_LABEL);
+        } else {
+            self.asm.mov_r64_imm(R10, max as u64 as i64);
+            self.asm.cmp_r64_r64(reg, R10);
+            self.asm.jcc(CC_A, TRAP_LABEL);
+        }
+    }
+
+    /// Checked conversion test: trap 101 unless the mathematical
+    /// value in `reg` (canonical for `src`) fits `dst`. Caller
+    /// normalises to `dst` afterwards. Clobbers R10.
+    fn gen_check_conversion(&mut self, reg: u8, src: &TyKind, dst: &TyKind) {
+        let Some((d_signed, d_w)) = int_parts(dst) else {
+            return;
+        };
+        let (s_signed, s_w) = int_parts(src).unwrap_or((true, 64));
+        let (_, d_max) = int_bounds(dst).unwrap();
+        if d_signed && d_w == 64 {
+            if !s_signed && s_w == 64 {
+                self.asm.mov_r64_imm(R10, i64::MAX);
+                self.asm.cmp_r64_r64(reg, R10);
+                self.asm.jcc(CC_A, TRAP_LABEL);
+            }
+        } else if d_signed {
+            let (d_min, _) = int_bounds(dst).unwrap();
+            if s_signed {
+                self.asm.cmp_r64_imm(reg, d_min as i64);
+                self.asm.jcc(CC_L, TRAP_LABEL);
+                self.asm.cmp_r64_imm(reg, d_max as i64);
+                self.asm.jcc(CC_G, TRAP_LABEL);
+            } else {
+                self.asm.mov_r64_imm(R10, d_max as u64 as i64);
+                self.asm.cmp_r64_r64(reg, R10);
+                self.asm.jcc(CC_A, TRAP_LABEL);
+            }
+        } else if d_w == 64 {
+            if s_signed {
+                self.asm.cmp_r64_imm(reg, 0);
+                self.asm.jcc(CC_L, TRAP_LABEL);
+            }
+        } else {
+            if s_signed {
+                self.asm.cmp_r64_imm(reg, 0);
+                self.asm.jcc(CC_L, TRAP_LABEL);
+            }
+            self.asm.mov_r64_imm(R10, d_max as u64 as i64);
+            self.asm.cmp_r64_r64(reg, R10);
+            self.asm.jcc(CC_A, TRAP_LABEL);
+        }
+    }
+
+    /// Compile-time check of a value flowing into an integer
+    /// position of type `expected` (`what` names the position):
+    /// literals must fit (compile error, not a runtime trap);
+    /// inferable values must have exactly that integer type.
+    /// Non-integer positions keep the seed's permissive light
+    /// typing (no check). Never-typed expressions (`fail`, ...)
+    /// are exempt.
+    fn check_int_value(
+        &self,
+        ctx: &FnCtx,
+        expected: &TyKind,
+        expr: &Expr,
+        what: &str,
+    ) -> Result<()> {
+        if int_parts(expected).is_none() || self.expr_is_never(expr) {
+            return Ok(());
+        }
+        if let Some(v) = const_int_value(expr) {
+            if literal_fits_value(v, expected) {
+                return Ok(());
+            }
+            let (min, max) = int_bounds(expected).unwrap();
+            return Err(codegen_error(format!(
+                "integer literal `{v}` is out of range for {what} type `{}` (valid range {min}..={max}) in fn `{}`()",
+                vty_name(expected),
+                ctx.name
+            )));
+        }
+        if let Ok(at) = self.infer(ctx, expr) {
+            if at != *expected && int_parts(&at).is_some() {
+                return Err(codegen_error(format!(
+                    "{what} has integer type `{}` but `{}` is required in fn `{}`() (mixed integer widths are not supported; convert explicitly)",
+                    vty_name(&at),
+                    vty_name(expected),
+                    ctx.name
+                )));
+            }
+            if at != *expected && int_parts(&at).is_none() {
+                return Err(codegen_error(format!(
+                    "{what} has type `{}` but integer type `{}` is required in fn `{}`()",
+                    vty_name(&at),
+                    vty_name(expected),
+                    ctx.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the shared integer type of a binary operation (or
+    /// `for` range bounds) from the operand types: integer
+    /// literals adapt to the other operand's type (compile error
+    /// if out of range); two literal operands default to `i64`
+    /// (a bare `u64`-magnitude literal among them is a compile
+    /// error); two typed operands must agree exactly. Returns
+    /// `None` when neither side is an inferable integer (caller
+    /// keeps its previous default behaviour).
+    fn resolve_int_operands(
+        &self,
+        ctx: &FnCtx,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Option<TyKind>> {
+        let lit_l = const_int_value(left);
+        let lit_r = const_int_value(right);
+        let fit_err = |v: i128, t: &TyKind| {
+            let (min, max) = int_bounds(t).unwrap();
+            codegen_error(format!(
+                "integer literal `{v}` is out of range for type `{}` (valid range {min}..={max}) in fn `{}`()",
+                vty_name(t),
+                ctx.name
+            ))
+        };
+        match (lit_l, lit_r) {
+            (Some(a), Some(b)) => {
+                if is_u64_magnitude_literal(left) || is_u64_magnitude_literal(right) {
+                    return Err(codegen_error(format!(
+                        "integer literals `{a}`/`{b}` exceed `i64::MAX` in an unannotated operation in fn `{}`() (unconstrained literals default to `i64`; annotate a `u64` variable or use `u64(...)` conversions)",
+                        ctx.name
+                    )));
+                }
+                Ok(Some(TyKind::I64))
+            }
+            (Some(v), None) => match self.infer(ctx, right) {
+                Ok(t) if int_parts(&t).is_some() => {
+                    if literal_fits_value(v, &t) {
+                        Ok(Some(t))
+                    } else {
+                        Err(fit_err(v, &t))
+                    }
+                }
+                Ok(_) => Ok(None),
+                Err(_) => Ok(Some(TyKind::I64)),
+            },
+            (None, Some(v)) => match self.infer(ctx, left) {
+                Ok(t) if int_parts(&t).is_some() => {
+                    if literal_fits_value(v, &t) {
+                        Ok(Some(t))
+                    } else {
+                        Err(fit_err(v, &t))
+                    }
+                }
+                Ok(_) => Ok(None),
+                Err(_) => Ok(Some(TyKind::I64)),
+            },
+            (None, None) => match (self.infer(ctx, left), self.infer(ctx, right)) {
+                (Ok(a), Ok(b)) if int_parts(&a).is_some() && int_parts(&b).is_some() => {
+                    if a == b {
+                        Ok(Some(a))
+                    } else {
+                        Err(codegen_error(format!(
+                            "mixed integer widths in one operation in fn `{}`(): `{}` vs `{}` (operands must share a type; convert explicitly)",
+                            ctx.name,
+                            vty_name(&a),
+                            vty_name(&b)
+                        )))
+                    }
+                }
+                (Ok(a), _) if int_parts(&a).is_some() => Ok(Some(a)),
+                (_, Ok(b)) if int_parts(&b).is_some() => Ok(Some(b)),
+                _ => Ok(Some(TyKind::I64)),
+            },
+        }
+    }
+
+    /// Element type of an array literal with literal adaptation:
+    /// the first non-literal element's type (all-literal arrays
+    /// default to `i64`, or `u64` if a `u64` magnitude appears).
+    fn array_elem_ty(&self, ctx: &FnCtx, elems: &[Expr]) -> Result<TyKind> {
+        if elems.is_empty() {
+            return Ok(TyKind::I64);
+        }
+        let mut base: Option<TyKind> = None;
+        for e in elems {
+            if const_int_value(e).is_none() {
+                base = Some(self.infer(ctx, e)?);
+                break;
+            }
+        }
+        let base = match base {
+            Some(b) => b,
+            None => {
+                if elems.iter().any(is_u64_magnitude_literal) {
+                    TyKind::Int {
+                        signed: false,
+                        width: 64,
+                    }
+                } else {
+                    TyKind::I64
+                }
+            }
+        };
+        for e in elems {
+            if let Some(v) = const_int_value(e) {
+                if literal_fits_value(v, &base) {
+                    continue;
+                }
+                if int_parts(&base).is_some() {
+                    let (min, max) = int_bounds(&base).unwrap();
+                    return Err(codegen_error(format!(
+                        "array literal element `{v}` is out of range for element type `{}` (valid range {min}..={max})",
+                        vty_name(&base)
+                    )));
+                }
+                return Err(codegen_error(format!(
+                    "array literal element type mismatch: `{}` vs `{}`",
+                    vty_name(&base),
+                    vty_name(&TyKind::I64)
+                )));
+            }
+            let t = self.infer(ctx, e)?;
+            if t != base && !self.type_compatible(&t, &base, e) {
+                return Err(codegen_error(format!(
+                    "array literal element type mismatch: `{}` vs `{}`",
+                    vty_name(&base),
+                    vty_name(&t)
+                )));
+            }
+        }
+        Ok(base)
+    }
+
+    /// `infer` with one relaxation: a direct `u64`-magnitude
+    /// literal infers as `u64` (used where an expected `u64`
+    /// payload may legitimately be written bare).
+    fn infer_or_u64_literal(&self, ctx: &FnCtx, expr: &Expr) -> Result<TyKind> {
+        if matches!(expr, Expr::UInt(_)) {
+            return Ok(TyKind::Int {
+                signed: false,
+                width: 64,
+            });
+        }
+        self.infer(ctx, expr)
+    }
+
     fn compile(mut self) -> Result<Vec<u8>> {
         // Entry: mmap the bump arena, then call main and exit with
         // its return value (low 8 bits by OS convention).
@@ -1379,7 +1971,8 @@ impl<'a> Compiler<'a> {
         self.asm.add_r64_imm(R12, ARENA_SIZE); // arena end
         self.asm.call("main");
         // Result-returning main: Ok(payload) -> exit with payload
-        // (i64/Bool/Unit only, validated); Err(..) or a bad tag -> 101.
+        // (i64/Bool/Unit only, validated); Err(..) (any nonzero
+        // tag) -> exit 1, mirroring the Python codegen.
         let main_ret = self
             .prog
             .fns
@@ -1389,10 +1982,16 @@ impl<'a> Compiler<'a> {
         if matches!(main_ret, Some(TyKind::Result(_, _))) {
             self.asm.mov_r64_load(RCX, RAX, 0); // tag
             self.asm.cmp_r64_imm(RCX, 0);
-            self.asm.jcc(CC_NE, TRAP_LABEL);
+            self.asm.jcc(CC_NE, MAIN_ERR_LABEL);
             self.asm.mov_r64_load(RAX, RAX, 8); // Ok payload
         }
         self.asm.mov_r64_r64(RDI, RAX);
+        self.asm.mov_r64_imm(RAX, 60); // SYS_exit
+        self.asm.syscall();
+        // `main` returned `Err(..)`: exit 1 (Python codegen parity;
+        // distinct from the 101 trap stub below).
+        self.asm.label(MAIN_ERR_LABEL);
+        self.asm.mov_r64_imm(RDI, 1);
         self.asm.mov_r64_imm(RAX, 60); // SYS_exit
         self.asm.syscall();
         // Trap stub: checked-arithmetic / bounds / IO failures exit
@@ -1453,17 +2052,20 @@ impl<'a> Compiler<'a> {
     }
 
     fn gen_function(&mut self, f: &FnDecl) -> Result<()> {
-        let total_slots = (f.params.len() + count_lets_block(&f.body)) as i32;
+        // +1 slot: the hidden fn-boundary exit seal (`ret_slot`).
+        let total_slots = (f.params.len() + count_lets_block(&f.body) + 1) as i32;
         let frame = (total_slots * 8 + 32 + 15) / 16 * 16;
         let ret_ty = ret_ty_kind(&f.ret, &f.name, &self.struct_names, &self.enum_names)?;
         let mut ctx = FnCtx {
             name: f.name.clone(),
             vars: Vec::new(),
-            next_slot: f.params.len() as i32 * 8,
+            next_slot: f.params.len() as i32 * 8 + 8,
             scratch_end: total_slots * 8,
             ret_label: format!("__s0_ret_{}", f.name),
             ret_ty,
+            ret_slot: f.params.len() as i32 * 8 + 8,
             loops: Vec::new(),
+            defer_frames: Vec::new(),
         };
         for (i, p) in f.params.iter().enumerate() {
             let pty = resolve_ty(&p.ty, &self.struct_names, &self.enum_names, "parameter")?;
@@ -1495,19 +2097,274 @@ impl<'a> Compiler<'a> {
 
     fn gen_block(&mut self, ctx: &mut FnCtx, block: &Block, want_tail: bool) -> Result<()> {
         let saved = ctx.vars.len();
+        // Every block is a defer frame (SM-R4): defers registered
+        // by its direct statements run LIFO on fallthrough below,
+        // and on `break`/`continue`/`return`/`fail`/`?` exits via
+        // `gen_unwind_defers` at those sites. Traps do NOT run
+        // defers in this seed (documented divergence, README).
+        ctx.defer_frames.push(Vec::new());
         for stmt in &block.stmts {
             self.gen_stmt(ctx, stmt)?;
         }
+        let frame_nonempty = ctx
+            .defer_frames
+            .last()
+            .map(|f| !f.is_empty())
+            .unwrap_or(false);
+        let depth = ctx.defer_frames.len() - 1;
         match &block.tail {
-            Some(tail) => self.gen_expr(ctx, tail)?,
+            Some(tail) => {
+                self.gen_expr(ctx, tail)?;
+                if frame_nonempty {
+                    if want_tail {
+                        // Seal the tail value so defer bodies
+                        // (which clobber RAX) cannot destroy it.
+                        ctx.next_slot += 8;
+                        let seal = ctx.next_slot;
+                        self.asm.mov_r64_store(RBP, -seal, RAX);
+                        self.gen_unwind_defers(ctx, depth)?;
+                        self.asm.mov_r64_load(RAX, RBP, -seal);
+                    } else {
+                        self.gen_unwind_defers(ctx, depth)?;
+                    }
+                }
+            }
             None => {
+                if frame_nonempty {
+                    self.gen_unwind_defers(ctx, depth)?;
+                }
                 if want_tail {
                     self.asm.mov_r64_imm(RAX, 0);
                 }
             }
         }
+        ctx.defer_frames.pop();
         ctx.vars.truncate(saved);
         Ok(())
+    }
+
+    /// Emit one registered defer body under its registration-time
+    /// name->place snapshot. Slot allocation restarts at the
+    /// body's reserved `slot_base`; the caller's cursor is
+    /// restored afterwards (each emission site is a distinct
+    /// runtime path, so reusing the reserved slots is sound).
+    fn gen_defer_body(&mut self, ctx: &mut FnCtx, entry: &DeferEntry) -> Result<()> {
+        let saved_vars = std::mem::replace(&mut ctx.vars, entry.vars.clone());
+        let saved_slot = ctx.next_slot;
+        ctx.next_slot = entry.slot_base;
+        let r = match &entry.body {
+            DeferBody::Expr(e) => {
+                if let Expr::Call { name, args } = e {
+                    if name == "print" {
+                        // `print` is a statement in this subset;
+                        // `defer print(x);` is the idiomatic form.
+                        match self.gen_print(ctx, args) {
+                            Ok(()) => {
+                                self.asm.mov_r64_imm(RAX, 0);
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        self.gen_expr(ctx, e)
+                    }
+                } else {
+                    self.gen_expr(ctx, e)
+                }
+            }
+            DeferBody::Block(b) => self.gen_block(ctx, b, false),
+        };
+        ctx.vars = saved_vars;
+        ctx.next_slot = saved_slot;
+        r
+    }
+
+    /// Emit defers of frames `target_depth..` innermost-first,
+    /// each frame LIFO (the structured-exit unwind of SM-R4,
+    /// narrowed: no trap unwinding in this seed).
+    fn gen_unwind_defers(&mut self, ctx: &mut FnCtx, target_depth: usize) -> Result<()> {
+        let mut entries: Vec<DeferEntry> = Vec::new();
+        if target_depth < ctx.defer_frames.len() {
+            for frame in ctx.defer_frames[target_depth..].iter().rev() {
+                for e in frame.iter().rev() {
+                    entries.push(e.clone());
+                }
+            }
+        }
+        for e in &entries {
+            self.gen_defer_body(ctx, e)?;
+        }
+        Ok(())
+    }
+
+    /// `for name in iterable { body }`: array or explicit-bounds
+    /// range iterable, evaluated once (SM-E2). The loop variable
+    /// is an immutable, per-iteration-rebound slot of the element
+    /// / bound type; `continue` targets the increment. Array
+    /// elements are loaded fresh each iteration (mutations
+    /// through the cached pointer alias are visible); the cached
+    /// header length cannot change through the language.
+    fn gen_for(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        iterable: &Expr,
+        body: &Block,
+    ) -> Result<()> {
+        if self.struct_names.iter().any(|n| n == name) {
+            return Err(codegen_error(format!(
+                "for-loop variable `{name}` shadows struct `{name}` (struct-literal syntax would be ambiguous in the S0 subset)"
+            )));
+        }
+        let l_cond = self.new_label("__s0_L");
+        let l_inc = self.new_label("__s0_L");
+        let l_end = self.new_label("__s0_L");
+        match iterable {
+            Expr::Range {
+                lo,
+                hi,
+                inclusive,
+            } => {
+                for bound in [lo.as_ref(), hi.as_ref()] {
+                    if let Ok(t) = self.infer(ctx, bound) {
+                        if int_parts(&t).is_none() {
+                            return Err(codegen_error(format!(
+                                "`for` range bound must be an integer in the S0 subset, got `{}`",
+                                vty_name(&t)
+                            )));
+                        }
+                    }
+                }
+                let var_ty = self
+                    .resolve_int_operands(ctx, lo, hi)?
+                    .unwrap_or(TyKind::I64);
+                ctx.next_slot += 8;
+                let counter_slot = ctx.next_slot;
+                ctx.next_slot += 8;
+                let end_slot = ctx.next_slot;
+                self.gen_expr(ctx, lo)?;
+                self.gen_normalize_int(RAX, &var_ty);
+                self.asm.mov_r64_store(RBP, -counter_slot, RAX);
+                self.gen_expr(ctx, hi)?;
+                self.gen_normalize_int(RAX, &var_ty);
+                self.asm.mov_r64_store(RBP, -end_slot, RAX);
+                let saved_vars = ctx.vars.len();
+                ctx.vars.push((
+                    name.to_string(),
+                    VarInfo {
+                        slot: counter_slot,
+                        ty: var_ty.clone(),
+                        mutable: false,
+                    },
+                ));
+                self.asm.label(&l_cond);
+                self.asm.mov_r64_load(RAX, RBP, -counter_slot);
+                self.asm.mov_r64_load(RCX, RBP, -end_slot);
+                self.asm.cmp_r64_r64(RAX, RCX);
+                let (signed, _) = int_parts(&var_ty).unwrap();
+                let cc_end = if signed {
+                    if *inclusive {
+                        CC_G
+                    } else {
+                        CC_GE
+                    }
+                } else if *inclusive {
+                    CC_A
+                } else {
+                    CC_AE
+                };
+                self.asm.jcc(cc_end, &l_end);
+                ctx.loops.push(LoopInfo {
+                    break_label: l_end.clone(),
+                    continue_label: l_inc.clone(),
+                    defer_base: ctx.defer_frames.len(),
+                });
+                let r = self.gen_block(ctx, body, false);
+                ctx.loops.pop();
+                ctx.vars.truncate(saved_vars);
+                r?;
+                self.asm.label(&l_inc);
+                if *inclusive {
+                    // Terminate at `cur == hi` BEFORE incrementing:
+                    // `..=MAX` must finish without computing
+                    // `MAX + 1` (which would trap).
+                    self.asm.mov_r64_load(RAX, RBP, -counter_slot);
+                    self.asm.mov_r64_load(RCX, RBP, -end_slot);
+                    self.asm.cmp_r64_r64(RAX, RCX);
+                    self.asm.jcc(CC_E, &l_end);
+                }
+                self.asm.mov_r64_load(RAX, RBP, -counter_slot);
+                self.asm.mov_r64_imm(RCX, 1);
+                self.gen_alu(BinOp::Add, Some(&var_ty))?;
+                self.asm.mov_r64_store(RBP, -counter_slot, RAX);
+                self.asm.jmp(&l_cond);
+                self.asm.label(&l_end);
+                Ok(())
+            }
+            _ => {
+                let it_ty = self.infer(ctx, iterable)?;
+                let elem_ty = match &it_ty {
+                    TyKind::Array(e) => (**e).clone(),
+                    other => {
+                        return Err(codegen_error(format!(
+                            "`for` iterable must be an Array or an explicit-bounds range in the S0 subset, got `{}` (iteration over `str` directly is outside the subset)",
+                            vty_name(other)
+                        )))
+                    }
+                };
+                ctx.next_slot += 8;
+                let ptr_slot = ctx.next_slot;
+                ctx.next_slot += 8;
+                let len_slot = ctx.next_slot;
+                ctx.next_slot += 8;
+                let idx_slot = ctx.next_slot;
+                ctx.next_slot += 8;
+                let var_slot = ctx.next_slot;
+                self.gen_expr(ctx, iterable)?;
+                self.asm.mov_r64_store(RBP, -ptr_slot, RAX);
+                self.asm.mov_r64_load(RAX, RAX, 0); // cached header len
+                self.asm.mov_r64_store(RBP, -len_slot, RAX);
+                self.asm.mov_r64_imm(RAX, 0);
+                self.asm.mov_r64_store(RBP, -idx_slot, RAX);
+                let saved_vars = ctx.vars.len();
+                ctx.vars.push((
+                    name.to_string(),
+                    VarInfo {
+                        slot: var_slot,
+                        ty: elem_ty,
+                        mutable: false,
+                    },
+                ));
+                self.asm.label(&l_cond);
+                self.asm.mov_r64_load(RAX, RBP, -idx_slot);
+                self.asm.mov_r64_load(RCX, RBP, -len_slot);
+                self.asm.cmp_r64_r64(RAX, RCX);
+                self.asm.jcc(CC_AE, &l_end);
+                // Bindloop var = ptr[8 + 8*idx] (fresh load).
+                self.asm.mov_r64_load(RAX, RBP, -ptr_slot);
+                self.asm.mov_r64_load(RCX, RBP, -idx_slot);
+                self.asm.shl_r64_imm(RCX, 3);
+                self.asm.add_r64_r64(RAX, RCX);
+                self.asm.mov_r64_load(RAX, RAX, 8);
+                self.asm.mov_r64_store(RBP, -var_slot, RAX);
+                ctx.loops.push(LoopInfo {
+                    break_label: l_end.clone(),
+                    continue_label: l_inc.clone(),
+                    defer_base: ctx.defer_frames.len(),
+                });
+                let r = self.gen_block(ctx, body, false);
+                ctx.loops.pop();
+                ctx.vars.truncate(saved_vars);
+                r?;
+                self.asm.label(&l_inc);
+                self.asm.mov_r64_load(RAX, RBP, -idx_slot);
+                self.asm.add_r64_imm(RAX, 1);
+                self.asm.mov_r64_store(RBP, -idx_slot, RAX);
+                self.asm.jmp(&l_cond);
+                self.asm.label(&l_end);
+                Ok(())
+            }
+        }
     }
 
     fn gen_stmt(&mut self, ctx: &mut FnCtx, stmt: &Stmt) -> Result<()> {
@@ -1544,6 +2401,16 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
+                if ty.is_some() {
+                    self.check_int_value(ctx, &vty, value, "let annotation value")?;
+                } else if matches!(value, Expr::UInt(_))
+                    || matches!(value, Expr::ArrayLit(elems) if elems.iter().any(|e| matches!(e, Expr::UInt(_))))
+                {
+                    return Err(codegen_error(format!(
+                        "integer literal exceeds `i64::MAX` in unannotated `let` in fn `{}`() (unconstrained literals default to `i64`; annotate the binding `u64`)",
+                        ctx.name
+                    )));
+                }
                 if ty.is_some() && !matches!(value, Expr::ArrayLit(e) if e.is_empty()) {
                     if let Ok(inf) = self.infer(ctx, value) {
                         if !self.type_compatible(&inf, &vty, value) {
@@ -1556,6 +2423,7 @@ impl<'a> Compiler<'a> {
                         }
                     }
                 }
+                self.gen_normalize_int(RAX, &vty);
                 ctx.next_slot += 8;
                 let slot = ctx.next_slot;
                 self.asm.mov_r64_store(RBP, -slot, RAX);
@@ -1574,6 +2442,7 @@ impl<'a> Compiler<'a> {
                 match value {
                     Some(e) => {
                         self.gen_expr(ctx, e)?;
+                        self.check_int_value(ctx, &ctx.ret_ty.clone(), e, "return value")?;
                         if let Ok(t) = self.infer(ctx, e) {
                             if !self.type_compatible(&t, &ctx.ret_ty, e) {
                                 return Err(codegen_error(format!(
@@ -1584,6 +2453,8 @@ impl<'a> Compiler<'a> {
                                 )));
                             }
                         }
+                        let ret_ty = ctx.ret_ty.clone();
+                        self.gen_normalize_int(RAX, &ret_ty);
                     }
                     None => {
                         if ctx.ret_ty != TyKind::Unit {
@@ -1595,6 +2466,12 @@ impl<'a> Compiler<'a> {
                         self.asm.mov_r64_imm(RAX, 0);
                     }
                 }
+                // Seal the exit value across defer execution:
+                // defers see (and may mutate) the locals, but the
+                // returned value is the one computed above.
+                self.asm.mov_r64_store(RBP, -ctx.ret_slot, RAX);
+                self.gen_unwind_defers(ctx, 0)?;
+                self.asm.mov_r64_load(RAX, RBP, -ctx.ret_slot);
                 let ret = ctx.ret_label.clone();
                 self.asm.jmp(&ret);
                 Ok(())
@@ -1606,35 +2483,57 @@ impl<'a> Compiler<'a> {
                 self.gen_expr(ctx, cond)?;
                 self.asm.test_r64_r64(RAX, RAX);
                 self.asm.jcc(CC_E, &l_end);
-                ctx.loops.push((l_end.clone(), l_cond.clone()));
+                ctx.loops.push(LoopInfo {
+                    break_label: l_end.clone(),
+                    continue_label: l_cond.clone(),
+                    defer_base: ctx.defer_frames.len(),
+                });
                 self.gen_block(ctx, body, false)?;
                 ctx.loops.pop();
                 self.asm.jmp(&l_cond);
                 self.asm.label(&l_end);
                 Ok(())
             }
-            Stmt::Break => match ctx.loops.last() {
-                Some((brk, _)) => {
-                    let target = brk.clone();
-                    self.asm.jmp(&target);
+            Stmt::Break => match ctx.loops.last().cloned() {
+                Some(info) => {
+                    // Iteration-frame defers run before the jump.
+                    self.gen_unwind_defers(ctx, info.defer_base)?;
+                    self.asm.jmp(&info.break_label);
                     Ok(())
                 }
-                None => Err(codegen_error("`break` outside a while loop")),
+                None => Err(codegen_error("`break` outside a loop")),
             },
-            Stmt::Continue => match ctx.loops.last() {
-                Some((_, cont)) => {
-                    let target = cont.clone();
-                    self.asm.jmp(&target);
+            Stmt::Continue => match ctx.loops.last().cloned() {
+                Some(info) => {
+                    self.gen_unwind_defers(ctx, info.defer_base)?;
+                    self.asm.jmp(&info.continue_label);
                     Ok(())
                 }
-                None => Err(codegen_error("`continue` outside a while loop")),
+                None => Err(codegen_error("`continue` outside a loop")),
             },
-            Stmt::For { .. } => Err(codegen_error(
-                "outside the S0 subset: `for ... in` loops are not supported in the S0 subset",
-            )),
-            Stmt::Defer(_) => Err(codegen_error(
-                "`defer` is not supported in the S0 subset (outside the S0 subset)",
-            )),
+            Stmt::For {
+                name,
+                iterable,
+                body,
+            } => self.gen_for(ctx, name, iterable, body),
+            Stmt::Defer(body) => {
+                validate_defer_body(body)?;
+                let n_slots = match body {
+                    DeferBody::Expr(e) => count_lets_expr(e),
+                    DeferBody::Block(b) => count_lets_block(b),
+                } as i32;
+                let slot_base = ctx.next_slot;
+                ctx.next_slot += n_slots * 8;
+                let frame = ctx.defer_frames.last_mut().ok_or_else(|| {
+                    codegen_error("internal: `defer` outside any block frame")
+                })?;
+                frame.push(DeferEntry {
+                    body: body.clone(),
+                    vars: ctx.vars.clone(),
+                    slot_base,
+                });
+                Ok(())
+            }
             Stmt::ExprStmt(expr) => {
                 if let Expr::Call { name, args } = expr {
                     if name == "print" {
@@ -1662,15 +2561,19 @@ impl<'a> Compiler<'a> {
                         ctx.name
                     )));
                 }
+                self.check_int_value(ctx, &info.ty, value, "assignment value")?;
                 match op {
-                    None => self.gen_expr(ctx, value)?,
+                    None => {
+                        self.gen_expr(ctx, value)?;
+                        self.gen_normalize_int(RAX, &info.ty);
+                    }
                     Some(binop) => {
                         self.asm.mov_r64_load(RAX, RBP, -info.slot);
                         self.asm.push_r64(RAX);
                         self.gen_expr(ctx, value)?;
                         self.asm.mov_r64_r64(RCX, RAX);
                         self.asm.pop_r64(RAX);
-                        self.gen_alu(binop)?;
+                        self.gen_alu(binop, Some(&info.ty))?;
                     }
                 }
                 self.asm.mov_r64_store(RBP, -info.slot, RAX);
@@ -1697,12 +2600,14 @@ impl<'a> Compiler<'a> {
                         )))
                     }
                 };
-                let (off, _) = self.field_offset(&sname, name)?;
+                let (off, fty) = self.field_offset(&sname, name)?;
+                self.check_int_value(ctx, &fty, value, "field assignment value")?;
                 match op {
                     None => {
                         self.gen_expr(ctx, base)?;
                         self.asm.push_r64(RAX);
                         self.gen_expr(ctx, value)?;
+                        self.gen_normalize_int(RAX, &fty);
                         self.asm.pop_r64(RCX);
                         self.asm.mov_r64_store(RCX, off, RAX);
                     }
@@ -1715,7 +2620,7 @@ impl<'a> Compiler<'a> {
                         self.gen_expr(ctx, value)?;
                         self.asm.mov_r64_r64(RCX, RAX);
                         self.asm.pop_r64(RAX); // current
-                        self.gen_alu(binop)?;
+                        self.gen_alu(binop, Some(&fty))?;
                         self.asm.pop_r64(RCX); // base
                         self.asm.mov_r64_store(RCX, off, RAX);
                     }
@@ -1734,6 +2639,10 @@ impl<'a> Compiler<'a> {
                     )));
                 }
                 let bty = self.infer(ctx, base)?;
+                let elem_ty = match &bty {
+                    TyKind::Array(e) => (**e).clone(),
+                    _ => TyKind::I64,
+                };
                 match &bty {
                     TyKind::Array(_) => {}
                     TyKind::Str => {
@@ -1748,6 +2657,7 @@ impl<'a> Compiler<'a> {
                         )))
                     }
                 }
+                self.check_int_value(ctx, &elem_ty, value, "index assignment value")?;
                 match op {
                     None => {
                         // Stack: [rsp]=value, [+8]=idx, [+16]=base.
@@ -1756,6 +2666,7 @@ impl<'a> Compiler<'a> {
                         self.gen_expr(ctx, index)?;
                         self.asm.push_r64(RAX);
                         self.gen_expr(ctx, value)?;
+                        self.gen_normalize_int(RAX, &elem_ty);
                         self.asm.push_r64(RAX);
                         self.asm.mov_r64_load(RCX, RSP, 8); // idx
                         self.asm.mov_r64_load(R10, RSP, 16); // base
@@ -1792,7 +2703,7 @@ impl<'a> Compiler<'a> {
                         self.gen_expr(ctx, value)?;
                         self.asm.mov_r64_r64(RCX, RAX);
                         self.asm.pop_r64(RAX); // current
-                        self.gen_alu(binop)?;
+                        self.gen_alu(binop, Some(&elem_ty))?;
                         self.asm.pop_r64(R10); // addr
                         self.asm.mov_r64_store(R10, 0, RAX);
                         self.asm.add_r64_imm(RSP, 16);
@@ -1815,14 +2726,16 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_r64_imm(RAX, *v);
                 Ok(())
             }
-            // Literals in (i64::MAX, u64::MAX] are only valid for a
-            // `u64` target, and `u64` is rejected by `resolve_ty`
-            // above (integer widths other than `i64` are outside
-            // the narrowed subset), so no context in gen_expr can
-            // accept one. Reject explicitly; never truncate to i64.
-            Expr::UInt(v) => Err(codegen_error(format!(
-                "outside the S0 subset: integer literal `{v}` exceeds `i64::MAX` (only valid for `u64`, and integer widths other than `i64` are rejected in the S0 subset)"
-            ))),
+            // Literals in `(i64::MAX, u64::MAX]` load their exact
+            // 64-bit pattern. Typing sites (annotated lets, args,
+            // returns, conversions, binary resolution above in
+            // `infer`/`gen_binary`) ensure such a literal only
+            // reaches here in a `u64` position; bare positions are
+            // rejected there, never silently truncated to `i64`.
+            Expr::UInt(v) => {
+                self.asm.mov_r64_imm(RAX, *v as i64);
+                Ok(())
+            }
             Expr::Bool(b) => {
                 self.asm.mov_r64_imm(RAX, if *b { 1 } else { 0 });
                 Ok(())
@@ -1843,6 +2756,9 @@ impl<'a> Compiler<'a> {
             }
             Expr::Fail(inner) => self.gen_fail(ctx, inner),
             Expr::Try(inner) => self.gen_try(ctx, inner),
+            Expr::Range { .. } => Err(codegen_error(
+                "range expressions are only valid as a `for` iterable in the S0 subset",
+            )),
             Expr::Ctor { name, args } => self.gen_ctor(ctx, name, args),
             Expr::Match { scrutinee, arms } => self.gen_match(ctx, scrutinee, arms),
             Expr::Var(name) => {
@@ -1888,10 +2804,44 @@ impl<'a> Compiler<'a> {
                 op: UnaryOp::Neg,
                 expr,
             } => {
+                // Negation is checked in the operand's own width:
+                // signed `MIN_w` traps; unsigned negation traps
+                // for every nonzero operand (`u64` has no range
+                // check, so test zero explicitly).
+                let operand_ty = if literal_int_value(expr).is_some() {
+                    // Literal operand defaults to `i64` for the
+                    // negation itself (`infer` range-checks it);
+                    // a `u64` magnitude is rejected by `infer`.
+                    let _ = self.infer(ctx, expr)?;
+                    TyKind::I64
+                } else {
+                    match self.infer(ctx, expr) {
+                        Ok(t) if int_parts(&t).is_some() => t,
+                        Ok(t) => {
+                            return Err(codegen_error(format!(
+                                "unary `-` requires an integer operand in the S0 subset, got `{}`",
+                                vty_name(&t)
+                            )))
+                        }
+                        Err(_) => TyKind::I64,
+                    }
+                };
                 self.gen_expr(ctx, expr)?;
-                self.asm.neg_r64(RAX);
-                self.asm.jcc(CC_O, TRAP_LABEL); // -(i64::MIN) overflows
-                Ok(())
+                let (signed, width) = int_parts(&operand_ty).unwrap();
+                if !signed && width == 64 {
+                    self.asm.test_r64_r64(RAX, RAX);
+                    self.asm.jcc(CC_NE, TRAP_LABEL);
+                    Ok(())
+                } else {
+                    self.asm.neg_r64(RAX);
+                    if signed && width == 64 {
+                        self.asm.jcc(CC_O, TRAP_LABEL); // -(i64::MIN)
+                    } else {
+                        self.gen_range_check_int(RAX, &operand_ty);
+                        self.gen_normalize_int(RAX, &operand_ty);
+                    }
+                    Ok(())
+                }
             }
             Expr::Unary {
                 op: UnaryOp::Not,
@@ -1929,9 +2879,6 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             Expr::Block(b) => self.gen_block(ctx, b, true),
-            Expr::Range { .. } => Err(codegen_error(
-                "outside the S0 subset: range expressions are only supported as `for ... in` iterables, and `for ... in` is not supported in the S0 subset",
-            )),
         }
     }
 
@@ -2088,21 +3035,14 @@ impl<'a> Compiler<'a> {
     }
 
     fn gen_array_lit(&mut self, ctx: &mut FnCtx, elems: &[Expr]) -> Result<()> {
-        if !elems.is_empty() {
-            let first = self.infer(ctx, &elems[0])?;
-            for e in &elems[1..] {
-                let t = self.infer(ctx, e)?;
-                if t != first {
-                    return Err(codegen_error(format!(
-                        "array literal element type mismatch: `{}` vs `{}`",
-                        vty_name(&first),
-                        vty_name(&t)
-                    )));
-                }
-            }
-        }
+        let elem_ty = if elems.is_empty() {
+            TyKind::I64
+        } else {
+            self.array_elem_ty(ctx, elems)?
+        };
         for e in elems {
             self.gen_expr(ctx, e)?;
+            self.gen_normalize_int(RAX, &elem_ty);
             self.asm.push_r64(RAX);
         }
         self.asm.mov_r64_imm(RAX, 8 + 8 * elems.len() as i64);
@@ -2160,8 +3100,15 @@ impl<'a> Compiler<'a> {
             )));
         }
         // Evaluate written fields left-to-right, spilling each.
-        for (_, e) in fields {
+        for (fname, e) in fields {
+            let fty = declared
+                .iter()
+                .find(|(n, _)| n == fname)
+                .map(|(_, t)| t.clone())
+                .unwrap_or(TyKind::I64);
+            self.check_int_value(ctx, &fty, e, "struct field value")?;
             self.gen_expr(ctx, e)?;
+            self.gen_normalize_int(RAX, &fty);
             self.asm.push_r64(RAX);
         }
         self.asm
@@ -2182,14 +3129,36 @@ impl<'a> Compiler<'a> {
             name: name.to_string(),
             args: args.clone(),
         })?;
-        let (_, variant, max_payload, _) = self.resolve_ctor(name, args)?;
+        let (_, variant, max_payload, builtin) = self.resolve_ctor(name, args)?;
         let exprs: Vec<&Expr> = match args {
             CtorArgs::Unit => Vec::new(),
             CtorArgs::Tuple(a) => a.iter().collect(),
             CtorArgs::Struct(fields) => fields.iter().map(|(_, e)| e).collect(),
         };
-        for e in &exprs {
+        // Payload types parallel to `exprs` (builtin placeholders
+        // are `i64`, whose normalisation is a no-op; user-variant
+        // payloads canonicalise to their declared width).
+        let payload_tys: Vec<TyKind> = match args {
+            CtorArgs::Unit => Vec::new(),
+            CtorArgs::Tuple(_) => variant.fields.iter().map(|(_, t)| t.clone()).collect(),
+            CtorArgs::Struct(fields) => fields
+                .iter()
+                .map(|(fname, _)| {
+                    variant
+                        .fields
+                        .iter()
+                        .find(|(n, _)| n.as_deref() == Some(fname.as_str()))
+                        .map(|(_, t)| t.clone())
+                        .unwrap_or(TyKind::I64)
+                })
+                .collect(),
+        };
+        for (e, pty) in exprs.iter().zip(payload_tys.iter()) {
+            if builtin.is_none() {
+                self.check_int_value(ctx, pty, e, "constructor payload")?;
+            }
             self.gen_expr(ctx, e)?;
+            self.gen_normalize_int(RAX, pty);
             self.asm.push_r64(RAX);
         }
         let offsets: Vec<i32> = match args {
@@ -2220,8 +3189,16 @@ impl<'a> Compiler<'a> {
         // Validate via infer (Result-returning fn, err type match).
         let _ = self.infer(ctx, &Expr::Fail(Box::new(inner.clone())))?;
         self.gen_expr(ctx, inner)?;
+        if let TyKind::Result(_, err) = &ctx.ret_ty {
+            let err = (**err).clone();
+            self.gen_normalize_int(RAX, &err);
+        }
         self.asm.push_r64(RAX); // error value
         self.emit_enum_record(1, 1, &[8]); // Err(e)
+        // Structured fn exit: seal the Err record across defers.
+        self.asm.mov_r64_store(RBP, -ctx.ret_slot, RAX);
+        self.gen_unwind_defers(ctx, 0)?;
+        self.asm.mov_r64_load(RAX, RBP, -ctx.ret_slot);
         let ret = ctx.ret_label.clone();
         self.asm.jmp(&ret);
         Ok(())
@@ -2230,16 +3207,27 @@ impl<'a> Compiler<'a> {
     fn gen_try(&mut self, ctx: &mut FnCtx, inner: &Expr) -> Result<()> {
         let _ = self.infer(ctx, &Expr::Try(Box::new(inner.clone())))?;
         self.gen_expr(ctx, inner)?;
+        let l_err = self.new_label("__s0_L");
+        let l_end = self.new_label("__s0_L");
         self.asm.mov_r64_load(RCX, RAX, 0); // tag
         self.asm.cmp_r64_imm(RCX, 1);
-        let ret = ctx.ret_label.clone();
-        // Err: RAX still points at the (identical-layout) Err record;
-        // returning it directly implements identity-From propagation.
-        // Unbalanced expression temporaries are discarded by `leave`.
-        self.asm.jcc(CC_E, &ret);
+        self.asm.jcc(CC_E, &l_err);
         self.asm.cmp_r64_imm(RCX, 0);
         self.asm.jcc(CC_NE, TRAP_LABEL);
         self.asm.mov_r64_load(RAX, RAX, 8); // Ok payload
+        self.asm.jmp(&l_end);
+        // Err: RAX still points at the (identical-layout) Err
+        // record; returning it directly implements identity-From
+        // propagation. Seal it across defer execution first.
+        // Unbalanced expression temporaries are discarded by
+        // `leave` at the fn boundary.
+        self.asm.label(&l_err);
+        self.asm.mov_r64_store(RBP, -ctx.ret_slot, RAX);
+        self.gen_unwind_defers(ctx, 0)?;
+        self.asm.mov_r64_load(RAX, RBP, -ctx.ret_slot);
+        let ret = ctx.ret_label.clone();
+        self.asm.jmp(&ret);
+        self.asm.label(&l_end);
         Ok(())
     }
 
@@ -2369,7 +3357,10 @@ impl<'a> Compiler<'a> {
             }
             Pattern::Int(v) => {
                 self.load_pat_src(src, RAX);
-                self.asm.cmp_r64_imm(RAX, *v);
+                // Load via R10: pattern values for wider types
+                // (e.g. `u32::MAX`) exceed the imm32 cmp range.
+                self.asm.mov_r64_imm(R10, *v);
+                self.asm.cmp_r64_r64(RAX, R10);
                 self.asm.jcc(CC_NE, fail);
                 Ok(())
             }
@@ -2496,65 +3487,154 @@ impl<'a> Compiler<'a> {
                 "binary operator on Array/struct/enum value in the S0 subset (aggregates support only field/index/len and passing; enum equality is outside the subset)",
             ));
         }
+        // Resolve the shared integer width (literal adaptation,
+        // mixed-width rejection) before generating operands.
+        let resolved = self.resolve_int_operands(ctx, left, right)?;
+        if lt == Some(TyKind::Bool) || rt == Some(TyKind::Bool) {
+            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod) {
+                return Err(codegen_error(
+                    "arithmetic requires integer operands in the S0 subset (Bool operand)",
+                ));
+            }
+        }
         self.gen_expr(ctx, left)?;
         self.asm.push_r64(RAX);
         self.gen_expr(ctx, right)?;
         self.asm.mov_r64_r64(RCX, RAX);
         self.asm.pop_r64(RAX);
-        // Existing light typing: Bool arithmetic is rejected via
-        // infer in let/print contexts; here a Bool operand would
-        // compute as 0/1. Reject explicitly when inferable.
-        if lt == Some(TyKind::Bool) || rt == Some(TyKind::Bool) {
-            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod) {
-                return Err(codegen_error(
-                    "arithmetic requires i64 operands in the S0 subset (Bool operand)",
-                ));
-            }
-        }
-        self.gen_alu(op)
+        self.gen_alu(op, resolved.as_ref())
     }
 
-    /// RAX = left, RCX = right on entry; result in RAX.
-    /// Arithmetic is checked (trap 101 on overflow/div0/INT_MIN/-1).
-    fn gen_alu(&mut self, op: BinOp) -> Result<()> {
+    /// RAX = left, RCX = right on entry (canonical for `ty`);
+    /// result in RAX, canonical for `ty` (comparisons: Bool 0/1).
+    /// Arithmetic is checked in width `ty` (default `i64`):
+    /// overflow, division/modulo by zero and `MIN_w / -1` trap
+    /// 101, never wrap. Widths < 64 compute in 64 bits on
+    /// canonical inputs (products of `i32` operands fit `i64`)
+    /// and range-check the result; `u64` uses unsigned
+    /// carry/borrow and pre-multiplication checks. Clobbers
+    /// R8/R10/RDX as documented per op.
+    fn gen_alu(&mut self, op: BinOp, ty: Option<&TyKind>) -> Result<()> {
+        let default_ty = TyKind::I64;
+        let ty = ty
+            .filter(|t| int_parts(t).is_some())
+            .unwrap_or(&default_ty);
+        let (signed, width) = int_parts(ty).unwrap();
         match op {
             BinOp::Add => {
-                self.asm.add_r64_r64(RAX, RCX);
-                self.asm.jcc(CC_O, TRAP_LABEL);
+                if !signed && width == 64 {
+                    self.asm.mov_r64_r64(R8, RAX);
+                    self.asm.add_r64_r64(RAX, RCX);
+                    self.asm.cmp_r64_r64(RAX, R8);
+                    self.asm.jcc(CC_B, TRAP_LABEL); // carry: result < a
+                } else {
+                    self.asm.add_r64_r64(RAX, RCX);
+                    if signed && width == 64 {
+                        self.asm.jcc(CC_O, TRAP_LABEL);
+                    } else {
+                        self.gen_range_check_int(RAX, ty);
+                        self.gen_normalize_int(RAX, ty);
+                    }
+                }
             }
             BinOp::Sub => {
-                self.asm.sub_r64_r64(RAX, RCX);
-                self.asm.jcc(CC_O, TRAP_LABEL);
+                if !signed && width == 64 {
+                    self.asm.mov_r64_r64(R8, RAX);
+                    self.asm.sub_r64_r64(RAX, RCX);
+                    self.asm.cmp_r64_r64(RAX, R8);
+                    self.asm.jcc(CC_A, TRAP_LABEL); // borrow: result > a
+                } else {
+                    self.asm.sub_r64_r64(RAX, RCX);
+                    if signed && width == 64 {
+                        self.asm.jcc(CC_O, TRAP_LABEL);
+                    } else {
+                        self.gen_range_check_int(RAX, ty);
+                        self.gen_normalize_int(RAX, ty);
+                    }
+                }
             }
             BinOp::Mul => {
-                self.asm.imul_r64_r64(RAX, RCX);
-                self.asm.jcc(CC_O, TRAP_LABEL);
+                if !signed && width == 64 {
+                    // Overflow iff `a > u64::MAX / b` (for b != 0).
+                    let l_mul = self.new_label("__s0_L");
+                    self.asm.mov_r64_r64(R8, RAX);
+                    self.asm.test_r64_r64(RCX, RCX);
+                    self.asm.jcc(CC_E, &l_mul);
+                    self.asm.mov_r64_imm(RAX, -1); // u64::MAX bits
+                    self.asm.xor_r64_r64(RDX, RDX);
+                    self.asm.div_r64(RCX);
+                    self.asm.cmp_r64_r64(R8, RAX);
+                    self.asm.jcc(CC_A, TRAP_LABEL);
+                    self.asm.mov_r64_r64(RAX, R8);
+                    self.asm.label(&l_mul);
+                    self.asm.imul_r64_r64(RAX, RCX);
+                } else {
+                    self.asm.imul_r64_r64(RAX, RCX);
+                    if signed && width == 64 {
+                        self.asm.jcc(CC_O, TRAP_LABEL);
+                    } else {
+                        self.gen_range_check_int(RAX, ty);
+                        self.gen_normalize_int(RAX, ty);
+                    }
+                }
             }
             BinOp::Div | BinOp::Mod => {
-                let l_norm = self.new_label("__s0_L");
                 self.asm.test_r64_r64(RCX, RCX);
                 self.asm.jcc(CC_E, TRAP_LABEL); // divisor == 0
-                self.asm.cmp_r64_imm(RCX, -1);
-                self.asm.jcc(CC_NE, &l_norm);
-                self.asm.mov_r64_imm(R8, i64::MIN);
-                self.asm.cmp_r64_r64(RAX, R8);
-                self.asm.jcc(CC_NE, &l_norm);
-                self.asm.jmp(TRAP_LABEL); // i64::MIN / -1
-                self.asm.label(&l_norm);
-                self.asm.cqo();
-                self.asm.idiv_r64(RCX);
+                if signed {
+                    let l_norm = self.new_label("__s0_L");
+                    self.asm.cmp_r64_imm(RCX, -1);
+                    self.asm.jcc(CC_NE, &l_norm);
+                    let (min_w, _) = int_bounds(ty).unwrap();
+                    self.asm.mov_r64_imm(R8, min_w as i64);
+                    self.asm.cmp_r64_r64(RAX, R8);
+                    self.asm.jcc(CC_NE, &l_norm);
+                    self.asm.jmp(TRAP_LABEL); // MIN_w / -1
+                    self.asm.label(&l_norm);
+                    self.asm.cqo();
+                    self.asm.idiv_r64(RCX);
+                } else {
+                    self.asm.xor_r64_r64(RDX, RDX);
+                    self.asm.div_r64(RCX);
+                }
                 if op == BinOp::Mod {
                     self.asm.mov_r64_r64(RAX, RDX);
                 }
+                self.gen_range_check_int(RAX, ty);
+                self.gen_normalize_int(RAX, ty);
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let cc = match op {
                     BinOp::Eq => CC_E,
                     BinOp::Ne => CC_NE,
-                    BinOp::Lt => CC_L,
-                    BinOp::Le => CC_LE,
-                    BinOp::Gt => CC_G,
-                    BinOp::Ge => CC_GE,
+                    BinOp::Lt => {
+                        if signed {
+                            CC_L
+                        } else {
+                            CC_B
+                        }
+                    }
+                    BinOp::Le => {
+                        if signed {
+                            CC_LE
+                        } else {
+                            CC_BE
+                        }
+                    }
+                    BinOp::Gt => {
+                        if signed {
+                            CC_G
+                        } else {
+                            CC_A
+                        }
+                    }
+                    BinOp::Ge => {
+                        if signed {
+                            CC_GE
+                        } else {
+                            CC_AE
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 self.asm.cmp_r64_r64(RAX, RCX);
@@ -2773,6 +3853,41 @@ impl<'a> Compiler<'a> {
                 }
                 return self.gen_ctor(ctx, "None", &CtorArgs::Unit);
             }
+            name if conversion_target(name).is_some() => {
+                // Checked integer conversion `w(x)`: runtime
+                // range test (trap 101), then canonicalise.
+                if args.len() != 1 {
+                    return Err(codegen_error(format!(
+                        "integer conversion `{name}(...)` takes 1 argument, got {}",
+                        args.len()
+                    )));
+                }
+                let target = conversion_target(name).unwrap();
+                let arg = &args[0];
+                let src_ty = if literal_int_value(arg).is_some() {
+                    if is_u64_magnitude_literal(arg) {
+                        TyKind::Int {
+                            signed: false,
+                            width: 64,
+                        }
+                    } else {
+                        TyKind::I64
+                    }
+                } else {
+                    let t = self.infer(ctx, arg)?;
+                    if int_parts(&t).is_none() {
+                        return Err(codegen_error(format!(
+                            "integer conversion `{name}(...)` requires an integer operand, got `{}`",
+                            vty_name(&t)
+                        )));
+                    }
+                    t
+                };
+                self.gen_expr(ctx, arg)?;
+                self.gen_check_conversion(RAX, &src_ty, &target);
+                self.gen_normalize_int(RAX, &target);
+                return Ok(());
+            }
             _ => {}
         }
         let callee = self
@@ -2789,11 +3904,12 @@ impl<'a> Compiler<'a> {
         // Light argument type check when inferable (empty array
         // literals are exempt: their element type is unknown).
         for (arg, p) in args.iter().zip(callee.params.iter()) {
+            let pt = resolve_ty(&p.ty, &self.struct_names, &self.enum_names, "parameter")?;
+            self.check_int_value(ctx, &pt, arg, "call argument")?;
             if matches!(arg, Expr::ArrayLit(e) if e.is_empty()) {
                 continue;
             }
             if let Ok(at) = self.infer(ctx, arg) {
-                let pt = resolve_ty(&p.ty, &self.struct_names, &self.enum_names, "parameter")?;
                 if !self.type_compatible(&at, &pt, arg) {
                     return Err(codegen_error(format!(
                         "argument to `{}`() parameter `{}` has type `{}` (expected `{}`)",
@@ -2805,8 +3921,10 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        for arg in args {
+        for (arg, p) in args.iter().zip(callee.params.iter()) {
             self.gen_expr(ctx, arg)?;
+            let pt = resolve_ty(&p.ty, &self.struct_names, &self.enum_names, "parameter")?;
+            self.gen_normalize_int(RAX, &pt);
             self.asm.push_r64(RAX);
         }
         for i in (0..args.len()).rev() {
@@ -2938,6 +4056,11 @@ impl<'a> Compiler<'a> {
             self.gen_write_payload(&payload);
             return Ok(());
         }
+        if matches!(arg, Expr::UInt(_)) {
+            return Err(codegen_error(
+                "integer literal exceeds `i64::MAX` in an unannotated `print` (unconstrained literals default to `i64`; assign it to a `u64` variable or wrap it in `u64(...)` first)",
+            ));
+        }
         let ty = self.infer(ctx, arg).unwrap_or(TyKind::I64);
         if ty == TyKind::Unit {
             return Err(codegen_error(
@@ -2954,7 +4077,10 @@ impl<'a> Compiler<'a> {
         match ty {
             TyKind::Bool => self.gen_print_bool(),
             TyKind::Str => self.gen_print_str_in_rax(),
-            _ => self.gen_print_int(ctx),
+            _ => {
+                let unsigned = matches!(ty, TyKind::Int { signed: false, .. });
+                self.gen_print_int(ctx, unsigned)
+            }
         }
         Ok(())
     }
@@ -2982,7 +4108,7 @@ impl<'a> Compiler<'a> {
         self.asm.label(&l_end);
     }
 
-    fn gen_print_int(&mut self, ctx: &FnCtx) {
+    fn gen_print_int(&mut self, ctx: &FnCtx, unsigned: bool) {
         // Runtime itoa: RAX -> decimal + newline via one write(2).
         // Builds text backwards in the frame scratch buffer (unsigned
         // division so i64::MIN works). Clobbers caller-saved regs
@@ -2993,10 +4119,17 @@ impl<'a> Compiler<'a> {
         let l_done = self.new_label("__s0_L");
         self.asm.lea_r64_mem(RSI, RBP, end_disp);
         self.asm.mov_r64_imm(R8, 0);
-        self.asm.test_r64_r64(RAX, RAX);
-        self.asm.jcc(CC_NS, &l_pos);
-        self.asm.mov_r64_imm(R8, 1);
-        self.asm.neg_r64(RAX);
+        if unsigned {
+            // `u64` values may set bit 63: print the unsigned
+            // magnitude directly (the existing div loop is
+            // unsigned) with no sign handling.
+            self.asm.jmp(&l_pos);
+        } else {
+            self.asm.test_r64_r64(RAX, RAX);
+            self.asm.jcc(CC_NS, &l_pos);
+            self.asm.mov_r64_imm(R8, 1);
+            self.asm.neg_r64(RAX);
+        }
         self.asm.label(&l_pos);
         self.asm.dec_r64(RSI);
         self.asm.store_byte_imm(RSI, b'\n');
@@ -3033,7 +4166,7 @@ impl<'a> Compiler<'a> {
         match expr {
             Expr::Int(_) => Ok(TyKind::I64),
             Expr::UInt(v) => Err(codegen_error(format!(
-                "outside the S0 subset: integer literal `{v}` exceeds `i64::MAX` (only valid for `u64`, and integer widths other than `i64` are rejected in the S0 subset)"
+                "integer literal `{v}` exceeds `i64::MAX`: unconstrained literals default to `i64`, so this is only valid in a `u64`-typed position (annotated `let`/parameter/return/field, or nested in a `u64` operation)"
             ))),
             Expr::Bool(_) => Ok(TyKind::Bool),
             Expr::Str(_) => Ok(TyKind::Str),
@@ -3082,15 +4215,7 @@ impl<'a> Compiler<'a> {
                     // with an annotation exempt the empty literal.
                     return Ok(TyKind::Array(Box::new(TyKind::I64)));
                 }
-                let first = self.infer(ctx, &elems[0])?;
-                for e in &elems[1..] {
-                    if self.infer(ctx, e)? != first {
-                        return Err(codegen_error(
-                            "array literal element types differ in the S0 subset",
-                        ));
-                    }
-                }
-                Ok(TyKind::Array(Box::new(first)))
+                Ok(TyKind::Array(Box::new(self.array_elem_ty(ctx, elems)?)))
             }
             Expr::StructLit { name, .. } => {
                 if self.structs.iter().any(|(n, _)| n == name) {
@@ -3100,18 +4225,32 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expr::Unary { op, expr } => {
-                let t = self.infer(ctx, expr)?;
                 match op {
                     UnaryOp::Neg => {
-                        if t != TyKind::I64 {
+                        // Literal operand: the negated value must
+                        // fit the default `i64` (parser folds most
+                        // `-lit` forms; this covers `-(lit)`).
+                        if let Some(v) = literal_int_value(expr) {
+                            let nv = -v;
+                            if nv < i64::MIN as i128 || nv > i64::MAX as i128 {
+                                return Err(codegen_error(format!(
+                                    "integer literal `{v}` negated is out of range for the default `i64` type in fn `{}`()",
+                                    ctx.name
+                                )));
+                            }
+                            return Ok(TyKind::I64);
+                        }
+                        let t = self.infer(ctx, expr)?;
+                        if int_parts(&t).is_none() {
                             return Err(codegen_error(format!(
-                                "unary `-` requires an i64 operand in the S0 subset, got `{}`",
+                                "unary `-` requires an integer operand in the S0 subset, got `{}`",
                                 vty_name(&t)
                             )));
                         }
-                        Ok(TyKind::I64)
+                        Ok(t)
                     }
                     UnaryOp::Not => {
+                        let t = self.infer(ctx, expr)?;
                         if matches!(t, TyKind::Str | TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)) {
                             return Err(codegen_error(format!(
                                 "unary `!` requires an i64/Bool operand in the S0 subset, got `{}`",
@@ -3123,10 +4262,10 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expr::Binary { op, left, right } => {
-                let lt = self.infer(ctx, left)?;
-                let rt = self.infer(ctx, right)?;
-                if lt == TyKind::Str || rt == TyKind::Str {
-                    if lt != TyKind::Str || rt != TyKind::Str {
+                let lt = self.infer(ctx, left).ok();
+                let rt = self.infer(ctx, right).ok();
+                if lt == Some(TyKind::Str) || rt == Some(TyKind::Str) {
+                    if lt != Some(TyKind::Str) || rt != Some(TyKind::Str) {
                         return Err(codegen_error(
                             "string operation with non-string operand in the S0 subset",
                         ));
@@ -3139,8 +4278,8 @@ impl<'a> Compiler<'a> {
                         )),
                     };
                 }
-                if matches!(lt, TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _))
-                    || matches!(rt, TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _))
+                if matches!(lt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)))
+                    || matches!(rt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)))
                 {
                     return Err(codegen_error(
                         "binary operator on Array/struct/enum value in the S0 subset",
@@ -3148,12 +4287,26 @@ impl<'a> Compiler<'a> {
                 }
                 match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                        if lt == TyKind::Bool || rt == TyKind::Bool {
+                        if lt == Some(TyKind::Bool) || rt == Some(TyKind::Bool) {
                             return Err(codegen_error(
-                                "arithmetic requires i64 operands in the S0 subset",
+                                "arithmetic requires integer operands in the S0 subset (Bool operand)",
                             ));
                         }
-                        Ok(TyKind::I64)
+                        Ok(self
+                            .resolve_int_operands(ctx, left, right)?
+                            .unwrap_or(TyKind::I64))
+                    }
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        if lt == Some(TyKind::Bool) || rt == Some(TyKind::Bool) {
+                            // Bool comparisons: no width resolution.
+                            if !(lt == Some(TyKind::Bool) && rt == Some(TyKind::Bool)) {
+                                // Keep the seed's permissive light
+                                // typing for mixed Bool/int compares.
+                            }
+                            return Ok(TyKind::Bool);
+                        }
+                        let _ = self.resolve_int_operands(ctx, left, right)?;
+                        Ok(TyKind::Bool)
                     }
                     _ => Ok(TyKind::Bool),
                 }
@@ -3236,6 +4389,25 @@ impl<'a> Compiler<'a> {
                     }
                     Ok(TyKind::Option(Box::new(TyKind::I64)))
                 }
+                "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => {
+                    if args.len() != 1 {
+                        return Err(codegen_error(format!(
+                            "integer conversion `{name}(...)` takes 1 argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    let target = conversion_target(name).unwrap();
+                    if literal_int_value(&args[0]).is_none() {
+                        let at = self.infer(ctx, &args[0])?;
+                        if int_parts(&at).is_none() {
+                            return Err(codegen_error(format!(
+                                "integer conversion `{name}(...)` requires an integer operand, got `{}`",
+                                vty_name(&at)
+                            )));
+                        }
+                    }
+                    Ok(target)
+                }
                 _ => {
                     let callee = self.find_fn(name).ok_or_else(|| {
                         codegen_error(format!("call to undefined fn `{name}`()"))
@@ -3277,7 +4449,7 @@ impl<'a> Compiler<'a> {
                         )))
                     }
                 };
-                let it = self.infer(ctx, inner)?;
+                let it = self.infer_or_u64_literal(ctx, inner)?;
                 if !self.type_compatible(&it, &err, inner) {
                     return Err(codegen_error(format!(
                         "`fail` value type `{}` does not match fn `{}`() error type `{}`",
@@ -3331,7 +4503,7 @@ impl<'a> Compiler<'a> {
                     match args {
                         CtorArgs::Tuple(a) => {
                             for (arg, (_, pty)) in a.iter().zip(variant.fields.iter()) {
-                                let at = self.infer(ctx, arg)?;
+                                let at = self.infer_or_u64_literal(ctx, arg)?;
                                 if !self.type_compatible(&at, pty, arg) {
                                     return Err(codegen_error(format!(
                                         "constructor `.{name}` payload argument has type `{}` (expected `{}`)",
@@ -3353,7 +4525,7 @@ impl<'a> Compiler<'a> {
                                             "constructor `.{name}` has no field `{fname}`"
                                         ))
                                     })?;
-                                let at = self.infer(ctx, fexpr)?;
+                                let at = self.infer_or_u64_literal(ctx, fexpr)?;
                                 if !self.type_compatible(&at, &pty, fexpr) {
                                     return Err(codegen_error(format!(
                                         "constructor `.{name}` field `{fname}` has type `{}` (expected `{}`)",
@@ -3377,15 +4549,15 @@ impl<'a> Compiler<'a> {
                     };
                     match builtin.as_deref() {
                         Some("Some") => {
-                            let a = self.infer(ctx, arg0)?;
+                            let a = self.infer_or_u64_literal(ctx, arg0)?;
                             Ok(TyKind::Option(Box::new(a)))
                         }
                         Some("Ok") => {
-                            let a = self.infer(ctx, arg0)?;
+                            let a = self.infer_or_u64_literal(ctx, arg0)?;
                             Ok(TyKind::Result(Box::new(a), Box::new(TyKind::I64)))
                         }
                         Some("Err") => {
-                            let a = self.infer(ctx, arg0)?;
+                            let a = self.infer_or_u64_literal(ctx, arg0)?;
                             Ok(TyKind::Result(Box::new(TyKind::I64), Box::new(a)))
                         }
                         _ => Ok(TyKind::Option(Box::new(TyKind::I64))),
@@ -3397,7 +4569,7 @@ impl<'a> Compiler<'a> {
                 self.infer_match(ctx, &sty, arms)
             }
             Expr::Range { .. } => Err(codegen_error(
-                "outside the S0 subset: range expressions are not supported in the S0 subset",
+                "range expressions are only valid as a `for` iterable in the S0 subset",
             )),
         }
     }
@@ -3415,7 +4587,9 @@ impl<'a> Compiler<'a> {
                 scratch_end: 0,
                 ret_label: ctx.ret_label.clone(),
                 ret_ty: ctx.ret_ty.clone(),
+                ret_slot: 0,
                 loops: Vec::new(),
+                defer_frames: ctx.defer_frames.clone(),
             };
             for (n, t) in binds {
                 sim.vars.push((
@@ -3474,7 +4648,9 @@ impl<'a> Compiler<'a> {
             scratch_end: 0,
             ret_label: ctx.ret_label.clone(),
             ret_ty: ctx.ret_ty.clone(),
+            ret_slot: 0,
             loops: Vec::new(),
+            defer_frames: ctx.defer_frames.clone(),
         };
         for stmt in &block.stmts {
             if let Stmt::Let {
@@ -3509,8 +4685,7 @@ impl<'a> Compiler<'a> {
 fn vty_name(t: &TyKind) -> String {
     match t {
         TyKind::I64 => "i64".to_string(),
-        // Diagnostic naming only: `resolve_ty` rejects `Ty::Int`, so
-        // this kind is unreachable in accepted programs.
+        // Integer width kinds (`i8`/`u16`/...) display by name.
         TyKind::Int { signed, width } => {
             format!("{}{width}", if *signed { "i" } else { "u" })
         }

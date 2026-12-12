@@ -27,6 +27,16 @@ Subset implementation of `spec/optimizer.md` §1 (`OP-M*`):
   non-trapping instructions only. Passes mutate in place;
   `optimize_module(mod, level)` runs them to a fixpoint per
   function, `optimize_copy` keeps the `-O0` module untouched.
+  LICM (`licm`) hoists loop-invariant instructions only when pure
+  and non-trapping (`is_licm_hoistable`: the DCE predicate minus
+  phis) into a single dominating preheader. Bounded inlining
+  (`inline_module`) splices callees under the `optimizer.py`
+  budgets (per-callsite cost 25 at -O1 / 75 at -O2, boundary
+  inclusive; caller/unit budgets; depth caps), with hard barriers
+  for spawn/scope/select/shield content, recursive callees
+  (including mutual recursion), and effect atoms the caller does
+  not declare; a callee `fail` edge becomes an `Err` construction
+  at the continuation, matching a call boundary.
 - `interp.py` — simple MIR interpreter (`run_module`/`run_function`)
   returning return/fail/trap outcome plus printed output, for
   differential O0-vs-optimized equivalence tests.
@@ -39,6 +49,11 @@ verify_module(mod)
 from mir import optimize_module
 stats = optimize_module(mod, level=1, verify=True)  # in place
 print(stats.to_dict())
+
+from mir import optimize_o1
+stats = optimize_o1(mod, level=1, verify=True)  # -O1 pipeline entry:
+# basic passes -> LICM -> bounded inlining -> cleanup -> LICM -> cleanup
+# (equivalently optimize_module(mod, level=1, pipeline=True))
 ```
 
 Tests (lowering + hand-corrupted verifier cases, T8):

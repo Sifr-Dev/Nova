@@ -1,13 +1,14 @@
 //! S0 seed compiler (pre-freeze, narrowed subset).
 //!
 //! Rust std-only compiler for a deliberately small subset of Nova:
-//! `i64`/`Bool`/`str`/`Array[...]`/struct/enum functions and records,
-//! builtin `Result<T, E>`/`Option<T>` with `?`/`fail`,
+//! `i8`–`u64`/`Bool`/`str`/`Array[...]`/struct/enum functions and
+//! records, builtin `Result<T, E>`/`Option<T>` with `?`/`fail`,
 //! `match` (`.Ctor` patterns, `when` guards, exhaustive-checked),
-//! `if`/`else`, `while`/`break`/`continue`, `return`,
+//! `if`/`else`, `while`/`break`/`continue`, `for` over arrays and
+//! ranges, `defer` (LIFO on structured exits), `return`,
 //! `let`/`let mut`, assignment (incl. compound, field and index
 //! places), calls and recursion, checked arithmetic, `print` of an
-//! `i64`, a `Bool`, or a `str`, and the `len`/`bump_alloc`/
+//! integer width, a `Bool`, or a `str`, and the `len`/`bump_alloc`/
 //! `read_file`/`write_file` intrinsics over a 256 KiB `mmap` bump
 //! arena. Output is a direct strict-profile x86-64 Linux ELF
 //! (layout ported from `tools/elf_emitter.py`).

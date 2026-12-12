@@ -564,19 +564,324 @@ fn result_fail_and_try_expected() {
         b"21\n5\n",
         0,
     );
-    // main -> Result<Unit, E>: Ok(()) exits 0 (first10/01 shape is
-    // covered above); Err(..) from main exits 101 in this seed
-    // (documented divergence: the oracle discards main's value).
+    // main -> Result<T, E>: Ok(v) exits with v; Err(..) exits 1
+    // (Python `src/codegen/compiler.py` parity: tag 0 -> payload,
+    // nonzero tag -> exit 1; distinct from the 101 trap stub).
     assert_run(
         "fn main() -> Result<i64, str> { return Err(\"boom\"); }",
         b"",
-        101,
+        1,
+    );
+    assert_run(
+        "fn main() -> Result<i64, str> { fail \"boom\"; }",
+        b"",
+        1,
+    );
+    assert_run(
+        "fn main() -> Result<i64, str> { let y = Err(\"boom\")?; Ok(y) }",
+        b"",
+        1,
     );
     assert_run(
         "fn main() -> Result<i64, str> { Ok(7) }",
         b"",
         7,
     );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn integer_widths_match_expected() {
+    // Boundary values of every width print their mathematical
+    // value; canonical 8-byte slots (sign/zero-extended) mean
+    // `i64`'s printer serves signed widths and an unsigned path
+    // serves `u64` (bit 63 set). Decimal and hex `u64::MAX`.
+    assert_run(
+        "fn main() { \
+         let a: i8 = -128; print(a); let b: i8 = 127; print(b); \
+         let c: u8 = 255; print(c); \
+         let d: i16 = -32768; print(d); let e: u16 = 65535; print(e); \
+         let f: i32 = -2147483648; print(f); let g: u32 = 4294967295; print(g); \
+         let h: u64 = 18446744073709551615; print(h); \
+         let h2: u64 = 0xffffffffffffffff; print(h2); \
+         let h3: u64 = 9223372036854775808; print(h3); }",
+        b"-128\n127\n255\n-32768\n65535\n-2147483648\n4294967295\n\
+          18446744073709551615\n18446744073709551615\n9223372036854775808\n",
+        0,
+    );
+    // Truncating division/remainder signs per signedness;
+    // literal operands adapt to the typed operand's width.
+    assert_run(
+        "fn main() { let e: i16 = -7; print(e / 2); print(e % 2); \
+         let u: u8 = 7; print(u / 2); print(u % 2); \
+         let v: i8 = 0 - 1; print(v); print(v < 1); \
+         let w: u8 = 255; let z: u8 = 0; print(w > z); }",
+        b"-3\n-1\n3\n1\n-1\ntrue\ntrue\n",
+        0,
+    );
+    // Checked conversions succeed in range; `u64` arithmetic
+    // crosses `i64::MAX` without trapping.
+    assert_run(
+        "fn main() { print(u64(9223372036854775807) + 1); \
+         print(u8(200) + 55); print(i64(u8(3))); print(i32(u16(70000 - 65535))); \
+         let big: u64 = 18446744073709551615; print(big > u64(0)); \
+         print(u64(5) / u64(2)); print(u64(5) % u64(2)); }",
+        b"9223372036854775808\n255\n3\n4465\ntrue\n2\n1\n",
+        0,
+    );
+    // Widths in struct fields, array elements, enum payloads,
+    // parameters/returns (canonicalised at every producer).
+    assert_run(
+        "struct S { f: u8, g: i8 } \
+         fn inc(x: u8) -> u8 { return x + 1; } \
+         enum E { .V(u8), .N } \
+         fn main() { let mut s: S = S { f: 254, g: 0 - 1 }; s.f += 1; \
+         print(s.f); print(s.g); print(inc(u8(41))); \
+         let a: Array[u8] = [200, 55]; print(i64(a[0]) + i64(a[1])); \
+         match .V(255) { .V(v) => print(v), .N => print(0) } }",
+        b"255\n-1\n42\n255\n255\n",
+        0,
+    );
+    // Default typing is unchanged: unannotated literals are `i64`.
+    assert_run(
+        "fn main() { let x = 9223372036854775807; print(x); print(0 - 5); }",
+        b"9223372036854775807\n-5\n",
+        0,
+    );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn integer_widths_trap_101() {
+    // Overflow/div0/MIN/-1 per width: trap 101, never wrap.
+    for src in [
+        "fn main() { let x: i8 = 127; print(x + 1); }",
+        "fn main() { let x: u8 = 255; print(x + 1); }",
+        "fn main() { let x: u8 = 0; print(x - 1); }",
+        "fn main() { let x: i16 = -32768; print(x / -1); }",
+        "fn main() { let x: i8 = -128; print(-x); }",
+        "fn main() { let x: u8 = 5; print(-x); }",
+        "fn main() { let x: u32 = 4294967295; print(x * 2); }",
+        "fn main() { let x: u64 = 18446744073709551615; print(x + 1); }",
+        "fn main() { let x: u64 = 18446744073709551615; print(x * 2); }",
+        "fn main() { let x: u64 = 0; print(x - 1); }",
+        "fn main() { let a: u8 = 5; let b: u8 = 0; print(a / b); }",
+        "fn main() { let a: i32 = 5; let b: i32 = 0; print(a % b); }",
+        "struct S { f: u8 } fn main() { let mut s: S = S { f: 255 }; s.f += 1; print(s.f); }",
+        "fn inc(x: u8) -> u8 { return x + 1; } fn main() { print(inc(u8(255))); }",
+    ] {
+        assert_run(src, b"", 101);
+    }
+    // Conversion calls are runtime checks (NOT compile errors):
+    // a compiled program traps 101 when the value is out of range.
+    for src in [
+        "fn main() { print(u8(256)); }",
+        "fn main() { print(u8(0 - 1)); }",
+        "fn main() { print(i8(128)); }",
+        "fn main() { print(u64(0 - 1)); }",
+        "fn main() { let x: u64 = 18446744073709551615; print(i32(x)); }",
+        "fn main() { print(u8(200 + 56)); }",
+    ] {
+        assert_run(src, b"", 101);
+    }
+}
+
+#[test]
+fn integer_widths_reject_mismatches() {
+    // Literal range failures and mixed widths are COMPILE errors
+    // (contrast `u8(256)` above, which compiles and traps).
+    let cases: &[&str] = &[
+        "fn main() { let x: i8 = 128; }",
+        "fn main() { let x: u8 = -1; }",
+        "fn main() { let x: u128 = 1; }",
+        "struct S { f: i128 } fn main() { }",
+        "fn f(x: i128) -> i64 { return 0; } fn main() { }",
+        "fn main() { let a: i32 = 1; let b: i64 = 2; print(a + b); }",
+        "fn main() { let mut a: u8 = 1; let b: i64 = 2; a = b; }",
+        "fn main() { let a: u8 = 1; print(a + 256); }",
+        "fn main() { let x = 18446744073709551615; }",
+        "fn main() { print(18446744073709551615); }",
+        "fn f() -> u8 { return 256; } fn main() { print(f()); }",
+        "fn f(x: u8) -> u8 { return x; } fn main() { print(f(256)); }",
+        "fn main() { let x: u8 = \"hi\"; }",
+        "fn main() { print(u8(\"hi\")); }",
+        "fn main() { let x: u8 = Bool(1); }",
+    ];
+    for src in cases {
+        assert!(compile_source(src).is_err(), "must reject: {src}");
+    }
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn for_loops_match_expected() {
+    // Arrays: sum/max-style accumulation, empty array, slice and
+    // call-returned iterables (evaluated once, length cached).
+    assert_run(&example("for_defer_widths.nova"), b"10\n200\n55\n2\n1\n3\n999\n", 0);
+    assert_run(
+        "fn make() -> Array[i64] { return [3, 4]; } \
+         fn main() { let mut s: i64 = 0; for v in make() { s += v; } print(s); \
+         for v in make()[1..2] { print(v); } \
+         let e: Array[i64] = []; for v in e { print(v); } print(9); }",
+        b"7\n4\n9\n",
+        0,
+    );
+    // Ranges: `lo..hi` sums 0..4; empty forms iterate zero times;
+    // `..=` includes both ends, incl. the `i64::MAX`/`u64` maxima
+    // (termination before incrementing past the max).
+    assert_run(
+        "fn main() { let mut s: i64 = 0; for i in 0..5 { s += i; } print(s); \
+         for i in 5..5 { print(i); } for i in 5..=4 { print(i); } \
+         for i in 5..=5 { print(i); } for i in 0..=0 { print(i); } print(1); }",
+        b"10\n5\n0\n1\n",
+        0,
+    );
+    assert_run(
+        "fn main() { for i in 9223372036854775805..=9223372036854775807 { print(i); } }",
+        b"9223372036854775805\n9223372036854775806\n9223372036854775807\n",
+        0,
+    );
+    assert_run(
+        "fn main() { let lo: u8 = 253; let hi: u8 = 255; \
+         for i in lo..=hi { print(i); } \
+         let ulo: u64 = 18446744073709551614; let uhi: u64 = 18446744073709551615; \
+         for i in ulo..=uhi { print(i); } }",
+        b"253\n254\n255\n18446744073709551614\n18446744073709551615\n",
+        0,
+    );
+    // break/continue (continue steps the counter/index), nested
+    // loops break only the inner one, loop-var shadow + restore.
+    assert_run(
+        "fn main() { for i in 0..5 { if i == 2 { continue; } print(i); } \
+         for a in 0..3 { for b in 0..5 { if b == 2 { break; } print(a * 10 + b); } } \
+         let x: i64 = 99; for x in 0..2 { print(x); } print(x); }",
+        b"0\n1\n3\n4\n0\n1\n10\n11\n20\n21\n0\n1\n99\n",
+        0,
+    );
+    // Element mutations through the array alias are visible to
+    // later iterations (fresh element loads; cached length).
+    assert_run(
+        "fn main() { let mut a: Array[i64] = [1, 2, 3]; \
+         for v in a { print(v); a[2] = 99; } }",
+        b"1\n2\n99\n",
+        0,
+    );
+    // `print` inside the loop body after many lets (frame/scratch
+    // accounting pin), and recursion through a `for` in a callee.
+    assert_run(
+        "fn sumto(n: i64) -> i64 { if n == 0 { return 0; } let mut s: i64 = 0; \
+         for i in 1..=n { s += i; } return s + sumto(n - 1); } \
+         fn main() { let a: i64 = 1; let b: i64 = 2; let c: i64 = 3; let d: i64 = 4; \
+         let e: i64 = 5; let f: i64 = 6; let g: i64 = 7; let h: i64 = 8; \
+         for i in 0..3 { print(i + a + h); } \
+         print(b + c + d + e + f + g); print(sumto(4)); }",
+        b"9\n10\n11\n27\n20\n",
+        0,
+    );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn defer_matches_expected() {
+    // LIFO per block frame on fallthrough; inner frames first.
+    assert_run(
+        "fn main() { defer print(1); { defer print(2); defer { print(3); } print(4); } print(0); }",
+        b"4\n3\n2\n0\n1\n",
+        0,
+    );
+    // Capture is by place, not value: mutation after registration
+    // is observed; assignment through a capture writes the slot.
+    assert_run(
+        "fn main() { let mut x: i64 = 1; defer print(x); x = 42; print(0); }",
+        b"0\n42\n",
+        0,
+    );
+    assert_run(
+        "fn main() { let mut x: i64 = 1; { defer { x = 2; } } print(x); }",
+        b"2\n",
+        0,
+    );
+    // Return: defers run innermost-first; the return value is
+    // sealed before defers run (their mutation cannot change it).
+    assert_run(
+        "fn f() -> i64 { defer print(1); { defer print(2); { defer print(3); return 0; } } } \
+         fn main() { print(f()); print(9); }",
+        b"3\n2\n1\n0\n9\n",
+        0,
+    );
+    assert_run(
+        "fn f() -> i64 { let mut x: i64 = 5; defer { x = 99; print(x); } return x; } \
+         fn main() { print(f()); }",
+        b"99\n5\n",
+        0,
+    );
+    // break/continue run the iteration frame's defers; `continue`
+    // in `while` re-evaluates the condition, in `for` increments.
+    assert_run(
+        "fn main() { let mut i: i64 = 0; while i < 3 { defer print(i); i += 1; continue; } print(99); }",
+        b"1\n2\n3\n99\n",
+        0,
+    );
+    assert_run(
+        "fn main() { for i in 0..3 { defer print(i); } print(9); \
+         let mut j: i64 = 0; while j < 5 { defer print(1); break; } print(2); }",
+        b"0\n1\n2\n9\n1\n2\n",
+        0,
+    );
+    // A defer in a taken `if` branch runs at that block's exit;
+    // an untaken branch registers nothing.
+    assert_run(
+        "fn main() { if true { defer print(1); print(2); } else { defer print(8); } print(3); }",
+        b"2\n1\n3\n",
+        0,
+    );
+    // `?`/`fail` fn-boundary exits run pending defers (sealed Err).
+    assert_run(
+        "fn inner() -> Result<i64, str> { defer print(7); let y = Err(\"e\")?; Ok(y) } \
+         fn main() { match inner() { .Ok(_) => print(0), .Err(e) => print(e) } }",
+        b"7\ne\n",
+        0,
+    );
+    assert_run(
+        "fn inner() -> Result<i64, str> { defer print(8); fail \"bad\"; } \
+         fn main() { match inner() { .Ok(_) => print(0), .Err(e) => print(e) } }",
+        b"8\nbad\n",
+        0,
+    );
+    // Defer-block locals are scoped to the body; loops wholly
+    // inside a defer body may break/continue.
+    assert_run(
+        "fn main() { defer { let y: i64 = 5; print(y); \
+         let mut j: i64 = 0; while j < 3 { if j == 1 { break; } print(j); j += 1; } } print(9); }",
+        b"9\n5\n0\n",
+        0,
+    );
+    // Narrowed divergence (documented): a trap exits 101 WITHOUT
+    // running pending defers (no trap unwinding in this seed).
+    assert_run(
+        "fn main() { defer print(1); print(1 / 0); }",
+        b"",
+        101,
+    );
+}
+
+#[test]
+fn for_and_defer_reject_outside_subset() {
+    let cases: &[&str] = &[
+        "fn main() { for i in 5 { print(i); } }", // non-iterable
+        "fn main() { for c in \"hi\" { print(c); } }", // str iterable
+        "fn main() { for i in 0..3 { i = 9; } }", // assign loop var
+        "fn main() { for i in 0.. { print(i); } }", // omitted bound
+        "fn main() { let x = 0..3; }", // range as a value
+        "fn main() -> i64 { defer { return 1; } return 0; }", // return in defer
+        "fn main() { defer { break; } }", // break out of defer
+        "fn f() -> Result<i64, str> { defer { let y = Err(\"x\")?; } Ok(0) } fn main() { }", // ? in defer
+        "fn f() -> Result<i64, str> { defer fail \"x\"; Ok(0) } fn main() { }", // fail in defer
+        "fn main() { defer print(z); let z: i64 = 1; }", // capture before binding
+    ];
+    for src in cases {
+        assert!(compile_source(src).is_err(), "must reject: {src}");
+    }
 }
 
 #[test]
@@ -591,7 +896,7 @@ fn rejects_outside_subset() {
         "fn main() { print(missing); }",             // undeclared var
         "fn main() { let x: i64 = 1; x = 2; }",      // immutable assign
         "fn main() { break; }",                      // break outside loop
-        "fn main() { let x: i32 = 1; }",             // non-i64/Bool type
+        "fn main() { let x: i128 = 1; }",            // integer widths beyond u64
         "fn main() { let x: Bool = 1; }",            // annotation mismatch
         "struct P { x: i64 } fn main() { let p: P = P { y: 1 }; }", // unknown field
         "struct P { x: i64, y: i64 } fn main() { let p: P = P { x: 1 }; }", // missing field
@@ -607,7 +912,6 @@ fn rejects_outside_subset() {
         "fn len(a: i64) -> i64 { return a; } fn main() { }", // reserved builtin name
         "fn main() { let mut p: i64 = 1; p.x = 2; }", // field assign on i64
         "fn main() { let s: str = \"hi\"; print(s < \"x\"); }", // string ordering
-        "fn main() { for i in 0..3 { } }",           // for / ranges: outside subset
         "fn main() { let x = match 1 { 1 => 2 }; }", // non-exhaustive i64 match (no catch-all)
         "enum S { .A(i64), .B } fn main() { let x = match .A(1) { .A(n) => n }; }", // non-exhaustive enum match
         "enum S { .A(i64), .B } fn f(s: S) -> i64 { match s { .A(n) when n > 0 => n, .B => 0 } } fn main() { }", // guarded-only variant does not count as coverage

@@ -1,0 +1,19 @@
+// Concept: integer widths, `for` over ranges/arrays, `defer` LIFO.
+// Expected output: 10 200 55 2 1 3 999 (one per line).
+fn main() {
+    let mut s: u32 = 0;
+    for i in 0..=4 {
+        s += u32(i);
+    }
+    print(s);
+    let a: Array[u8] = [200, 55];
+    for v in a {
+        print(v);
+    }
+    defer print(999);
+    {
+        defer print(1);
+        print(2);
+    }
+    print(3);
+}
