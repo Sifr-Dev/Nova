@@ -1,0 +1,32 @@
+// Stage 2 test driver: lex + parse a tiny embedded snippet and
+// print lexer err, token count (including the EOF token), parser
+// err, and AST node count (including the Program node).
+//
+// s0seed multi-file compilation exists but rejects cross-module
+// references to non-`pub` items (SV205), and the Stage 1/2 fragments
+// carry no `pub` yet, so build by concatenation (Stage 1 precedent
+// in tests/asm_test_main.nova):
+//   cat buffer.nova lexer.nova parser.nova tests/lexparse_main.nova > /tmp/s1stage2.nova
+//   s0seed /tmp/s1stage2.nova -o /tmp/s1stage2 && /tmp/s1stage2
+// Expected output:
+//   0
+//   91
+//   0
+//   46
+//
+// The snippet is a Nova string literal, so its braces are doubled
+// (`{{`/`}}`) for s0seed's interpolation lexer and its escape
+// sequences are double-backslashed for the outer literal (the
+// snippet's own "\n\t\x41\u{42}" string exercises lexer escape
+// decoding). The `// adds` comment is terminated by the outer
+// literal's `\n` escape, which is a real newline in the snippet.
+
+fn main() {
+    let s: str = "fn add(a: i64, b: i64) -> i64 {{ return a + b; }} // adds\nfn main() {{ /* sets x */ let mut x: i64 = 40; let c: char = 'z'; let b: Bytes = b\"ab\"; x = x + 2; print(\"hi\\n\\t\\x41\\u{{42}}\"); if x == 42 {{ print(x); }} else {{ print(0); }} while x > 0 {{ x = x - 1; }} }}";
+    let lx: Lexed = lex_text(s);
+    print(lx.err);
+    print(tok_count(lx));
+    let p: Parser = parse_lexed(lx);
+    print(p.err);
+    print(ast_count(p));
+}

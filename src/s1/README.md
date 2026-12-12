@@ -1,13 +1,27 @@
-# S1 — self-hosted compiler (plan; skeleton only, no S1 exists yet)
+# S1 — self-hosted compiler (plan; Stage 1 + Stage 2 skeleton fragments, no S1 binary yet)
 
-**Status: plan + one legal hello skeleton. There is no S1 compiler.**
-`main.nova` in this directory is the full extent of S1 code today: the
+**Status: plan + hello/Stage 1/Stage 2 skeleton fragments. There is no S1 compiler.**
+`main.nova` in this directory began as the full extent of S1 code: the
 hello program of the oracle/Python-codegen/pre-freeze seed
 (`src/s0seed/examples/hello.nova`), plus the explicit `!{IoWrite}` the
 checker requires for `print` (its absence is `MISSING_EFFECT`). It
 compiles and checks under all four current references — narrowed seed,
 oracle, Python codegen, Python checker — runs identically, and passes
-the strict ELF profile (verified at creation; see §8). Everything else
+the strict ELF profile (verified at creation; see §8).
+
+Stage 1 (`buffer.nova`/`asm.nova`/`elf.nova`) and a Stage 2 skeleton
+(`lexer.nova` + `parser.nova` + `tests/lexparse_main.nova`, 2026-12-12)
+now exist as concatenated fragments in the s0seed subset: the driver
+lexes and parses an embedded snippet (91 tokens incl. EOF, 46 AST
+nodes, both errors 0) and the emitted binary passes
+`elf_check.py --strict`. This is **not** a Stage 2 exit and not an S1
+binary: there is no file/argv driver (B3), no checker/codegen,
+multi-file `pub`/`use` compilation is blocked SV205 until the Stage 1
+fragments gain `pub`, arenas are fixed 4096-byte literals (error
+20/30 on overflow), and the lexer/parser gaps are listed in their
+file headers (interpolation holes, u32 int cap, ASCII idents;
+struct/enum/use decls, `for`/`defer`/`match`, struct literals and
+dotted calls unsupported). Everything else
 in this document is the staged plan for growing
 it into `S1` per `spec/BOOTSTRAP.md` §5 — a compiler written in the Nova
 F0 subset, compiled by S0, which then compiles itself:
@@ -148,8 +162,8 @@ src/s1/
   buffer.nova      concrete byte buffer + arena record helpers           [Stage 1]
   asm.nova         x86-64 emitter over Buffer (labels/fixups)            [Stage 1]
   elf.nova         strict-profile wrap + self-check (BS-E10)             [Stage 1]
-  lexer.nova       bytes -> tokens + LEX diagnostics                     [Stage 2]
-  parser.nova      tokens -> arena AST + SV/PARSE diagnostics            [Stage 3]
+  lexer.nova       bytes -> tokens + LEX diagnostics                     [Stage 2 skeleton]
+  parser.nova      tokens -> arena AST + SV/PARSE diagnostics            [Stage 2/3 skeleton]
   checker.nova     types/effects/borrows/exhaustiveness + NOVA-* codes   [Stage 4]
   codegen.nova     AST -> asm bytes; target-runtime emission             [Stage 5]
   diag.nova        diagnostic record + rendering (stderr, BS-*/NOVA-*)   [Stage 2+]

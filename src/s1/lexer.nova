@@ -1,0 +1,869 @@
+// Stage 2 (skeleton): tokenizer for the Nova subset, written only in
+// the subset the s0seed compiler actually accepts
+// (src/s0seed/README.md): struct/Array[i64]/str/char/Bytes values,
+// while/if/let mut, calls, checked + - * / %, len(); no bitwise/shift
+// operators, no &T/&mut T references, no generics/tuples, <= 6 params
+// per fn. Free functions over concrete structs take and return the
+// updated record; callers rebind (`lx = lx_step(lx);`).
+//
+// This file is a fragment of the concatenated S1 source (buffer.nova,
+// then this file, then parser.nova, then a driver main -- see
+// tests/lexparse_main.nova) because multi-file `pub`/`use` compilation
+// is not usable yet: Stage 1 files carry no `pub`, so s0seed rejects
+// cross-module references SV205 (verified 2026-12-12). Adding `pub`
+// across Stage 1 + Stage 2 files is the multi-file migration step.
+//
+// Input is a byte arena (Buffer, src/s1/buffer.nova). `lex_text(str)`
+// is a convenience wrapper that copies a `str` into an arena first.
+// Output tokens are serialised into a second arena (`toks`), 24 bytes
+// per record, addressed by token index:
+//   +0  tag     u32le  (TokTag ordinal, see enum below)
+//   +4  start   u32le  (byte offset of the token in src)
+//   +8  end     u32le  (byte offset one past the token)
+//   +12 aux     u32le  (Str/ByteStr: decoded length in `pool`)
+//   +16 value   u64le  (Int: magnitude; Char: scalar; Str/ByteStr:
+//                       offset into `pool`; otherwise 0)
+// Identifiers carry no pool copy: their payload is src[start..end].
+// Spans are byte offsets (not char offsets) even for non-ASCII input;
+// non-ASCII bytes pass through strings/idents bytewise (see gaps).
+// Comments (`//`, non-nested `/* */`) and whitespace are skipped and
+// not retained. A leading UTF-8 BOM is stripped. An EOF token (tag 0)
+// is emitted on clean completion; on error no EOF is emitted and
+// `count` is the number of complete tokens before the error.
+//
+// Sticky errors in `err` (0 = none, first error wins; `err_pos` is a
+// byte offset into src):
+//   1  unterminated block comment      7  identifier > 255 bytes
+//   2  unterminated string             8  unexpected character
+//   3  unterminated/bad char literal   9  unterminated byte string
+//   4  bad escape sequence            20  arena Buffer overflow
+//   5  integer literal out of range   11  string interpolation hole
+//   6  bad integer literal            12  (parser-only codes are in
+//                                         parser.nova; 12 unused here)
+// Gaps vs the full Stage 2 target (src/s1/README.md Stage 2, B13/B14/
+// B18): ASCII identifiers only (no XID/NFC yet); integer magnitudes
+// capped at u32::MAX (s0seed allows u64::MAX) and >255-byte idents
+// rejected; float literals rejected (`.` after digits, except `..`);
+// string interpolation holes are an error (11) instead of being
+// lexed -- `{{`/`}}` collapse to literal braces; `\xNN` in a `str`
+// is the scalar U+00NN UTF-8-encoded (s0seed behaviour), a raw byte
+// in a byte string; raw non-ASCII char literals must be exactly one
+// UTF-8 scalar. Arena capacity is the fixed 4096-byte arena_new()
+// below (Stage 1b growable buffers do not exist yet); overflow is
+// error 20, never silent truncation.
+
+enum TokTag { .Eof, .Ident, .Int, .Str, .Char, .ByteStr, .Fn, .Let,
+    .Mut, .If, .Else, .While, .For, .In, .Return, .Break, .Continue,
+    .TrueLit, .FalseLit, .StructKw, .EnumKw, .PubKw, .UseKw, .AsKw,
+    .MatchKw, .WhenKw, .FailKw, .DeferKw, .LParen, .RParen,
+    .LBracket, .RBracket, .LBrace, .RBrace, .Comma, .Semi, .Colon,
+    .Dot, .DotDot, .DotDotEq, .Plus, .Minus, .Star, .Slash,
+    .Percent, .Eq, .EqEq, .Bang, .Ne, .Lt, .Le, .Gt, .Ge, .AndAnd,
+    .OrOr, .Arrow, .FatArrow, .Question, .Pipe, .At, }
+
+struct Lexed { src: Buffer, toks: Buffer, pool: Buffer, pos: i64,
+    err: i64, err_pos: i64, count: i64, }
+
+struct EscOut { scalar: i64, raw_byte: Bool, next: i64, err: i64 }
+
+// Fixed-capacity arena factory: a Buffer with 4096 i64 slots.
+// buf_new() in buffer.nova caps at 282 slots, far too small for a
+// token arena (24 bytes/token); there is no runtime-sized array
+// allocation in the s0seed subset, so the capacity is a literal.
+// The zero list is generated; regenerate with:
+//   python3 -c "print(','.join(['0']*4096))"
+// Overflow sets the Buffer err field, surfaced here as error 20.
+fn arena_new() -> Buffer {
+    return Buffer { data: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,], len: 0, err: 0, };
+}
+
+fn lx_new(src: Buffer) -> Lexed {
+    return Lexed { src: src, toks: arena_new(), pool: arena_new(),
+        pos: 0, err: 0, err_pos: 0, count: 0, };
+}
+
+fn lx_fail(lx: Lexed, code: i64, at: i64) -> Lexed {
+    let mut out: Lexed = lx;
+    if out.err == 0 {
+        out.err = code;
+        out.err_pos = at;
+    }
+    return out;
+}
+
+fn lx_src_at(lx: Lexed, i: i64) -> i64 {
+    return buf_get(lx.src, i);
+}
+
+fn lx_pool_byte(lx: Lexed, v: i64) -> Lexed {
+    let mut out: Lexed = lx;
+    out.pool = buf_push(out.pool, v);
+    if out.pool.err != 0 {
+        out = lx_fail(out, 20, out.pos);
+    }
+    return out;
+}
+
+// Append one 24-byte token record. See header for the layout.
+fn lx_emit(lx: Lexed, tag: i64, start: i64, end: i64, value: i64,
+    aux: i64,) -> Lexed {
+    let mut out: Lexed = lx;
+    out.toks = buf_push_u32_le(out.toks, tag);
+    out.toks = buf_push_u32_le(out.toks, start);
+    out.toks = buf_push_u32_le(out.toks, end);
+    out.toks = buf_push_u32_le(out.toks, aux);
+    out.toks = buf_push_u64_le(out.toks, value);
+    if out.toks.err != 0 {
+        out = lx_fail(out, 20, start);
+    }
+    if out.err == 0 {
+        out.count = out.count + 1;
+    }
+    return out;
+}
+
+fn tok_count(lx: Lexed) -> i64 {
+    return lx.count;
+}
+
+fn tok_tag(lx: Lexed, idx: i64) -> i64 {
+    if idx < 0 || idx >= lx.count {
+        return 0 - 1;
+    }
+    return buf_u32_le(lx.toks, idx * 24);
+}
+
+fn tok_start(lx: Lexed, idx: i64) -> i64 {
+    if idx < 0 || idx >= lx.count {
+        return 0;
+    }
+    return buf_u32_le(lx.toks, idx * 24 + 4);
+}
+
+fn tok_end(lx: Lexed, idx: i64) -> i64 {
+    if idx < 0 || idx >= lx.count {
+        return 0;
+    }
+    return buf_u32_le(lx.toks, idx * 24 + 8);
+}
+
+fn tok_aux(lx: Lexed, idx: i64) -> i64 {
+    if idx < 0 || idx >= lx.count {
+        return 0;
+    }
+    return buf_u32_le(lx.toks, idx * 24 + 12);
+}
+
+fn tok_value(lx: Lexed, idx: i64) -> i64 {
+    if idx < 0 || idx >= lx.count {
+        return 0;
+    }
+    return buf_u64_le(lx.toks, idx * 24 + 16);
+}
+
+fn hex_val(c: i64) -> i64 {
+    if c >= 48 && c <= 57 {
+        return c - 48;
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55;
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87;
+    }
+    return 0 - 1;
+}
+
+fn digit_for_radix(c: i64, radix: i64) -> i64 {
+    let mut v: i64 = hex_val(c);
+    if v < 0 || v >= radix {
+        return 0 - 1;
+    }
+    return v;
+}
+
+fn is_ident_start(c: i64) -> Bool {
+    if c >= 65 && c <= 90 {
+        return true;
+    }
+    if c >= 97 && c <= 122 {
+        return true;
+    }
+    if c == 95 {
+        return true;
+    }
+    return false;
+}
+
+fn is_ident_char(c: i64) -> Bool {
+    if is_ident_start(c) {
+        return true;
+    }
+    if c >= 48 && c <= 57 {
+        return true;
+    }
+    return false;
+}
+
+fn kw_eq(lx: Lexed, start: i64, end: i64, word: str) -> Bool {
+    if len(word) != end - start {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < len(word) {
+        if buf_get(lx.src, start + i) != word[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Tag for src[start..end] if it is a reserved word, else Ident (1).
+fn kw_tag(lx: Lexed, start: i64, end: i64) -> i64 {
+    if kw_eq(lx, start, end, "fn") { return 6; }
+    if kw_eq(lx, start, end, "let") { return 7; }
+    if kw_eq(lx, start, end, "mut") { return 8; }
+    if kw_eq(lx, start, end, "if") { return 9; }
+    if kw_eq(lx, start, end, "else") { return 10; }
+    if kw_eq(lx, start, end, "while") { return 11; }
+    if kw_eq(lx, start, end, "for") { return 12; }
+    if kw_eq(lx, start, end, "in") { return 13; }
+    if kw_eq(lx, start, end, "return") { return 14; }
+    if kw_eq(lx, start, end, "break") { return 15; }
+    if kw_eq(lx, start, end, "continue") { return 16; }
+    if kw_eq(lx, start, end, "true") { return 17; }
+    if kw_eq(lx, start, end, "false") { return 18; }
+    if kw_eq(lx, start, end, "struct") { return 19; }
+    if kw_eq(lx, start, end, "enum") { return 20; }
+    if kw_eq(lx, start, end, "pub") { return 21; }
+    if kw_eq(lx, start, end, "use") { return 22; }
+    if kw_eq(lx, start, end, "as") { return 23; }
+    if kw_eq(lx, start, end, "match") { return 24; }
+    if kw_eq(lx, start, end, "when") { return 25; }
+    if kw_eq(lx, start, end, "fail") { return 26; }
+    if kw_eq(lx, start, end, "defer") { return 27; }
+    return 1;
+}
+
+// UTF-8 encode scalar v (0..0x10FFFF, checked by callers) into pool.
+fn lx_utf8_push(lx: Lexed, v: i64) -> Lexed {
+    let mut out: Lexed = lx;
+    if v < 128 {
+        out = lx_pool_byte(out, v);
+    } else if v < 2048 {
+        out = lx_pool_byte(out, 192 + v / 64);
+        out = lx_pool_byte(out, 128 + v % 64);
+    } else if v < 65536 {
+        out = lx_pool_byte(out, 224 + v / 4096);
+        out = lx_pool_byte(out, 128 + (v / 64) % 64);
+        out = lx_pool_byte(out, 128 + v % 64);
+    } else {
+        out = lx_pool_byte(out, 240 + v / 262144);
+        out = lx_pool_byte(out, 128 + (v / 4096) % 64);
+        out = lx_pool_byte(out, 128 + (v / 64) % 64);
+        out = lx_pool_byte(out, 128 + v % 64);
+    }
+    return out;
+}
+
+// Decode the escape at backslash offset `bs`. On success `next` is
+// the offset just past the escape; `raw_byte` marks the \xNN form.
+fn lx_escape(lx: Lexed, bs: i64) -> EscOut {
+    let mut out: EscOut = EscOut { scalar: 0, raw_byte: false,
+        next: bs + 2, err: 0, };
+    let mut e: i64 = lx_src_at(lx, bs + 1);
+    if e == 0 - 1 {
+        out.err = 4;
+        return out;
+    }
+    if e == 110 { out.scalar = 10; return out; }
+    if e == 114 { out.scalar = 13; return out; }
+    if e == 116 { out.scalar = 9; return out; }
+    if e == 92 { out.scalar = 92; return out; }
+    if e == 34 { out.scalar = 34; return out; }
+    if e == 39 { out.scalar = 39; return out; }
+    if e == 48 { out.scalar = 0; return out; }
+    if e == 120 {
+        let mut d1: i64 = hex_val(lx_src_at(lx, bs + 2));
+        let mut d2: i64 = hex_val(lx_src_at(lx, bs + 3));
+        if d1 < 0 || d2 < 0 {
+            out.err = 4;
+            return out;
+        }
+        out.scalar = d1 * 16 + d2;
+        out.raw_byte = true;
+        out.next = bs + 4;
+        return out;
+    }
+    if e == 117 {
+        if lx_src_at(lx, bs + 2) != 123 {
+            out.err = 4;
+            return out;
+        }
+        let mut i: i64 = bs + 3;
+        let mut val: i64 = 0;
+        let mut ndig: i64 = 0;
+        let mut closed: Bool = false;
+        let mut done: Bool = false;
+        while done == false {
+            let mut c: i64 = lx_src_at(lx, i);
+            if c == 0 - 1 {
+                done = true;
+            } else if c == 125 {
+                closed = true;
+                i = i + 1;
+                done = true;
+            } else {
+                let mut d: i64 = hex_val(c);
+                if d < 0 || ndig >= 6 {
+                    done = true;
+                } else {
+                    val = val * 16 + d;
+                    ndig = ndig + 1;
+                    i = i + 1;
+                }
+            }
+        }
+        if closed == false || ndig == 0 {
+            out.err = 4;
+            return out;
+        }
+        if val > 1114111 || (val >= 55296 && val <= 57343) {
+            out.err = 4;
+            return out;
+        }
+        out.scalar = val;
+        out.next = i;
+        return out;
+    }
+    out.err = 4;
+    return out;
+}
+
+// Decode one UTF-8 scalar at offset `at` (for raw char literals).
+fn lx_utf8_decode(lx: Lexed, at: i64) -> EscOut {
+    let mut out: EscOut = EscOut { scalar: 0, raw_byte: false,
+        next: at + 1, err: 0, };
+    let mut c0: i64 = lx_src_at(lx, at);
+    if c0 < 128 {
+        out.scalar = c0;
+        return out;
+    }
+    let mut nbytes: i64 = 0;
+    let mut val: i64 = 0;
+    let mut min: i64 = 0;
+    if c0 >= 194 && c0 <= 223 {
+        nbytes = 2; val = c0 - 192; min = 128;
+    } else if c0 >= 224 && c0 <= 239 {
+        nbytes = 3; val = c0 - 224; min = 2048;
+    } else if c0 >= 240 && c0 <= 244 {
+        nbytes = 4; val = c0 - 240; min = 65536;
+    } else {
+        out.err = 3;
+        return out;
+    }
+    let mut k: i64 = 1;
+    while k < nbytes {
+        let mut ck: i64 = lx_src_at(lx, at + k);
+        if ck < 128 || ck > 191 {
+            out.err = 3;
+            return out;
+        }
+        val = val * 64 + (ck - 128);
+        k = k + 1;
+    }
+    if val < min || val > 1114111 || (val >= 55296 && val <= 57343) {
+        out.err = 3;
+        return out;
+    }
+    out.scalar = val;
+    out.next = at + nbytes;
+    return out;
+}
+
+fn lx_skip_trivia(lx: Lexed) -> Lexed {
+    let mut out: Lexed = lx;
+    let mut done: Bool = false;
+    while done == false {
+        let mut c: i64 = lx_src_at(out, out.pos);
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            out.pos = out.pos + 1;
+        } else if c == 47 && lx_src_at(out, out.pos + 1) == 47 {
+            out.pos = out.pos + 2;
+            let mut lindone: Bool = false;
+            while lindone == false {
+                let mut d: i64 = lx_src_at(out, out.pos);
+                if d == 0 - 1 || d == 10 {
+                    lindone = true;
+                } else {
+                    out.pos = out.pos + 1;
+                }
+            }
+        } else if c == 47 && lx_src_at(out, out.pos + 1) == 42 {
+            let mut start: i64 = out.pos;
+            out.pos = out.pos + 2;
+            let mut found: Bool = false;
+            let mut bindone: Bool = false;
+            while bindone == false {
+                let mut d: i64 = lx_src_at(out, out.pos);
+                if d == 0 - 1 {
+                    bindone = true;
+                } else if d == 42 &&
+                    lx_src_at(out, out.pos + 1) == 47 {
+                    out.pos = out.pos + 2;
+                    found = true;
+                    bindone = true;
+                } else {
+                    out.pos = out.pos + 1;
+                }
+            }
+            if found == false {
+                out = lx_fail(out, 1, start);
+                done = true;
+            }
+        } else {
+            done = true;
+        }
+    }
+    return out;
+}
+
+fn lx_string(lx: Lexed, byte_form: Bool) -> Lexed {
+    let mut out: Lexed = lx;
+    let mut start: i64 = out.pos;
+    let mut pool_start: i64 = out.pool.len;
+    let mut tag: i64 = 3;
+    let mut bad_code: i64 = 2;
+    if byte_form {
+        tag = 5;
+        bad_code = 9;
+    }
+    out.pos = out.pos + 1;
+    let mut done: Bool = false;
+    while done == false {
+        if out.err != 0 {
+            done = true;
+        } else {
+            let mut c: i64 = lx_src_at(out, out.pos);
+            if c == 0 - 1 || c == 10 {
+                out = lx_fail(out, bad_code, start);
+                done = true;
+            } else if c == 34 {
+                out.pos = out.pos + 1;
+                out = lx_emit(out, tag, start, out.pos, pool_start,
+                    out.pool.len - pool_start,);
+                done = true;
+            } else if c == 92 {
+                let mut esc: EscOut = lx_escape(out, out.pos);
+                if esc.err != 0 {
+                    out = lx_fail(out, 4, out.pos);
+                    done = true;
+                } else {
+                    out.pos = esc.next;
+                    if byte_form && esc.raw_byte {
+                        out = lx_pool_byte(out, esc.scalar);
+                    } else {
+                        out = lx_utf8_push(out, esc.scalar);
+                    }
+                }
+            } else if c == 123 {
+                if lx_src_at(out, out.pos + 1) == 123 {
+                    out = lx_pool_byte(out, 123);
+                    out.pos = out.pos + 2;
+                } else {
+                    out = lx_fail(out, 11, out.pos);
+                    done = true;
+                }
+            } else if c == 125 {
+                if lx_src_at(out, out.pos + 1) == 125 {
+                    out = lx_pool_byte(out, 125);
+                    out.pos = out.pos + 2;
+                } else {
+                    out = lx_fail(out, 11, out.pos);
+                    done = true;
+                }
+            } else {
+                out = lx_pool_byte(out, c);
+                out.pos = out.pos + 1;
+            }
+        }
+    }
+    return out;
+}
+
+fn lx_char(lx: Lexed) -> Lexed {
+    let mut out: Lexed = lx;
+    let mut start: i64 = out.pos;
+    out.pos = out.pos + 1;
+    let mut c: i64 = lx_src_at(out, out.pos);
+    if c == 0 - 1 || c == 10 || c == 39 {
+        return lx_fail(out, 3, start);
+    }
+    let mut scalar: i64 = 0;
+    if c == 92 {
+        let mut esc: EscOut = lx_escape(out, out.pos);
+        if esc.err != 0 {
+            return lx_fail(out, 3, start);
+        }
+        scalar = esc.scalar;
+        out.pos = esc.next;
+    } else {
+        let mut dec: EscOut = lx_utf8_decode(out, out.pos);
+        if dec.err != 0 {
+            return lx_fail(out, 3, start);
+        }
+        scalar = dec.scalar;
+        out.pos = dec.next;
+    }
+    if lx_src_at(out, out.pos) != 39 {
+        return lx_fail(out, 3, start);
+    }
+    out.pos = out.pos + 1;
+    return lx_emit(out, 4, start, out.pos, scalar, 0);
+}
+
+fn lx_int(lx: Lexed) -> Lexed {
+    let mut out: Lexed = lx;
+    let mut start: i64 = out.pos;
+    let mut radix: i64 = 10;
+    let mut c1: i64 = lx_src_at(out, start + 1);
+    if lx_src_at(out, start) == 48 &&
+        (c1 == 120 || c1 == 111 || c1 == 98) {
+        if c1 == 120 { radix = 16; }
+        if c1 == 111 { radix = 8; }
+        if c1 == 98 { radix = 2; }
+        out.pos = start + 2;
+    }
+    let mut v: i64 = 0;
+    let mut any: Bool = false;
+    let mut prev_digit: Bool = false;
+    let mut done: Bool = false;
+    while done == false && out.err == 0 {
+        let mut c: i64 = lx_src_at(out, out.pos);
+        if c == 95 {
+            let mut nd: i64 =
+                digit_for_radix(lx_src_at(out, out.pos + 1), radix);
+            if prev_digit == false || nd < 0 {
+                out = lx_fail(out, 6, out.pos);
+            } else {
+                out.pos = out.pos + 1;
+                prev_digit = false;
+            }
+        } else {
+            let mut d: i64 = digit_for_radix(c, radix);
+            if d < 0 {
+                done = true;
+            } else if v > (4294967295 - d) / radix {
+                out = lx_fail(out, 5, start);
+            } else {
+                v = v * radix + d;
+                any = true;
+                prev_digit = true;
+                out.pos = out.pos + 1;
+            }
+        }
+    }
+    if out.err == 0 && any == false {
+        out = lx_fail(out, 6, start);
+    }
+    if out.err == 0 {
+        let mut t: i64 = lx_src_at(out, out.pos);
+        if is_ident_char(t) {
+            out = lx_fail(out, 6, out.pos);
+        } else if t == 46 && lx_src_at(out, out.pos + 1) != 46 {
+            out = lx_fail(out, 6, out.pos);
+        }
+    }
+    if out.err != 0 {
+        return out;
+    }
+    return lx_emit(out, 2, start, out.pos, v, 0);
+}
+
+fn lx_ident(lx: Lexed) -> Lexed {
+    let mut out: Lexed = lx;
+    let mut start: i64 = out.pos;
+    let mut done: Bool = false;
+    while done == false && out.err == 0 {
+        let mut c: i64 = lx_src_at(out, out.pos);
+        if is_ident_char(c) {
+            out.pos = out.pos + 1;
+            if out.pos - start > 255 {
+                out = lx_fail(out, 7, start);
+            }
+        } else {
+            done = true;
+        }
+    }
+    if out.err != 0 {
+        return out;
+    }
+    let mut tag: i64 = kw_tag(out, start, out.pos);
+    return lx_emit(out, tag, start, out.pos, 0, 0);
+}
+
+fn lx_simple(lx: Lexed, tag: i64, width: i64) -> Lexed {
+    let mut out: Lexed = lx;
+    let mut start: i64 = out.pos;
+    out.pos = out.pos + width;
+    return lx_emit(out, tag, start, out.pos, 0, 0);
+}
+
+// Lex exactly one token (after skipping trivia). Caller loops.
+fn lx_step(lx: Lexed) -> Lexed {
+    let mut out: Lexed = lx_skip_trivia(lx);
+    if out.err != 0 {
+        return out;
+    }
+    let mut start: i64 = out.pos;
+    let mut c: i64 = lx_src_at(out, out.pos);
+    if c == 0 - 1 {
+        return lx_emit(out, 0, start, start, 0, 0);
+    }
+    if c >= 48 && c <= 57 {
+        return lx_int(out);
+    }
+    if c == 98 && lx_src_at(out, out.pos + 1) == 34 {
+        out.pos = out.pos + 1;
+        return lx_string(out, true);
+    }
+    if is_ident_start(c) {
+        return lx_ident(out);
+    }
+    if c == 34 {
+        return lx_string(out, false);
+    }
+    if c == 39 {
+        return lx_char(out);
+    }
+    if c == 40 { return lx_simple(out, 28, 1); }
+    if c == 41 { return lx_simple(out, 29, 1); }
+    if c == 91 { return lx_simple(out, 30, 1); }
+    if c == 93 { return lx_simple(out, 31, 1); }
+    if c == 123 { return lx_simple(out, 32, 1); }
+    if c == 125 { return lx_simple(out, 33, 1); }
+    if c == 44 { return lx_simple(out, 34, 1); }
+    if c == 59 { return lx_simple(out, 35, 1); }
+    if c == 58 { return lx_simple(out, 36, 1); }
+    if c == 43 { return lx_simple(out, 40, 1); }
+    if c == 42 { return lx_simple(out, 42, 1); }
+    if c == 47 { return lx_simple(out, 43, 1); }
+    if c == 37 { return lx_simple(out, 44, 1); }
+    if c == 63 { return lx_simple(out, 57, 1); }
+    if c == 64 { return lx_simple(out, 59, 1); }
+    if c == 46 {
+        if lx_src_at(out, out.pos + 1) == 46 {
+            if lx_src_at(out, out.pos + 2) == 61 {
+                return lx_simple(out, 39, 3);
+            }
+            return lx_simple(out, 38, 2);
+        }
+        return lx_simple(out, 37, 1);
+    }
+    if c == 45 {
+        if lx_src_at(out, out.pos + 1) == 62 {
+            return lx_simple(out, 55, 2);
+        }
+        return lx_simple(out, 41, 1);
+    }
+    if c == 61 {
+        if lx_src_at(out, out.pos + 1) == 61 {
+            return lx_simple(out, 46, 2);
+        }
+        if lx_src_at(out, out.pos + 1) == 62 {
+            return lx_simple(out, 56, 2);
+        }
+        return lx_simple(out, 45, 1);
+    }
+    if c == 33 {
+        if lx_src_at(out, out.pos + 1) == 61 {
+            return lx_simple(out, 48, 2);
+        }
+        return lx_simple(out, 47, 1);
+    }
+    if c == 60 {
+        if lx_src_at(out, out.pos + 1) == 61 {
+            return lx_simple(out, 50, 2);
+        }
+        return lx_simple(out, 49, 1);
+    }
+    if c == 62 {
+        if lx_src_at(out, out.pos + 1) == 61 {
+            return lx_simple(out, 52, 2);
+        }
+        return lx_simple(out, 51, 1);
+    }
+    if c == 38 {
+        if lx_src_at(out, out.pos + 1) == 38 {
+            return lx_simple(out, 53, 2);
+        }
+        return lx_fail(out, 8, start);
+    }
+    if c == 124 {
+        if lx_src_at(out, out.pos + 1) == 124 {
+            return lx_simple(out, 54, 2);
+        }
+        return lx_simple(out, 58, 1);
+    }
+    return lx_fail(out, 8, start);
+}
+
+fn lex_bytes(src: Buffer) -> Lexed {
+    let mut lx: Lexed = lx_new(src);
+    if src.len >= 3 && buf_get(src, 0) == 239 &&
+        buf_get(src, 1) == 187 && buf_get(src, 2) == 191 {
+        lx.pos = 3;
+    }
+    let mut done: Bool = false;
+    while done == false {
+        lx = lx_step(lx);
+        if lx.err != 0 {
+            done = true;
+        } else if tok_tag(lx, lx.count - 1) == 0 {
+            done = true;
+        }
+    }
+    return lx;
+}
+
+fn lex_text(s: str) -> Lexed {
+    let mut src: Buffer = arena_new();
+    let mut i: i64 = 0;
+    while i < len(s) {
+        src = buf_push(src, s[i]);
+        i = i + 1;
+    }
+    let mut lx: Lexed = lx_new(src);
+    if src.err != 0 {
+        return lx_fail(lx, 20, 0);
+    }
+    return lex_bytes(src);
+}
