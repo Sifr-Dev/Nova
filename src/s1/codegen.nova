@@ -1,92 +1,80 @@
-// Stage 5a (skeleton): codegen walking the checker/parser AST arena
-// records and emitting x86-64 bytes into a Buffer arena (the `code`
-// field of asm.nova's Asm, a buf_big() 1024-slot buffer). Written
-// only in the s0seed-accepted subset (same rules as lexer.nova's
-// header). Multi-file module `codegen`
-// (`use buffer; use lexer; use parser; use checker; use asm;`):
-// `Codegen` and the entry point `cg_compile` are `pub` for the
-// test driver; all other `cg_*` machinery stays module-private.
-// Build recipe: tests/codegen_main.nova header and README build
-// section.
+// Stage 5 (widened): codegen walking the checker/parser AST arena
+// records and emitting x86-64 bytes into a Buffer arena (the
+// `code` field of asm.nova's Asm, a buf_big() buffer). Written
+// only in the s0seed subset (no bitwise/shift ops, no >6-arg
+// calls in this source: the installed seed rejects both).
+// Multi-file module `codegen` (`use buffer; use lexer; use
+// parser; use checker; use asm;`): `Codegen` and `cg_compile`
+// are `pub`; other `cg_*` stay private. Build recipe:
+// tests/codegen_main.nova header and README build section.
 //
-// Entry point: `cg_compile(ck) -> Codegen`. If the checker already
-// failed (ck.err != 0, incl. parser/lexer errors propagated into
-// it), that error is propagated unchanged and no code is emitted.
-// Otherwise the program layout mirrors the seed's shape
-// (src/s0seed/src/codegen.rs compile/gen_function, reimplemented
-// here against the s1 arena records, not copied):
-//   entry stub (offset 0): call main; [mov rax,0 if main is Unit];
-//     mov rdi,rax; mov rax,60; syscall
-//   trap stub: mov rdi,101; mov rax,60; syscall
-//   one body per FnDecl in declaration order, each ending in its
-//     own epilogue label (leave; ret) that `return` jumps to
-//   literal data appended after all code (unreachable at runtime:
-//   every path out of the code above ends in syscall or ret), each
-//     payload registered under a synthetic label hash for a
-//     rip-relative lea fixup.
-// Locals/params are single 8-byte [rbp - 8*slot] slots (SysV
-// register args RDI RSI RDX RCX R8 R9, max 6; arg evaluation pushes
-// each result then pops into the arg registers in reverse, seed
-// style). Expression results are in RAX; binary right operands go
-// through RCX with the left spilled by push/pop. The frame is
-// uniform across fns (max param count + every Let node in the
-// program + 4 scratch slots) * 8 bytes rounded up to 16 -- a
-// skeleton simplification (no per-fn/per-block slot reuse
-// accounting beyond the sequential locals arena), with 32 bytes
-// at the frame bottom reserved for the shared print-int
-// subroutine's backward itoa buffer. Block exit
-// truncates the locals arena (and restores the next-slot cursor),
-// like the checker.
+// `cg_compile` emits bodies first into one Asm (a scan decides
+// the temp-slot frame extension), then emits the entry stub
+// into a fresh Asm -- with the mmap bump-arena prologue (RBX
+// cursor / R12 end, 256 KiB) iff some body bump-allocated --
+// and merges it in front with label/fixup offset adjustment.
+// Stage-5a-only programs stay byte-identical (925 B fib ELF
+// sha256 6ab5daa8...69d): entry/trap stubs, fn bodies in decl
+// order to per-fn epilogue labels, shared print-int subroutine,
+// literal data last under synthetic labels 3000000000+1000*id.
 //
-// Supported subset (anything else is a sticky error, never silently
-// miscompiled):
-//   fn decls with i64/Bool params (<=6) and i64/Bool/Unit/absent
-//     return types; recursion and forward calls (incl. `::` names,
-//     matched by last segment like the checker);
-//   let (annotated or inferred) / assign / compound assign (+= -=
-//     *= /= %=) to plain variables;
-//   arithmetic + - * / % on i64 (checked: add/sub/mul/neg overflow
-//     and div/mod by zero or INT64_MIN/-1 jump to the trap stub,
-//     exit 101, never wrap -- seed semantics, not the Python -O1
-//     fold), comparisons == != < <= > >= (signed), &&/|| with
-//     short-circuit, unary - and !;
-//   if/else (as statement or expression), while with break/
-//     continue, blocks with tail expressions, return [expr];
-//   print of an i64/int-width or 0-unknown-typed expression (itoa
-//     on the frame scratch, one write syscall), of a Bool
-//     expression (true/false literal payloads), and of a string
-//     LITERAL directly (lea to the appended data, + "\n").
+// Layout (seed-shaped; values are single words): entry stub
+// (mmap arena prologue only when pass 1 set heap; call main;
+// Result main: tag!=0 jumps to the exit-1 stub, Ok payload is
+// the exit code; mov rdi,rax; mov rax,60; syscall), trap stub
+// (exit 101), fn bodies, subroutines actually wanted (print
+// int/uint/str/char, str-eq, read_file, write_file), data.
+// Records: str/Bytes [len][bytes][NUL]; Array [len][elems];
+// struct fields at 8*i in decl order; enum/Result/Option
+// [tag][payloads at 8+8*i, zero-filled to enum max payload]
+// (Result Ok=0 Err=1, Option Some=0 None=1); tuples have no
+// tag slot (elems at 8*i). Params 0..5 SysV regs, 6+ at
+// [rbp+16+8*(j-6)]; >6-arg calls load reg args from the pushed
+// slots, shift stack args down, call, clean up. Locals are
+// [rbp-8*slot]; frame uniform across fns: Stage 5a formula
+// (max params + every Let + 8 slots) plus pass-1 temp slots,
+// scratch_end shifted by the same temp area (print-int scratch
+// stays below locals+temps). Block exit truncates locals.
 //
-// Codegen error codes (sticky, first wins; 0 = none):
-//   the propagated checker/parser/lexer code (ck.err != 0 input)
-//   201 unsupported construct (node kind / operator / place shape)
-//   202 undefined variable or function (checker should catch first)
-//   204 reserved (unused)
-//   205 unsupported param/return type (not i64/Bool/Unit/absent)
-//   206 arity mismatch
-//   207 break/continue outside a loop
-//   208 print argument of unsupported type (str var, Bytes, ...)
-//   209 assembler error (see Asm.err: 3 dup label, 4 undefined
-//       label, 10 buffer overflow; labs/fixes hold 35 entries each)
-//   210 codegen arena overflow (locals/lits/data/loops buffers:
-//       42 live local records, 17 literals, 282 data bytes, 17
-//       loop records -- fixed buf_new/arena_in sizes, see header)
-//   211 no `main` function
-//   212 more than 6 params/args (SysV register subset only)
+// Supported (else sticky error, never miscompiled): the 5a core
+// (checked i64 arith, comparisons, &&/||, if/while/break/
+// continue/return/blocks, print int/Bool/string literal);
+// structs (literals, field load/store incl. compound, params and
+// returns); enums (leading-dot, dotted and unit ctors); match
+// (bind/@/literal/ctor/tuple patterns, alternatives, guards);
+// Result/Option records, `?` (Err/None returned as-is: identity
+// From only), `fail`; for over ranges (.. / ..=), arrays, Bytes,
+// str (UTF-8 decode); defer LIFO on structured exits (block
+// fallthrough, return, break/continue, `?`, `fail`; bodies are
+// internal subroutines; trap 101 does not unwind); str values
+// (lea literal, concat, ==/!=, len, index, slice, print), char
+// (literal/compare/print/for-str), Bytes basics (literal, len,
+// index, slice, for, ==/!=; no print/concat), array/tuple
+// literals, index/slice, bitwise | & ^ and shifts (bad count
+// traps), int-width conversions and param/return/let
+// normalisation (widths 8/16/32 canonical; i128/u128 in 64 bits,
+// documented), &/&mut address, * load/store, const inits
+// re-emitted per use, intrinsics len/argv_len/argv_get/
+// read_file/write_file/bump_alloc (argv_get Err payload = the
+// index, not an ArgvError record). Interpolation holes never
+// reach codegen (lexer err 11); the concat form emits instead.
 //
-// Skeleton limits (honest Stage 5a status, README Stage 5): no
-// trailing heap/mmap runtime -- string VALUES are unsupported
-// outside a direct print literal (no str layout/concat/len/index),
-// no struct/enum/match/Result/for/defer/field/index/slice/array
-// values, no other integer widths (non-i64/Bool param and return
-// types are 205; annotated non-i64 lets keep only their recorded
-// type code and compute in 64 bits), no >6-arg stack ABI, no
-// checked-width trap semantics beyond i64, no effect/borrow
-// emission (the checker skeleton has neither either), and the
-// trap stub exits 101 immediately without unwinding (no defer
-// machinery exists yet -- Stage 5e). Label hashes for fn decls are
-// name_hash over the source span (asm.nova's keying); internal and
-// literal labels use synthetic hashes 3000000000 + 1000*id.
+// Error codes (sticky, first wins; 0 = none): propagated checker
+// code; 201 unsupported construct; 202 undefined var/fn; 205
+// retired (type gate lifted); 206 arity mismatch; 207 break/
+// continue outside a loop; 208 print of Bytes/aggregate/Result;
+// 209 assembler error; 210 arena/temp-slot overflow; 211 no
+// main; 212 retired (>6 args now stack-passed).
+//
+// Limits: struct-payload ctors/patterns lose payloads in the
+// parser (count 0 recorded; codegen zero-fills); field access on
+// aux-unknown bases uses global field-name search (first match);
+// return/break/continue/`?`/`fail` inside a defer body are 201;
+// non-exhaustive match on Unknown scrutinees traps 101; str
+// index assignment is 201; trap 101 exits without defer unwind.
+// Fn labels are name_hash over the source span; internals use
+// synthetic hashes 3000000000 + 1000*id. (Header kept short: it
+// counts toward seed-arena whole-file parse budgets.)
 
 // Registers: RAX=0 RCX=1 RDX=2 RBX=3 RSP=4 RBP=5 RSI=6 RDI=7
 //            R8=8 R9=9 R10=10 R11=11. Condition codes as in asm.nova.
@@ -101,13 +89,19 @@ pub struct Codegen { ck: Checked, a: Asm, locals: Buffer, loops: Buffer,
     lits: Buffer, data: Buffer, err: i64, err_pos: i64, nextid: i64,
     tmp_hash: i64, trap: i64, ret_hash: i64, printint: i64,
     frame_bytes: i64,
-    scratch_end: i64, next_slot: i64, }
+    scratch_end: i64, next_slot: i64, defers: Buffer, heap: i64,
+    hwater: i64, slot_cap: i64, ret_slot: i64, indefer: i64,
+    want_printuint: i64, want_printstr: i64, want_printchar: i64,
+    want_streq: i64, want_readfile: i64, want_writefile: i64,
+    printuint: i64, printstr: i64, printchar: i64, streq: i64,
+    readfile: i64, writefile: i64, mainerr: i64, }
 
 // locals records, 24 bytes: +0 name start, +4 name end, +8 slot
-// (1-based [rbp-8*slot]), +12 type code, +16/+20 zero. Same shape
-// as the checker's locals arena plus the slot field.
-// loops records, 16 bytes: +0 break label hash, +4 continue label
-// hash, +8/+12 zero.
+// (1-based [rbp-8*slot]), +12 type code, +16 aux (struct idx+1 /
+// enum idx+1000000 / 0, mirroring the checker), +20 zero.
+// loops records, 24 bytes: +0 break hash, +4 continue hash,
+// +8/+12 zero, +16 defer-stack height (bytes) at loop entry.
+// defers records, 8 bytes: +0 body label hash.
 // lits records, 16 bytes: +0 label hash, +4 offset into `data`,
 // +8 byte length (payload incl. trailing newline), +12 zero.
 
@@ -156,6 +150,113 @@ fn cg_arg_reg(i: i64) -> i64 {
     return 0 - 1;
 }
 
+// Raw-emit helpers for forms asm.nova does not export (same
+// REX/ModRM choices; byte values written arithmetically because
+// this source has no bitwise operators under the seed).
+fn cg_rex2(cg: Codegen, want_r: i64, want_b: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut r: i64 = 72;
+    if want_r == 1 {
+        r = r + 4;
+    }
+    if want_b == 1 {
+        r = r + 1;
+    }
+    out.a = asm_emit(out.a, r);
+    return out;
+}
+
+fn cg_modrm0(reg: i64, rm: i64) -> i64 {
+    return 192 + (reg % 8) * 8 + (rm % 8);
+}
+
+fn cg_and_rr(cg: Codegen, dst: i64, src: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut wr: i64 = 0;
+    if src >= 8 {
+        wr = 1;
+    }
+    let mut wb: i64 = 0;
+    if dst >= 8 {
+        wb = 1;
+    }
+    out = cg_rex2(out, wr, wb);
+    out.a = asm_emit(out.a, 33);
+    out.a = asm_emit(out.a, cg_modrm0(src, dst));
+    return out;
+}
+
+fn cg_or_rr(cg: Codegen, dst: i64, src: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut wr: i64 = 0;
+    if src >= 8 {
+        wr = 1;
+    }
+    let mut wb: i64 = 0;
+    if dst >= 8 {
+        wb = 1;
+    }
+    out = cg_rex2(out, wr, wb);
+    out.a = asm_emit(out.a, 9);
+    out.a = asm_emit(out.a, cg_modrm0(src, dst));
+    return out;
+}
+
+// Shift reg by imm8 count; ext 4=shl 5=shr 7=sar.
+fn cg_shift_imm(cg: Codegen, reg: i64, ext: i64, n: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut wb: i64 = 0;
+    if reg >= 8 {
+        wb = 1;
+    }
+    out = cg_rex2(out, 0, wb);
+    out.a = asm_emit(out.a, 193);
+    out.a = asm_emit(out.a, cg_modrm0(ext, reg));
+    out.a = asm_emit(out.a, byte_mod(n));
+    return out;
+}
+
+// Shift reg by CL (count in RCX); ext as above.
+fn cg_shift_cl(cg: Codegen, reg: i64, ext: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut wb: i64 = 0;
+    if reg >= 8 {
+        wb = 1;
+    }
+    out = cg_rex2(out, 0, wb);
+    out.a = asm_emit(out.a, 211);
+    out.a = asm_emit(out.a, cg_modrm0(ext, reg));
+    return out;
+}
+
+// movzx dst64, byte [base] (disp 0; rbp/r13 bases get mod=01).
+fn cg_movzx_byte0(cg: Codegen, dst: i64, base: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut wb: i64 = 0;
+    if base >= 8 {
+        wb = 1;
+    }
+    let mut wr: i64 = 0;
+    if dst >= 8 {
+        wr = 1;
+    }
+    out = cg_rex2(out, wr, wb);
+    out.a = asm_emit(out.a, 15);
+    out.a = asm_emit(out.a, 182);
+    let mut mode: i64 = 0;
+    if (base % 8) == 5 {
+        mode = 1;
+    }
+    out.a = asm_emit(out.a, mode * 64 + (dst % 8) * 8 + (base % 8));
+    if (base % 8) == 4 {
+        out.a = asm_emit(out.a, 36);
+    }
+    if mode == 1 {
+        out.a = asm_emit(out.a, 0);
+    }
+    return out;
+}
+
 fn cg_prog_head(cg: Codegen) -> i64 {
     let mut prog: i64 = 0 - 1;
     let mut i: i64 = 0;
@@ -187,18 +288,119 @@ fn cg_find_fn(cg: Codegen, s: i64, e: i64) -> i64 {
     return 0 - 1;
 }
 
+// Flat type code -> bit width (128-bit types compute in 64
+// bits, documented); 0 = not an int width code.
+fn cg_int_width(ty: i64) -> i64 {
+    if ty == 1 || ty == 6 {
+        return 8;
+    }
+    if ty == 2 || ty == 7 {
+        return 16;
+    }
+    if ty == 3 || ty == 8 {
+        return 32;
+    }
+    if ty >= 4 && ty <= 10 {
+        return 64;
+    }
+    return 0;
+}
+
+fn cg_int_signed(ty: i64) -> i64 {
+    if ty >= 1 && ty <= 5 {
+        return 1;
+    }
+    return 0;
+}
+
+// Canonicalise reg to int width ty: sign-extend (signed) via
+// shl/sar, zero-extend (unsigned) via a mask in R10. No-op for
+// width >= 64 and non-int codes.
+fn cg_normalize_reg(cg: Codegen, reg: i64, ty: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut w: i64 = cg_int_width(ty);
+    if w == 0 || w >= 64 {
+        return out;
+    }
+    if cg_int_signed(ty) == 1 {
+        out = cg_shift_imm(out, reg, 4, 64 - w);
+        out = cg_shift_imm(out, reg, 7, 64 - w);
+        return out;
+    }
+    let mut mask: i64 = 0;
+    let mut m: i64 = 1;
+    let mut i: i64 = 0;
+    while i < w {
+        mask = mask + m;
+        m = m * 2;
+        i = i + 1;
+    }
+    out.a = asm_mov_r64_imm(out.a, 10, mask);
+    out = cg_and_rr(out, reg, 10);
+    return out;
+}
+
+// Inline bump allocation (seed shape): entry RAX = size, exit
+// RAX = aligned ptr; clobbers RAX/R10/R11; RBX/R12 preserved
+// (cursor/end). Traps 101 on negative size or exhaustion.
+// Sets heap (entry stub must map the arena).
+fn cg_bump_alloc(cg: Codegen) -> Codegen {
+    let mut out: Codegen = cg;
+    out.heap = 1;
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, out.trap);
+    out.a = asm_mov_r64_r64(out.a, 10, 0);
+    out.a = asm_add_r64_imm(out.a, 10, 7);
+    out.a = asm_emit(out.a, 73);
+    out.a = asm_emit(out.a, 129);
+    out.a = asm_emit(out.a, 226);
+    out.a = asm_emit(out.a, 248);
+    out.a = asm_emit(out.a, 255);
+    out.a = asm_emit(out.a, 255);
+    out.a = asm_emit(out.a, 255);
+    out.a = asm_mov_r64_r64(out.a, 0, 3);
+    out.a = asm_mov_r64_r64(out.a, 11, 3);
+    out.a = asm_add_r64_r64(out.a, 11, 10);
+    out.a = asm_cmp_r64_r64(out.a, 11, 12);
+    out.a = asm_jcc_label(out.a, 7, out.trap);
+    out.a = asm_mov_r64_r64(out.a, 3, 11);
+    return cg_check_asm(out);
+}
+
 fn cg_push_local(cg: Codegen, s: i64, e: i64, slot: i64,
-    ty: i64,) -> Codegen {
+    ty: i64, aux: i64,) -> Codegen {
     let mut out: Codegen = cg;
     out.locals = buf_push_u32_le(out.locals, s);
     out.locals = buf_push_u32_le(out.locals, e);
     out.locals = buf_push_u32_le(out.locals, slot);
     out.locals = buf_push_u32_le(out.locals, ty);
-    out.locals = buf_push_u32_le(out.locals, 0);
+    out.locals = buf_push_u32_le(out.locals, aux);
     out.locals = buf_push_u32_le(out.locals, 0);
     if out.locals.err != 0 {
         out = cg_fail(out, 210, s);
     }
+    return out;
+}
+
+// High-water mark of next_slot (pass-1 frame sizing).
+fn cg_note_slot(cg: Codegen) -> Codegen {
+    let mut out: Codegen = cg;
+    if out.next_slot > out.hwater {
+        out.hwater = out.next_slot;
+    }
+    return out;
+}
+
+// Allocate one unnamed temp slot (result in tmp_hash).
+fn cg_temp(cg: Codegen) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut slot: i64 = out.next_slot;
+    if out.slot_cap > 0 && slot >= out.slot_cap {
+        return cg_fail(out, 210, slot);
+    }
+    out.next_slot = slot + 1;
+    out = cg_note_slot(out);
+    out.tmp_hash = slot;
     return out;
 }
 
@@ -228,6 +430,258 @@ fn cg_local_ty(cg: Codegen, s: i64, e: i64) -> i64 {
         i = i - 1;
     }
     return 0;
+}
+
+fn cg_local_aux(cg: Codegen, s: i64, e: i64) -> i64 {
+    let mut total: i64 = cg.locals.len / 24;
+    let mut i: i64 = total - 1;
+    while i >= 0 {
+        let mut ls: i64 = buf_u32_le(cg.locals, i * 24);
+        let mut le: i64 = buf_u32_le(cg.locals, i * 24 + 4);
+        if ck_name_eq(cg.ck, s, e, ls, le) {
+            return buf_u32_le(cg.locals, i * 24 + 16);
+        }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// Struct/enum record lookups over the checker's arenas (same
+// record layouts as checker.nova: structs/enums 16-byte records,
+// field/variant chains in the parser record arena).
+fn cg_struct_lookup(cg: Codegen, s: i64, e: i64) -> i64 {
+    let mut total: i64 = cg.ck.structs.len / 16;
+    let mut i: i64 = 0;
+    while i < total {
+        if ck_name_eq(cg.ck, s, e, buf_u32_le(cg.ck.structs, i * 16),
+            buf_u32_le(cg.ck.structs, i * 16 + 4),) {
+            return i;
+        }
+        i = i + 1;
+    }
+    let mut ss: i64 = ck_suffix_start(cg.ck, s, e);
+    if ss == s {
+        return 0 - 1;
+    }
+    i = 0;
+    while i < total {
+        if ck_name_eq(cg.ck, ss, e,
+            buf_u32_le(cg.ck.structs, i * 16),
+            buf_u32_le(cg.ck.structs, i * 16 + 4),) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn cg_enum_lookup(cg: Codegen, s: i64, e: i64) -> i64 {
+    let mut total: i64 = cg.ck.enums.len / 16;
+    let mut i: i64 = 0;
+    while i < total {
+        if ck_name_eq(cg.ck, s, e, buf_u32_le(cg.ck.enums, i * 16),
+            buf_u32_le(cg.ck.enums, i * 16 + 4),) {
+            return i;
+        }
+        i = i + 1;
+    }
+    let mut ss: i64 = ck_suffix_start(cg.ck, s, e);
+    if ss == s {
+        return 0 - 1;
+    }
+    i = 0;
+    while i < total {
+        if ck_name_eq(cg.ck, ss, e, buf_u32_le(cg.ck.enums, i * 16),
+            buf_u32_le(cg.ck.enums, i * 16 + 4),) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Position of field fs..fe in struct si as (pos, rec) packed:
+// returns rec index, sets tmp_hash to position. -1 when absent.
+fn cg_field_in_struct(cg: Codegen, si: i64, fs: i64, fe: i64) -> i64 {
+    let mut rec: i64 = ck_idx(buf_u32_le(cg.ck.structs, si * 16 + 12));
+    let mut pos: i64 = 0;
+    let mut steps: i64 = 0;
+    while rec >= 0 && steps < 4096 {
+        if ck_name_eq(cg.ck, fs, fe, param_s(cg.ck.p, rec),
+            param_e(cg.ck.p, rec),) {
+            cg.tmp_hash = pos;
+            return rec;
+        }
+        rec = ck_idx(param_next(cg.ck.p, rec));
+        pos = pos + 1;
+        steps = steps + 1;
+    }
+    return 0 - 1;
+}
+
+// First struct holding field fs..fe (checker global fallback),
+// or -1. Position/record are recovered by re-walking it.
+fn cg_field_anywhere_si(cg: Codegen, fs: i64, fe: i64) -> i64 {
+    let mut total: i64 = cg.ck.structs.len / 16;
+    let mut i: i64 = 0;
+    while i < total {
+        if cg_field_pos_of(cg, i, fs, fe) >= 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// Field parser-record for fs..fe on aux identity (known struct
+// aux wins, else global first match), or -1.
+fn cg_field_rec(cg: Codegen, aux: i64, fs: i64, fe: i64) -> i64 {
+    if aux >= 1 && aux < 1000000 {
+        return cg_field_in_struct(cg, aux - 1, fs, fe);
+    }
+    let mut si: i64 = cg_field_anywhere_si(cg, fs, fe);
+    if si < 0 {
+        return 0 - 1;
+    }
+    return cg_field_in_struct(cg, si, fs, fe);
+}
+
+// Byte offset of fs..fe on aux identity, or -1.
+fn cg_field_offset(cg: Codegen, aux: i64, fs: i64, fe: i64) -> i64 {
+    if aux >= 1 && aux < 1000000 {
+        let mut pos: i64 = cg_field_pos_of(cg, aux - 1, fs, fe);
+        if pos < 0 {
+            return 0 - 1;
+        }
+        return pos * 8;
+    }
+    let mut si: i64 = cg_field_anywhere_si(cg, fs, fe);
+    if si < 0 {
+        return 0 - 1;
+    }
+    return cg_field_pos_of(cg, si, fs, fe) * 8;
+}
+
+fn cg_field_pos_of(cg: Codegen, si: i64, fs: i64, fe: i64) -> i64 {
+    let mut rec: i64 = ck_idx(buf_u32_le(cg.ck.structs, si * 16 + 12));
+    let mut pos: i64 = 0;
+    let mut steps: i64 = 0;
+    while rec >= 0 && steps < 4096 {
+        if ck_name_eq(cg.ck, fs, fe, param_s(cg.ck.p, rec),
+            param_e(cg.ck.p, rec),) {
+            return pos;
+        }
+        rec = ck_idx(param_next(cg.ck.p, rec));
+        pos = pos + 1;
+        steps = steps + 1;
+    }
+    return 0 - 1;
+}
+
+// Enum index declaring variant s..e (first match), or -1.
+fn cg_variant_enum(cg: Codegen, s: i64, e: i64) -> i64 {
+    let mut total: i64 = cg.ck.enums.len / 16;
+    let mut ei: i64 = 0;
+    while ei < total {
+        let mut rec: i64 =
+            ck_idx(buf_u32_le(cg.ck.enums, ei * 16 + 12));
+        let mut steps: i64 = 0;
+        while rec >= 0 && steps < 4096 {
+            if ck_name_eq(cg.ck, s, e, param_s(cg.ck.p, rec),
+                param_e(cg.ck.p, rec),) {
+                return ei;
+            }
+            rec = ck_idx(param_next(cg.ck.p, rec));
+            steps = steps + 1;
+        }
+        ei = ei + 1;
+    }
+    return 0 - 1;
+}
+
+// Variant position (tag) of s..e within enum ei, or -1.
+fn cg_variant_tag(cg: Codegen, ei: i64, s: i64, e: i64) -> i64 {
+    let mut rec: i64 = ck_idx(buf_u32_le(cg.ck.enums, ei * 16 + 12));
+    let mut pos: i64 = 0;
+    let mut steps: i64 = 0;
+    while rec >= 0 && steps < 4096 {
+        if ck_name_eq(cg.ck, s, e, param_s(cg.ck.p, rec),
+            param_e(cg.ck.p, rec),) {
+            return pos;
+        }
+        rec = ck_idx(param_next(cg.ck.p, rec));
+        pos = pos + 1;
+        steps = steps + 1;
+    }
+    return 0 - 1;
+}
+
+// Max payload count over enum ei's variants (record size).
+fn cg_enum_maxpay(cg: Codegen, ei: i64) -> i64 {
+    let mut rec: i64 = ck_idx(buf_u32_le(cg.ck.enums, ei * 16 + 12));
+    let mut best: i64 = 0;
+    let mut steps: i64 = 0;
+    while rec >= 0 && steps < 4096 {
+        let mut c: i64 = param_ty(cg.ck.p, rec);
+        if c > best {
+            best = c;
+        }
+        rec = ck_idx(param_next(cg.ck.p, rec));
+        steps = steps + 1;
+    }
+    return best;
+}
+
+// Declared payload count of variant s..e in enum ei, or -1.
+fn cg_variant_pay(cg: Codegen, ei: i64, s: i64, e: i64) -> i64 {
+    let mut rec: i64 = ck_idx(buf_u32_le(cg.ck.enums, ei * 16 + 12));
+    let mut steps: i64 = 0;
+    while rec >= 0 && steps < 4096 {
+        if ck_name_eq(cg.ck, s, e, param_s(cg.ck.p, rec),
+            param_e(cg.ck.p, rec),) {
+            return param_ty(cg.ck.p, rec);
+        }
+        rec = ck_idx(param_next(cg.ck.p, rec));
+        steps = steps + 1;
+    }
+    return 0 - 1;
+}
+
+// Start of the last path segment of s..e (after last `.` or
+// `::`), mirroring the checker's dotted-call narrowing.
+fn cg_tail_start(cg: Codegen, s: i64, e: i64) -> i64 {
+    let mut out: i64 = s;
+    let mut i: i64 = s;
+    while i < e {
+        if buf_get(cg.ck.p.lx.src, i) == 46 {
+            out = i + 1;
+        }
+        if buf_get(cg.ck.p.lx.src, i) == 58 &&
+            i + 1 < e && buf_get(cg.ck.p.lx.src, i + 1) == 58 {
+            out = i + 2;
+            i = i + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ConstDecl value node index for name s..e, or -1.
+fn cg_const_init(cg: Codegen, s: i64, e: i64) -> i64 {
+    let mut prog: i64 = cg_prog_head(cg);
+    if prog < 0 {
+        return 0 - 1;
+    }
+    let mut cur: i64 = ck_idx(node_a(cg.ck.p, prog));
+    while cur >= 0 {
+        if node_tag(cg.ck.p, cur) == 29 &&
+            ck_name_eq(cg.ck, s, e, node_a(cg.ck.p, cur),
+            node_b(cg.ck.p, cur),) {
+            return ck_idx(node_c(cg.ck.p, cur));
+        }
+        cur = ck_idx(node_next(cg.ck.p, cur));
+    }
+    return 0 - 1;
 }
 
 fn cg_trunc_locals(cg: Codegen, n: i64) -> Codegen {
@@ -290,6 +744,47 @@ fn cg_add_lit_pool(cg: Codegen, poff: i64, n: i64) -> Codegen {
     return out;
 }
 
+// Register a str/Bytes VALUE payload: [len u64le][n pool
+// bytes][NUL] (no trailing newline; seed layout). Sets tmp_hash.
+fn cg_add_val_pool(cg: Codegen, poff: i64, n: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    out = cg_fresh(out);
+    let mut h: i64 = out.tmp_hash;
+    let mut off: i64 = out.data.len;
+    out.data = buf_push_u64_le(out.data, n);
+    let mut i: i64 = 0;
+    while i < n {
+        out.data = buf_push(out.data, buf_get(cg.ck.p.lx.pool, poff + i));
+        i = i + 1;
+    }
+    out.data = buf_push(out.data, 0);
+    if out.data.err != 0 {
+        return cg_fail(out, 210, off);
+    }
+    out.lits = buf_push_u32_le(out.lits, h);
+    out.lits = buf_push_u32_le(out.lits, off);
+    out.lits = buf_push_u32_le(out.lits, n + 9);
+    out.lits = buf_push_u32_le(out.lits, 0);
+    if out.lits.err != 0 {
+        return cg_fail(out, 210, off);
+    }
+    out.tmp_hash = h;
+    return out;
+}
+
+// Emit a str/Bytes literal token value: RAX = lea of its static
+// [len][bytes][NUL] payload.
+fn cg_emit_str_lit(cg: Codegen, tidx: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    out = cg_add_val_pool(out, tok_value(out.ck.p.lx, tidx),
+        tok_aux(out.ck.p.lx, tidx),);
+    if out.err != 0 {
+        return out;
+    }
+    out.a = asm_lea_r64_label(out.a, 0, out.tmp_hash);
+    return cg_check_asm(out);
+}
+
 // write(1, [rip+h], n) -- one syscall, seed payload style.
 fn cg_emit_write(cg: Codegen, h: i64, n: i64) -> Codegen {
     let mut out: Codegen = cg;
@@ -299,6 +794,87 @@ fn cg_emit_write(cg: Codegen, h: i64, n: i64) -> Codegen {
     out.a = asm_mov_r64_imm(out.a, 2, n);
     out.a = asm_syscall(out.a);
     return out;
+}
+
+// Struct/enum identity of an expression (checker aux channel):
+// struct idx+1, enum idx+1000000, 0 unknown. Mirrors the checker
+// flows that matter for field offsets (lets, struct lits, ctors).
+fn cg_aux(cg: Codegen, idx: i64) -> i64 {
+    if idx < 0 {
+        return 0;
+    }
+    let mut tag: i64 = node_tag(cg.ck.p, idx);
+    if tag == 10 {
+        return cg_local_aux(cg, node_a(cg.ck.p, idx),
+            node_b(cg.ck.p, idx),);
+    }
+    if tag == 30 {
+        let mut si: i64 = cg_struct_lookup(cg, node_a(cg.ck.p, idx),
+            node_b(cg.ck.p, idx),);
+        if si >= 0 {
+            return si + 1;
+        }
+        return 0;
+    }
+    if tag == 33 {
+        let mut s: i64 = node_a(cg.ck.p, idx);
+        let mut e: i64 = node_b(cg.ck.p, idx);
+        if ck_word_eq(cg.ck, s, e, "Ok") ||
+            ck_word_eq(cg.ck, s, e, "Err") ||
+            ck_word_eq(cg.ck, s, e, "Some") {
+            return 0;
+        }
+        let mut ei: i64 = cg_variant_enum(cg, s, e);
+        if ei >= 0 {
+            return ei + 1000000;
+        }
+        return 0;
+    }
+    if tag == 11 {
+        let mut s2: i64 = node_a(cg.ck.p, idx);
+        let mut e2: i64 = node_b(cg.ck.p, idx);
+        let mut ts: i64 = cg_tail_start(cg, s2, e2);
+        let mut ei2: i64 = cg_variant_enum(cg, ts, e2);
+        if ei2 >= 0 && cg_find_fn(cg, s2, e2) < 0 {
+            return ei2 + 1000000;
+        }
+        return 0;
+    }
+    if tag == 21 {
+        let mut base: i64 = ck_idx(node_c(cg.ck.p, idx));
+        if base >= 0 && node_tag(cg.ck.p, base) == 10 {
+            let mut bs: i64 = node_a(cg.ck.p, base);
+            let mut be: i64 = node_b(cg.ck.p, base);
+            if cg_local_slot(cg, bs, be) < 0 {
+                let mut ei3: i64 = cg_enum_lookup(cg, bs, be);
+                if ei3 >= 0 {
+                    return ei3 + 1000000;
+                }
+            }
+        }
+        return 0;
+    }
+    if tag == 20 {
+        return cg_aux(cg, ck_idx(node_c(cg.ck.p, idx)));
+    }
+    if tag == 3 {
+        let mut tail: i64 = ck_idx(node_e(cg.ck.p, idx));
+        if tail >= 0 {
+            return cg_aux(cg, tail);
+        }
+        return 0;
+    }
+    if tag == 14 {
+        return cg_aux(cg, ck_idx(node_d(cg.ck.p, idx)));
+    }
+    if tag == 31 {
+        let mut arm: i64 = ck_idx(node_d(cg.ck.p, idx));
+        if arm >= 0 {
+            return cg_aux(cg, ck_idx(node_e(cg.ck.p, arm)));
+        }
+        return 0;
+    }
+    return 0;
 }
 
 // Lightweight type inference for print dispatch and let binding,
@@ -316,6 +892,12 @@ fn cg_ty(cg: Codegen, idx: i64) -> i64 {
     if tag == 8 { return 11; }
     if tag == 9 { return 15; }
     if tag == 10 {
+        if cg_local_slot(cg, node_a(cg.ck.p, idx),
+            node_b(cg.ck.p, idx),) < 0 &&
+            ck_word_eq(cg.ck, node_a(cg.ck.p, idx),
+            node_b(cg.ck.p, idx), "None",) {
+            return 18;
+        }
         return cg_local_ty(cg, node_a(cg.ck.p, idx), node_b(cg.ck.p, idx));
     }
     if tag == 11 {
@@ -335,6 +917,13 @@ fn cg_ty(cg: Codegen, idx: i64) -> i64 {
         }
         let mut wty: i64 = ty_code_of(cg.ck.p, s, e);
         if wty >= 1 && wty <= 10 { return wty; }
+        let mut ts2: i64 = cg_tail_start(cg, s, e);
+        if cg_variant_enum(cg, ts2, e) >= 0 { return 19; }
+        if ck_word_eq(cg.ck, ts2, e, "argv_len") { return 4; }
+        if ck_word_eq(cg.ck, ts2, e, "argv_get") { return 17; }
+        if ck_word_eq(cg.ck, ts2, e, "read_file") { return 12; }
+        if ck_word_eq(cg.ck, ts2, e, "write_file") { return 4; }
+        if ck_word_eq(cg.ck, ts2, e, "bump_alloc") { return 4; }
         return 0;
     }
     if tag == 12 {
@@ -352,6 +941,7 @@ fn cg_ty(cg: Codegen, idx: i64) -> i64 {
     }
     if tag == 13 {
         let mut op2: i64 = node_a(cg.ck.p, idx);
+        if op2 == 62 { return 21; }
         if op2 == 47 { return 11; }
         let mut ot: i64 = cg_ty(cg, ck_idx(node_c(cg.ck.p, idx)));
         if ot >= 1 && ot <= 10 { return ot; }
@@ -384,12 +974,48 @@ fn cg_ty(cg: Codegen, idx: i64) -> i64 {
     if tag == 17 { return 15; }
     if tag == 20 { return cg_ty(cg, ck_idx(node_c(cg.ck.p, idx))); }
     if tag == 24 { return 16; }
+    if tag == 21 {
+        let mut rec: i64 = cg_field_rec(cg,
+            cg_aux(cg, ck_idx(node_c(cg.ck.p, idx))),
+            node_a(cg.ck.p, idx), node_b(cg.ck.p, idx),);
+        if rec >= 0 {
+            return param_ty(cg.ck.p, rec);
+        }
+        return 0;
+    }
+    if tag == 22 { return 4; }
+    if tag == 23 { return cg_ty(cg, ck_idx(node_c(cg.ck.p, idx))); }
+    if tag == 30 { return 19; }
+    if tag == 33 {
+        if ck_word_eq(cg.ck, node_a(cg.ck.p, idx),
+            node_b(cg.ck.p, idx), "Ok",) ||
+            ck_word_eq(cg.ck, node_a(cg.ck.p, idx),
+            node_b(cg.ck.p, idx), "Err",) {
+            return 17;
+        }
+        if ck_word_eq(cg.ck, node_a(cg.ck.p, idx),
+            node_b(cg.ck.p, idx), "Some",) {
+            return 18;
+        }
+        return 19;
+    }
+    if tag == 35 { return 20; }
+    if tag == 31 {
+        let mut arm0: i64 = ck_idx(node_d(cg.ck.p, idx));
+        if arm0 >= 0 {
+            return cg_ty(cg, ck_idx(node_e(cg.ck.p, arm0)));
+        }
+        return 0;
+    }
+    if tag == 37 { return 15; }
+    if tag == 38 { return 15; }
     return 0;
 }
 
 // Checked i64 ALU core: entry RAX=left, RCX=right; result in RAX.
-// `op` is a lexer operator tag (40..54 subset).
-fn cg_alu(cg: Codegen, op: i64, at: i64) -> Codegen {
+// `op` is a lexer operator tag; `ty` is the result flat type code
+// (width normalisation for bitwise/shift results).
+fn cg_alu(cg: Codegen, op: i64, at: i64, ty: i64) -> Codegen {
     let mut out: Codegen = cg;
     if op == 40 {
         out.a = asm_add_r64_r64(out.a, 0, 1);
@@ -439,7 +1065,127 @@ fn cg_alu(cg: Codegen, op: i64, at: i64) -> Codegen {
         out.a = asm_setcc_r64(out.a, cc, 0);
         return out;
     }
+    if op == 58 {
+        out = cg_or_rr(out, 0, 1);
+        out = cg_normalize_reg(out, 0, ty);
+        return cg_check_asm(out);
+    }
+    if op == 62 {
+        out = cg_and_rr(out, 0, 1);
+        out = cg_normalize_reg(out, 0, ty);
+        return cg_check_asm(out);
+    }
+    if op == 63 {
+        out.a = asm_xor_r64_r64(out.a, 0, 1);
+        out = cg_normalize_reg(out, 0, ty);
+        return cg_check_asm(out);
+    }
+    if op == 64 || op == 65 {
+        // Checked shift: count (RCX) must be in [0, width).
+        let mut w: i64 = cg_int_width(ty);
+        if w == 0 {
+            w = 64;
+        }
+        out.a = asm_test_r64_r64(out.a, 1, 1);
+        out.a = asm_jcc_label(out.a, 8, out.trap);
+        out.a = asm_cmp_r64_imm(out.a, 1, w);
+        out.a = asm_jcc_label(out.a, 3, out.trap);
+        if op == 64 {
+            out = cg_shift_cl(out, 0, 4);
+        } else if cg_int_signed(ty) == 1 || ty == 0 {
+            out = cg_shift_cl(out, 0, 7);
+        } else {
+            out = cg_shift_cl(out, 0, 5);
+        }
+        out = cg_normalize_reg(out, 0, ty);
+        return cg_check_asm(out);
+    }
     return cg_fail(out, 201, at);
+}
+
+// str concat: eval both operands (temp slots tl/tr/ttot), bump
+// a fresh [len][bytes][NUL] record, rep-movsb both byte ranges.
+fn cg_concat(cg: Codegen, left: i64, right: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut saved_slot: i64 = out.next_slot;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tl: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tr: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tt: i64 = out.tmp_hash;
+    out = cg_expr(out, left);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tl, 0);
+    out = cg_expr(out, right);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tr, 0);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tl);
+    out.a = asm_mov_r64_load(out.a, 1, 0, 0);
+    out.a = asm_mov_r64_load(out.a, 10, 5, 0 - 8 * tr);
+    out.a = asm_mov_r64_load(out.a, 10, 10, 0);
+    out.a = asm_add_r64_r64(out.a, 1, 10);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tt, 1);
+    out.a = asm_mov_r64_r64(out.a, 0, 1);
+    out.a = asm_add_r64_imm(out.a, 0, 9);
+    out = cg_bump_alloc(out);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_r64(out.a, 10, 0);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tt);
+    out.a = asm_mov_r64_store(out.a, 10, 0, 1);
+    // copy left bytes
+    out.a = asm_mov_r64_load(out.a, 6, 5, 0 - 8 * tl);
+    out.a = asm_add_r64_imm(out.a, 6, 8);
+    out.a = asm_mov_r64_r64(out.a, 7, 10);
+    out.a = asm_add_r64_imm(out.a, 7, 8);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tl);
+    out.a = asm_mov_r64_load(out.a, 1, 1, 0);
+    out.a = asm_emit(out.a, 243);
+    out.a = asm_emit(out.a, 164);
+    // copy right bytes after left
+    out.a = asm_mov_r64_load(out.a, 6, 5, 0 - 8 * tr);
+    out.a = asm_add_r64_imm(out.a, 6, 8);
+    out.a = asm_mov_r64_r64(out.a, 7, 10);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tl);
+    out.a = asm_mov_r64_load(out.a, 1, 1, 0);
+    out.a = asm_add_r64_r64(out.a, 7, 1);
+    out.a = asm_add_r64_imm(out.a, 7, 8);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tr);
+    out.a = asm_mov_r64_load(out.a, 1, 1, 0);
+    out.a = asm_emit(out.a, 243);
+    out.a = asm_emit(out.a, 164);
+    // NUL terminator at [ptr + 8 + total]
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tt);
+    out.a = asm_add_r64_r64(out.a, 1, 10);
+    out.a = asm_add_r64_imm(out.a, 1, 8);
+    out.a = asm_store_byte_imm(out.a, 1, 0);
+    out.a = asm_mov_r64_r64(out.a, 0, 10);
+    out.next_slot = saved_slot;
+    return cg_check_asm(out);
+}
+
+// str/Bytes equality via the streq subroutine: operands are
+// evaluated left then right; result RAX = 1 equal / 0 not.
+fn cg_streq_binop(cg: Codegen, idx: i64, left: i64, right: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut op: i64 = node_a(out.ck.p, idx);
+    out = cg_expr(out, left);
+    if out.err != 0 { return out; }
+    out.a = asm_push_r64(out.a, 0);
+    out = cg_expr(out, right);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_r64(out.a, 1, 0);
+    out.a = asm_pop_r64(out.a, 0);
+    out.want_streq = 1;
+    out.a = asm_call(out.a, out.streq);
+    if op == 48 {
+        out.a = asm_mov_r64_imm(out.a, 1, 1);
+        out.a = asm_xor_r64_r64(out.a, 0, 1);
+    }
+    return cg_check_asm(out);
 }
 
 fn cg_binop(cg: Codegen, idx: i64) -> Codegen {
@@ -481,7 +1227,17 @@ fn cg_binop(cg: Codegen, idx: i64) -> Codegen {
         out.a = asm_label(out.a, lend);
         return cg_check_asm(out);
     }
-    if cg_ty(out, left) == 12 || cg_ty(out, right) == 12 {
+    let mut lt: i64 = cg_ty(out, left);
+    let mut rt: i64 = cg_ty(out, right);
+    if lt == 12 || rt == 12 || lt == 13 || rt == 13 {
+        // str/Bytes: concat (str+str only) and equality only.
+        if lt == 12 && rt == 12 && op == 40 {
+            return cg_concat(out, left, right);
+        }
+        if (op == 46 || op == 48) &&
+            (lt == 12 || lt == 13) && (rt == 12 || rt == 13) {
+            return cg_streq_binop(out, idx, left, right);
+        }
         return cg_fail(out, 201, node_span_s(p, idx));
     }
     out = cg_expr(out, left);
@@ -491,15 +1247,28 @@ fn cg_binop(cg: Codegen, idx: i64) -> Codegen {
     if out.err != 0 { return out; }
     out.a = asm_mov_r64_r64(out.a, 1, 0);
     out.a = asm_pop_r64(out.a, 0);
-    out = cg_alu(out, op, node_span_s(p, idx));
+    let mut rty: i64 = lt;
+    if cg_int_width(lt) == 0 {
+        rty = rt;
+    }
+    out = cg_alu(out, op, node_span_s(p, idx), rty);
     return cg_check_asm(out);
 }
 
 fn cg_unary(cg: Codegen, idx: i64) -> Codegen {
     let mut out: Codegen = cg;
     let mut op: i64 = node_a(out.ck.p, idx);
+    if op == 62 {
+        // &x / &mut x: the address of the place (single word).
+        return cg_addr(out, ck_idx(node_c(out.ck.p, idx)));
+    }
     out = cg_expr(out, ck_idx(node_c(out.ck.p, idx)));
     if out.err != 0 { return out; }
+    if op == 42 {
+        // *r: load through the reference word.
+        out.a = asm_mov_r64_load(out.a, 0, 0, 0);
+        return cg_check_asm(out);
+    }
     if op == 41 {
         out.a = asm_neg_r64(out.a, 0);
         out.a = asm_jcc_label(out.a, 0, out.trap);
@@ -512,6 +1281,170 @@ fn cg_unary(cg: Codegen, idx: i64) -> Codegen {
         return cg_check_asm(out);
     }
     return cg_fail(out, 201, node_span_s(out.ck.p, idx));
+}
+
+// Address of an Index place in RAX (bounds-checked, trap 101).
+// want_byte: str/Bytes elements are bytes, arrays are 8-byte
+// slots. Temp slots for base/index are released on return.
+fn cg_index_addr(cg: Codegen, idx: i64, want_byte: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut p: Parser = out.ck.p;
+    let mut saved_slot: i64 = out.next_slot;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tb: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut ti: i64 = out.tmp_hash;
+    out = cg_expr(out, ck_idx(node_c(p, idx)));
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tb, 0);
+    out = cg_expr(out, ck_idx(node_d(p, idx)));
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * ti, 0);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tb);
+    out.a = asm_mov_r64_load(out.a, 1, 1, 0);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * ti);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, out.trap);
+    out.a = asm_cmp_r64_r64(out.a, 0, 1);
+    out.a = asm_jcc_label(out.a, 3, out.trap);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tb);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * ti);
+    if want_byte == 1 {
+        out.a = asm_add_r64_imm(out.a, 1, 8);
+    } else {
+        out = cg_shift_imm(out, 1, 4, 3);
+        out.a = asm_add_r64_imm(out.a, 1, 8);
+    }
+    out.a = asm_add_r64_r64(out.a, 0, 1);
+    out.next_slot = saved_slot;
+    return cg_check_asm(out);
+}
+
+// Address of a place expression in RAX (Var/Field/Index/*r).
+fn cg_addr(cg: Codegen, idx: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    if idx < 0 {
+        return cg_fail(out, 201, 0);
+    }
+    let mut p: Parser = out.ck.p;
+    let mut tag: i64 = node_tag(p, idx);
+    if tag == 10 {
+        let mut slot: i64 =
+            cg_local_slot(out, node_a(p, idx), node_b(p, idx));
+        if slot < 0 {
+            return cg_fail(out, 201, node_a(p, idx));
+        }
+        out.a = asm_lea_r64_mem(out.a, 0, 5, 0 - 8 * slot);
+        return cg_check_asm(out);
+    }
+    if tag == 21 {
+        let mut base: i64 = ck_idx(node_c(p, idx));
+        let mut off: i64 = cg_field_offset(out, cg_aux(out, base),
+            node_a(p, idx), node_b(p, idx),);
+        if off < 0 {
+            return cg_fail(out, 201, node_a(p, idx));
+        }
+        out = cg_expr(out, base);
+        if out.err != 0 { return out; }
+        if off > 0 {
+            out.a = asm_add_r64_imm(out.a, 0, off);
+        }
+        return cg_check_asm(out);
+    }
+    if tag == 22 {
+        let mut bt: i64 = cg_ty(out, ck_idx(node_c(p, idx)));
+        let mut wb: i64 = 0;
+        if bt == 12 || bt == 13 {
+            wb = 1;
+        }
+        return cg_index_addr(out, idx, wb);
+    }
+    if tag == 13 && node_a(p, idx) == 42 {
+        return cg_expr(out, ck_idx(node_c(p, idx)));
+    }
+    if tag == 20 {
+        return cg_addr(out, ck_idx(node_c(p, idx)));
+    }
+    return cg_fail(out, 201, node_span_s(p, idx));
+}
+
+// Shared record finisher: payloads (k of them, in order) are
+// pushed on the stack; allocates [tag?][slots], zero-fills,
+// stores payloads, RAX = record ptr in R10 throughout.
+fn cg_emit_rec(cg: Codegen, has_tag: i64, tag: i64, slots: i64,
+    k: i64,) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut base: i64 = 0;
+    if has_tag == 1 {
+        base = 8;
+    }
+    out.a = asm_mov_r64_imm(out.a, 0, base + 8 * slots);
+    out = cg_bump_alloc(out);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_r64(out.a, 10, 0);
+    if has_tag == 1 {
+        out.a = asm_mov_r64_imm(out.a, 1, tag);
+        out.a = asm_mov_r64_store(out.a, 10, 0, 1);
+    }
+    let mut i: i64 = 0;
+    while i < slots {
+        out.a = asm_mov_r64_imm(out.a, 1, 0);
+        out.a = asm_mov_r64_store(out.a, 10, base + 8 * i, 1);
+        i = i + 1;
+    }
+    let mut j: i64 = k - 1;
+    while j >= 0 {
+        out.a = asm_pop_r64(out.a, 1);
+        out.a = asm_mov_r64_store(out.a, 10, base + 8 * j, 1);
+        j = j - 1;
+    }
+    out.a = asm_mov_r64_r64(out.a, 0, 10);
+    return cg_check_asm(out);
+}
+
+// Evaluate a payload chain (pushing each), then finish a record.
+fn cg_emit_ctor(cg: Codegen, tag: i64, maxpay: i64, head: i64,
+    count: i64, at: i64,) -> Codegen {
+    let mut out: Codegen = cg;
+    if count > maxpay {
+        return cg_fail(out, 201, at);
+    }
+    let mut cur: i64 = head;
+    while cur >= 0 && out.err == 0 {
+        let mut nxt: i64 = ck_idx(node_next(out.ck.p, cur));
+        out = cg_expr(out, cur);
+        if out.err == 0 {
+            out.a = asm_push_r64(out.a, 0);
+        }
+        cur = nxt;
+    }
+    if out.err != 0 { return out; }
+    return cg_emit_rec(out, 1, tag, maxpay, count);
+}
+
+// Leading-dot ctor (tag 33) and Call-form Ok/Err/Some share this
+// resolution by variant name span s..e.
+fn cg_ctor_by_name(cg: Codegen, s: i64, e: i64, head: i64,
+    count: i64,) -> Codegen {
+    let mut out: Codegen = cg;
+    if ck_word_eq(out.ck, s, e, "Ok") {
+        return cg_emit_ctor(out, 0, 1, head, count, s);
+    }
+    if ck_word_eq(out.ck, s, e, "Err") {
+        return cg_emit_ctor(out, 1, 1, head, count, s);
+    }
+    if ck_word_eq(out.ck, s, e, "Some") {
+        return cg_emit_ctor(out, 0, 1, head, count, s);
+    }
+    let mut ei: i64 = cg_variant_enum(out, s, e);
+    if ei < 0 {
+        return cg_fail(out, 201, s);
+    }
+    let mut tag: i64 = cg_variant_tag(out, ei, s, e);
+    let mut maxpay: i64 = cg_enum_maxpay(out, ei);
+    return cg_emit_ctor(out, tag, maxpay, head, count, s);
 }
 
 // Print-int runtime subroutine (emitted once by cg_compile, entry
@@ -561,6 +1494,298 @@ fn cg_print_int(cg: Codegen) -> Codegen {
     return cg_check_asm(out);
 }
 
+// Unsigned twin of cg_print_int (u64/u128 values).
+fn cg_print_uint(cg: Codegen) -> Codegen {
+    let mut out: Codegen = cg;
+    out = cg_fresh(out);
+    let mut lloop: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut ldone: i64 = out.tmp_hash;
+    let mut end_disp: i64 = 0 - out.scratch_end;
+    out.a = asm_lea_r64_mem(out.a, 6, 5, end_disp);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_imm(out.a, 6, 10);
+    out.a = asm_label(out.a, lloop);
+    out.a = asm_xor_r64_r64(out.a, 2, 2);
+    out.a = asm_mov_r64_imm(out.a, 1, 10);
+    out.a = asm_div_r64(out.a, 1);
+    out.a = asm_add_r64_imm(out.a, 2, 48);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 2);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 5, lloop);
+    out.a = asm_label(out.a, ldone);
+    out.a = asm_lea_r64_mem(out.a, 2, 5, end_disp);
+    out.a = asm_sub_r64_r64(out.a, 2, 6);
+    out.a = asm_mov_r64_imm(out.a, 7, 1);
+    out.a = asm_mov_r64_imm(out.a, 0, 1);
+    out.a = asm_syscall(out.a);
+    return cg_check_asm(out);
+}
+
+// print(str): entry RAX = [len][bytes][NUL] record; writes the
+// bytes (write-all loop in R13/R14, syscall-preserved) plus a
+// newline from the registered literal label nl.
+fn cg_printstr_sub(cg: Codegen, nl: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    out = cg_fresh(out);
+    let mut lloop: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut ldone: i64 = out.tmp_hash;
+    out.a = asm_mov_r64_r64(out.a, 13, 0);
+    out.a = asm_add_r64_imm(out.a, 13, 8);
+    out.a = asm_mov_r64_load(out.a, 14, 0, 0);
+    out.a = asm_label(out.a, lloop);
+    out.a = asm_test_r64_r64(out.a, 14, 14);
+    out.a = asm_jcc_label(out.a, 4, ldone);
+    out.a = asm_mov_r64_imm(out.a, 7, 1);
+    out.a = asm_mov_r64_r64(out.a, 6, 13);
+    out.a = asm_mov_r64_r64(out.a, 2, 14);
+    out.a = asm_mov_r64_imm(out.a, 0, 1);
+    out.a = asm_syscall(out.a);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, out.trap);
+    out.a = asm_jcc_label(out.a, 4, ldone);
+    out.a = asm_add_r64_r64(out.a, 13, 0);
+    out.a = asm_sub_r64_r64(out.a, 14, 0);
+    out.a = asm_jmp_label(out.a, lloop);
+    out.a = asm_label(out.a, ldone);
+    out.a = asm_mov_r64_imm(out.a, 0, 1);
+    out.a = asm_mov_r64_imm(out.a, 7, 1);
+    out.a = asm_lea_r64_label(out.a, 6, nl);
+    out.a = asm_mov_r64_imm(out.a, 2, 1);
+    out.a = asm_syscall(out.a);
+    out.a = asm_ret(out.a);
+    return cg_check_asm(out);
+}
+
+// print(char): entry RAX = scalar; UTF-8 encodes it backwards
+// into the frame scratch (newline first), one write syscall.
+fn cg_printchar_sub(cg: Codegen) -> Codegen {
+    let mut out: Codegen = cg;
+    out = cg_fresh(out);
+    let mut l1: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut l2: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut l3: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut ldone: i64 = out.tmp_hash;
+    let mut end_disp: i64 = 0 - out.scratch_end;
+    out.a = asm_lea_r64_mem(out.a, 9, 5, end_disp);
+    out.a = asm_mov_r64_r64(out.a, 6, 9);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_imm(out.a, 6, 10);
+    out.a = asm_mov_r64_r64(out.a, 8, 0);
+    out.a = asm_cmp_r64_imm(out.a, 8, 128);
+    out.a = asm_jcc_label(out.a, 2, l1);
+    out.a = asm_cmp_r64_imm(out.a, 8, 2048);
+    out.a = asm_jcc_label(out.a, 2, l2);
+    out.a = asm_cmp_r64_imm(out.a, 8, 65536);
+    out.a = asm_jcc_label(out.a, 2, l3);
+    // 4-byte, stored backwards (last byte first).
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out.a = asm_mov_r64_imm(out.a, 1, 63);
+    out = cg_and_rr(out, 0, 1);
+    out.a = asm_add_r64_imm(out.a, 0, 128);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 0);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out = cg_shift_imm(out, 0, 7, 6);
+    out.a = asm_mov_r64_imm(out.a, 1, 63);
+    out = cg_and_rr(out, 0, 1);
+    out.a = asm_add_r64_imm(out.a, 0, 128);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 0);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out = cg_shift_imm(out, 0, 7, 12);
+    out.a = asm_mov_r64_imm(out.a, 1, 63);
+    out = cg_and_rr(out, 0, 1);
+    out.a = asm_add_r64_imm(out.a, 0, 128);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 0);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out = cg_shift_imm(out, 0, 7, 18);
+    out.a = asm_add_r64_imm(out.a, 0, 240);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 0);
+    out.a = asm_jmp_label(out.a, ldone);
+    out.a = asm_label(out.a, l3);
+    // 3-byte, stored backwards (last byte first).
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out.a = asm_mov_r64_imm(out.a, 1, 63);
+    out = cg_and_rr(out, 0, 1);
+    out.a = asm_add_r64_imm(out.a, 0, 128);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 0);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out = cg_shift_imm(out, 0, 7, 6);
+    out.a = asm_mov_r64_imm(out.a, 1, 63);
+    out = cg_and_rr(out, 0, 1);
+    out.a = asm_add_r64_imm(out.a, 0, 128);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 0);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out = cg_shift_imm(out, 0, 7, 12);
+    out.a = asm_add_r64_imm(out.a, 0, 224);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 0);
+    out.a = asm_jmp_label(out.a, ldone);
+    out.a = asm_label(out.a, l2);
+    // 2-byte [192|(s>>6)] [128|(s&63)]: stored backwards, so the
+    // continuation byte is stored first.
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out.a = asm_mov_r64_imm(out.a, 1, 63);
+    out = cg_and_rr(out, 0, 1);
+    out.a = asm_add_r64_imm(out.a, 0, 128);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 0);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out = cg_shift_imm(out, 0, 7, 6);
+    out.a = asm_add_r64_imm(out.a, 0, 192);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 0);
+    out.a = asm_jmp_label(out.a, ldone);
+    out.a = asm_label(out.a, l1);
+    out.a = asm_sub_r64_imm(out.a, 6, 1);
+    out.a = asm_store_byte_r64(out.a, 6, 8);
+    out.a = asm_label(out.a, ldone);
+    out.a = asm_mov_r64_r64(out.a, 2, 9);
+    out.a = asm_sub_r64_r64(out.a, 2, 6);
+    out.a = asm_mov_r64_imm(out.a, 7, 1);
+    out.a = asm_mov_r64_imm(out.a, 0, 1);
+    out.a = asm_syscall(out.a);
+    out.a = asm_ret(out.a);
+    return cg_check_asm(out);
+}
+
+// str/Bytes equality: entry RAX=L, RCX=R; result RAX 1/0.
+fn cg_streq_sub(cg: Codegen) -> Codegen {
+    let mut out: Codegen = cg;
+    out = cg_fresh(out);
+    let mut lne: i64 = out.tmp_hash;
+    out.a = asm_mov_r64_r64(out.a, 9, 1);
+    out.a = asm_mov_r64_r64(out.a, 8, 0);
+    out.a = asm_mov_r64_load(out.a, 0, 8, 0);
+    out.a = asm_mov_r64_load(out.a, 1, 9, 0);
+    out.a = asm_cmp_r64_r64(out.a, 0, 1);
+    out.a = asm_jcc_label(out.a, 5, lne);
+    out.a = asm_mov_r64_r64(out.a, 6, 8);
+    out.a = asm_add_r64_imm(out.a, 6, 8);
+    out.a = asm_mov_r64_r64(out.a, 7, 9);
+    out.a = asm_add_r64_imm(out.a, 7, 8);
+    out.a = asm_mov_r64_load(out.a, 1, 8, 0);
+    out.a = asm_emit(out.a, 243);
+    out.a = asm_emit(out.a, 166);
+    out.a = asm_mov_r64_imm(out.a, 0, 0);
+    out.a = asm_setcc_r64(out.a, 4, 0);
+    out.a = asm_ret(out.a);
+    out.a = asm_label(out.a, lne);
+    out.a = asm_mov_r64_imm(out.a, 0, 0);
+    out.a = asm_ret(out.a);
+    return cg_check_asm(out);
+}
+
+// read_file(pathrec in RAX) -> str record in RAX: openat
+// (AT_FDCWD, O_RDONLY), read up to 65536 bytes into a fresh
+// bump record, NUL-terminate. IO errors trap 101 (seed shape).
+fn cg_readfile_sub(cg: Codegen) -> Codegen {
+    let mut out: Codegen = cg;
+    out = cg_fresh(out);
+    let mut lloop: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut ldone: i64 = out.tmp_hash;
+    out.a = asm_mov_r64_r64(out.a, 9, 0);
+    out.a = asm_mov_r64_imm(out.a, 0, 65545);
+    out = cg_bump_alloc(out);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_r64(out.a, 13, 0);
+    out.a = asm_mov_r64_imm(out.a, 0, 257);
+    out.a = asm_mov_r64_imm(out.a, 7, 0 - 100);
+    out.a = asm_lea_r64_mem(out.a, 6, 9, 8);
+    out.a = asm_xor_r64_r64(out.a, 2, 2);
+    out.a = asm_xor_r64_r64(out.a, 10, 10);
+    out.a = asm_syscall(out.a);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, out.trap);
+    out.a = asm_mov_r64_r64(out.a, 9, 0);
+    out.a = asm_xor_r64_r64(out.a, 14, 14);
+    out.a = asm_label(out.a, lloop);
+    out.a = asm_mov_r64_r64(out.a, 7, 9);
+    out.a = asm_mov_r64_r64(out.a, 6, 13);
+    out.a = asm_add_r64_r64(out.a, 6, 14);
+    out.a = asm_add_r64_imm(out.a, 6, 8);
+    out.a = asm_mov_r64_imm(out.a, 2, 65536);
+    out.a = asm_sub_r64_r64(out.a, 2, 14);
+    out.a = asm_mov_r64_imm(out.a, 0, 0);
+    out.a = asm_syscall(out.a);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, out.trap);
+    out.a = asm_cmp_r64_imm(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 4, ldone);
+    out.a = asm_add_r64_r64(out.a, 14, 0);
+    out.a = asm_jmp_label(out.a, lloop);
+    out.a = asm_label(out.a, ldone);
+    out.a = asm_mov_r64_r64(out.a, 7, 9);
+    out.a = asm_mov_r64_imm(out.a, 0, 3);
+    out.a = asm_syscall(out.a);
+    out.a = asm_mov_r64_store(out.a, 13, 0, 14);
+    out.a = asm_mov_r64_r64(out.a, 1, 13);
+    out.a = asm_add_r64_r64(out.a, 1, 14);
+    out.a = asm_add_r64_imm(out.a, 1, 8);
+    out.a = asm_store_byte_imm(out.a, 1, 0);
+    out.a = asm_mov_r64_r64(out.a, 0, 13);
+    out.a = asm_ret(out.a);
+    return cg_check_asm(out);
+}
+
+// write_file(pathrec RDI, datarec RSI) -> bytes written in RAX:
+// openat (O_WRONLY|O_CREAT|O_TRUNC, 0644), write-all, close.
+// Errors trap 101 (seed shape).
+fn cg_writefile_sub(cg: Codegen) -> Codegen {
+    let mut out: Codegen = cg;
+    out = cg_fresh(out);
+    let mut lloop: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut ldone: i64 = out.tmp_hash;
+    out.a = asm_mov_r64_r64(out.a, 13, 6);
+    out.a = asm_mov_r64_r64(out.a, 9, 7);
+    out.a = asm_mov_r64_imm(out.a, 0, 257);
+    out.a = asm_mov_r64_imm(out.a, 7, 0 - 100);
+    out.a = asm_lea_r64_mem(out.a, 6, 9, 8);
+    out.a = asm_mov_r64_imm(out.a, 2, 577);
+    out.a = asm_mov_r64_imm(out.a, 10, 420);
+    out.a = asm_syscall(out.a);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, out.trap);
+    out.a = asm_mov_r64_r64(out.a, 9, 0);
+    out.a = asm_mov_r64_load(out.a, 14, 13, 0);
+    out.a = asm_label(out.a, lloop);
+    out.a = asm_test_r64_r64(out.a, 14, 14);
+    out.a = asm_jcc_label(out.a, 4, ldone);
+    out.a = asm_mov_r64_r64(out.a, 7, 9);
+    out.a = asm_mov_r64_r64(out.a, 6, 13);
+    out.a = asm_add_r64_imm(out.a, 6, 8);
+    out.a = asm_mov_r64_load(out.a, 0, 13, 0);
+    out.a = asm_sub_r64_r64(out.a, 0, 14);
+    out.a = asm_add_r64_r64(out.a, 6, 0);
+    out.a = asm_mov_r64_r64(out.a, 2, 14);
+    out.a = asm_mov_r64_imm(out.a, 0, 1);
+    out.a = asm_syscall(out.a);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 14, out.trap);
+    out.a = asm_sub_r64_r64(out.a, 14, 0);
+    out.a = asm_jmp_label(out.a, lloop);
+    out.a = asm_label(out.a, ldone);
+    out.a = asm_mov_r64_load(out.a, 1, 13, 0);
+    out.a = asm_mov_r64_r64(out.a, 7, 9);
+    out.a = asm_mov_r64_imm(out.a, 0, 3);
+    out.a = asm_syscall(out.a);
+    out.a = asm_mov_r64_r64(out.a, 0, 1);
+    out.a = asm_ret(out.a);
+    return cg_check_asm(out);
+}
+
 fn cg_print(cg: Codegen, idx: i64) -> Codegen {
     let mut out: Codegen = cg;
     let mut p: Parser = out.ck.p;
@@ -603,14 +1828,169 @@ fn cg_print(cg: Codegen, idx: i64) -> Codegen {
         out.a = asm_mov_r64_imm(out.a, 0, 0);
         return cg_check_asm(out);
     }
+    if ty == 12 {
+        out = cg_expr(out, arg);
+        if out.err != 0 { return out; }
+        out.want_printstr = 1;
+        out.a = asm_call(out.a, out.printstr);
+        out.a = asm_mov_r64_imm(out.a, 0, 0);
+        return cg_check_asm(out);
+    }
+    if ty == 14 {
+        out = cg_expr(out, arg);
+        if out.err != 0 { return out; }
+        out.want_printchar = 1;
+        out.a = asm_call(out.a, out.printchar);
+        out.a = asm_mov_r64_imm(out.a, 0, 0);
+        return cg_check_asm(out);
+    }
     if (ty >= 1 && ty <= 10) || ty == 0 {
         out = cg_expr(out, arg);
         if out.err != 0 { return out; }
-        out.a = asm_call(out.a, out.printint);
+        if ty == 9 || ty == 10 {
+            out.want_printuint = 1;
+            out.a = asm_call(out.a, out.printuint);
+        } else {
+            out.a = asm_call(out.a, out.printint);
+        }
         out.a = asm_mov_r64_imm(out.a, 0, 0);
         return cg_check_asm(out);
     }
     return cg_fail(out, 208, node_span_s(p, arg));
+}
+
+// >6-arg SysV call: all args evaluated left-to-right and pushed;
+// reg args are loaded from their stack slots, stack args shift
+// down over the reg slots, call, then the caller cleans the
+// stack-argument bytes. Param width normalisation per arg.
+fn cg_call_many(cg: Codegen, idx: i64, decl: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut p: Parser = out.ck.p;
+    let mut argc: i64 = node_d(p, idx);
+    let mut cur: i64 = ck_idx(node_c(p, idx));
+    let mut pp: i64 = ck_idx(node_pad(p, decl));
+    while cur >= 0 && out.err == 0 {
+        let mut nxt: i64 = ck_idx(node_next(p, cur));
+        out = cg_expr(out, cur);
+        if out.err == 0 {
+            let mut pty: i64 = 0;
+            if pp >= 0 {
+                pty = param_ty(p, pp);
+                pp = ck_idx(param_next(p, pp));
+            }
+            out = cg_normalize_reg(out, 0, pty);
+            out.a = asm_push_r64(out.a, 0);
+        }
+        cur = nxt;
+    }
+    if out.err != 0 { return out; }
+    let mut i: i64 = 0;
+    while i < 6 {
+        out.a = asm_mov_r64_load(out.a, cg_arg_reg(i), 4,
+            8 * (argc - 1 - i),);
+        i = i + 1;
+    }
+    // Stack args sit in the top slots in reverse order ([rsp] =
+    // last arg); reverse them in place (emitted swaps) so arg_6
+    // lands at [rsp] as the callee expects. No rsp adjust before
+    // the call: the reg-arg slots above become dead space, and
+    // the post-call cleanup drops every pushed slot.
+    let mut nstk: i64 = argc - 6;
+    let mut k: i64 = 0;
+    while k < nstk / 2 {
+        let mut j2: i64 = nstk - 1 - k;
+        out.a = asm_mov_r64_load(out.a, 0, 4, 8 * k);
+        out.a = asm_mov_r64_load(out.a, 10, 4, 8 * j2);
+        out.a = asm_mov_r64_store(out.a, 4, 8 * k, 10);
+        out.a = asm_mov_r64_store(out.a, 4, 8 * j2, 0);
+        k = k + 1;
+    }
+    let mut h: i64 = cg_hash_span(p, node_a(p, decl), node_b(p, decl));
+    out.a = asm_call(out.a, h);
+    out.a = asm_add_r64_imm(out.a, 4, 8 * argc);
+    return cg_check_asm(out);
+}
+
+// argv_get(i) -> Result record: Ok(str) built from the OS argv
+// C-string; Err(i) on bounds failure (payload is the index).
+fn cg_argv_get(cg: Codegen) -> Codegen {
+    let mut out: Codegen = cg;
+    out.heap = 1;
+    let mut saved_slot: i64 = out.next_slot;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut ti: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut targc: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut targv: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tp: i64 = out.tmp_hash;
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * ti, 0);
+    out.a = asm_mov_r64_r64(out.a, 0, 12);
+    out.a = asm_sub_r64_imm(out.a, 0, 262144);
+    out.a = asm_mov_r64_load(out.a, 1, 0, 0);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * targc, 1);
+    out.a = asm_mov_r64_load(out.a, 1, 0, 8);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * targv, 1);
+    out = cg_fresh(out);
+    let mut lerr: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut lend: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut llen: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut ldone: i64 = out.tmp_hash;
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * ti);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, lerr);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * targc);
+    out.a = asm_cmp_r64_r64(out.a, 0, 1);
+    out.a = asm_jcc_label(out.a, 3, lerr);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * targv);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * ti);
+    out = cg_shift_imm(out, 1, 4, 3);
+    out.a = asm_add_r64_r64(out.a, 0, 1);
+    out.a = asm_mov_r64_load(out.a, 0, 0, 0);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tp, 0);
+    // strlen into R8, cursor in R9
+    out.a = asm_xor_r64_r64(out.a, 8, 8);
+    out.a = asm_mov_r64_r64(out.a, 9, 0);
+    out.a = asm_label(out.a, llen);
+    out = cg_movzx_byte0(out, 0, 9);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 4, ldone);
+    out.a = asm_add_r64_imm(out.a, 9, 1);
+    out.a = asm_add_r64_imm(out.a, 8, 1);
+    out.a = asm_jmp_label(out.a, llen);
+    out.a = asm_label(out.a, ldone);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out.a = asm_add_r64_imm(out.a, 0, 9);
+    out = cg_bump_alloc(out);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_r64(out.a, 10, 0);
+    out.a = asm_mov_r64_store(out.a, 10, 0, 8);
+    out.a = asm_mov_r64_load(out.a, 6, 5, 0 - 8 * tp);
+    out.a = asm_mov_r64_r64(out.a, 7, 10);
+    out.a = asm_add_r64_imm(out.a, 7, 8);
+    out.a = asm_mov_r64_r64(out.a, 1, 8);
+    out.a = asm_emit(out.a, 243);
+    out.a = asm_emit(out.a, 164);
+    out.a = asm_push_r64(out.a, 10);
+    out = cg_emit_rec(out, 1, 0, 1, 1);
+    if out.err != 0 { return out; }
+    out.a = asm_jmp_label(out.a, lend);
+    out.a = asm_label(out.a, lerr);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * ti);
+    out.a = asm_push_r64(out.a, 0);
+    out = cg_emit_rec(out, 1, 1, 1, 1);
+    if out.err != 0 { return out; }
+    out.a = asm_label(out.a, lend);
+    out.next_slot = saved_slot;
+    return cg_check_asm(out);
 }
 
 fn cg_call(cg: Codegen, idx: i64) -> Codegen {
@@ -622,36 +2002,130 @@ fn cg_call(cg: Codegen, idx: i64) -> Codegen {
         return cg_print(out, idx);
     }
     let mut decl: i64 = cg_find_fn(out, s, e);
-    if decl < 0 {
-        // len/Ok/Err/Some/int-width conversions and any other
-        // builtin are outside the skeleton subset.
-        return cg_fail(out, 201, s);
-    }
     let mut argc: i64 = node_d(p, idx);
-    if argc != node_d(p, decl) {
-        return cg_fail(out, 206, s);
-    }
-    if argc > 6 {
-        return cg_fail(out, 212, s);
-    }
-    let mut cur: i64 = ck_idx(node_c(p, idx));
-    while cur >= 0 && out.err == 0 {
-        let mut nxt: i64 = ck_idx(node_next(p, cur));
-        out = cg_expr(out, cur);
-        if out.err == 0 {
-            out.a = asm_push_r64(out.a, 0);
+    let mut head: i64 = ck_idx(node_c(p, idx));
+    if decl >= 0 {
+        if argc != node_d(p, decl) {
+            return cg_fail(out, 206, s);
         }
-        cur = nxt;
+        if argc > 6 {
+            return cg_call_many(out, idx, decl);
+        }
+        let mut cur: i64 = head;
+        let mut pp: i64 = ck_idx(node_pad(p, decl));
+        while cur >= 0 && out.err == 0 {
+            let mut nxt: i64 = ck_idx(node_next(p, cur));
+            out = cg_expr(out, cur);
+            if out.err == 0 {
+                let mut pty: i64 = 0;
+                if pp >= 0 {
+                    pty = param_ty(p, pp);
+                    pp = ck_idx(param_next(p, pp));
+                }
+                out = cg_normalize_reg(out, 0, pty);
+                out.a = asm_push_r64(out.a, 0);
+            }
+            cur = nxt;
+        }
+        if out.err != 0 { return out; }
+        let mut i: i64 = argc - 1;
+        while i >= 0 {
+            out.a = asm_pop_r64(out.a, cg_arg_reg(i));
+            i = i - 1;
+        }
+        let mut h: i64 = cg_hash_span(p, node_a(p, decl), node_b(p, decl));
+        out.a = asm_call(out.a, h);
+        return cg_check_asm(out);
     }
-    if out.err != 0 { return out; }
-    let mut i: i64 = argc - 1;
-    while i >= 0 {
-        out.a = asm_pop_r64(out.a, cg_arg_reg(i));
-        i = i - 1;
+    // Builtins by last path segment (checker dispatch order).
+    let mut ts: i64 = cg_tail_start(out, s, e);
+    if ck_word_eq(out.ck, ts, e, "len") {
+        if argc != 1 {
+            return cg_fail(out, 206, ts);
+        }
+        out = cg_expr(out, head);
+        if out.err != 0 { return out; }
+        out.a = asm_mov_r64_load(out.a, 0, 0, 0);
+        return cg_check_asm(out);
     }
-    let mut h: i64 = cg_hash_span(p, node_a(p, decl), node_b(p, decl));
-    out.a = asm_call(out.a, h);
-    return cg_check_asm(out);
+    if ck_word_eq(out.ck, ts, e, "Ok") ||
+        ck_word_eq(out.ck, ts, e, "Err") ||
+        ck_word_eq(out.ck, ts, e, "Some") {
+        if argc != 1 {
+            return cg_fail(out, 206, ts);
+        }
+        return cg_ctor_by_name(out, ts, e, head, argc);
+    }
+    let mut wty: i64 = ty_code_of(p, ts, e);
+    if wty >= 1 && wty <= 10 {
+        if argc != 1 {
+            return cg_fail(out, 206, ts);
+        }
+        out = cg_expr(out, head);
+        if out.err != 0 { return out; }
+        out = cg_normalize_reg(out, 0, wty);
+        return cg_check_asm(out);
+    }
+    if ck_word_eq(out.ck, ts, e, "argv_len") {
+        if argc != 0 {
+            return cg_fail(out, 206, ts);
+        }
+        out.heap = 1;
+        out.a = asm_mov_r64_r64(out.a, 0, 12);
+        out.a = asm_sub_r64_imm(out.a, 0, 262144);
+        out.a = asm_mov_r64_load(out.a, 0, 0, 0);
+        return cg_check_asm(out);
+    }
+    if ck_word_eq(out.ck, ts, e, "argv_get") {
+        if argc != 1 {
+            return cg_fail(out, 206, ts);
+        }
+        out = cg_expr(out, head);
+        if out.err != 0 { return out; }
+        return cg_argv_get(out);
+    }
+    if ck_word_eq(out.ck, ts, e, "read_file") {
+        if argc != 1 {
+            return cg_fail(out, 206, ts);
+        }
+        out = cg_expr(out, head);
+        if out.err != 0 { return out; }
+        out.want_readfile = 1;
+        out.a = asm_call(out.a, out.readfile);
+        return cg_check_asm(out);
+    }
+    if ck_word_eq(out.ck, ts, e, "write_file") {
+        if argc != 2 {
+            return cg_fail(out, 206, ts);
+        }
+        let mut cur2: i64 = head;
+        while cur2 >= 0 && out.err == 0 {
+            let mut nxt2: i64 = ck_idx(node_next(p, cur2));
+            out = cg_expr(out, cur2);
+            if out.err == 0 {
+                out.a = asm_push_r64(out.a, 0);
+            }
+            cur2 = nxt2;
+        }
+        if out.err != 0 { return out; }
+        out.a = asm_pop_r64(out.a, 6);
+        out.a = asm_pop_r64(out.a, 7);
+        out.want_writefile = 1;
+        out.a = asm_call(out.a, out.writefile);
+        return cg_check_asm(out);
+    }
+    if ck_word_eq(out.ck, ts, e, "bump_alloc") {
+        if argc != 1 {
+            return cg_fail(out, 206, ts);
+        }
+        out = cg_expr(out, head);
+        if out.err != 0 { return out; }
+        return cg_bump_alloc(out);
+    }
+    if cg_variant_enum(out, ts, e) >= 0 {
+        return cg_ctor_by_name(out, ts, e, head, argc);
+    }
+    return cg_fail(out, 201, ts);
 }
 
 fn cg_if(cg: Codegen, idx: i64) -> Codegen {
@@ -699,6 +2173,8 @@ fn cg_while(cg: Codegen, idx: i64) -> Codegen {
     out.loops = buf_push_u32_le(out.loops, ltop);
     out.loops = buf_push_u32_le(out.loops, 0);
     out.loops = buf_push_u32_le(out.loops, 0);
+    out.loops = buf_push_u32_le(out.loops, out.defers.len);
+    out.loops = buf_push_u32_le(out.loops, 0);
     if out.loops.err != 0 {
         return cg_fail(out, 210, node_span_s(p, idx));
     }
@@ -713,6 +2189,759 @@ fn cg_while(cg: Codegen, idx: i64) -> Codegen {
     out.a = asm_label(out.a, lend);
     out.loops = ck_buf_trunc(out.loops, saved_loops);
     out.a = asm_mov_r64_imm(out.a, 0, 0);
+    return cg_check_asm(out);
+}
+
+// Emit calls to live defer bodies above byte-height `target`
+// (LIFO). Does not change the compile-time stack.
+fn cg_call_defers(cg: Codegen, target: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut pos: i64 = out.defers.len - 8;
+    while pos >= target {
+        out.a = asm_call(out.a, buf_u32_le(out.defers, pos));
+        pos = pos - 8;
+    }
+    return cg_check_asm(out);
+}
+
+// Seal RAX in the fn ret_slot, run defers to `target`, reload.
+fn cg_seal_unwind(cg: Codegen, target: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * out.ret_slot, 0);
+    out = cg_call_defers(out, target);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * out.ret_slot);
+    return cg_check_asm(out);
+}
+
+// defer stmt: body emitted out-of-line as a subroutine at this
+// point (jumped over), registered on the defer stack afterwards.
+fn cg_defer_stmt(cg: Codegen, idx: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    if out.indefer > 0 {
+        return cg_fail(out, 201, node_span_s(out.ck.p, idx));
+    }
+    out = cg_fresh(out);
+    let mut lbody: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut lskip: i64 = out.tmp_hash;
+    out.a = asm_jmp_label(out.a, lskip);
+    out.a = asm_label(out.a, lbody);
+    // indefer encodes 1 + loops.len at body entry: break/continue
+    // may only target loops pushed inside the body.
+    out.indefer = 1 + out.loops.len;
+    let mut body: i64 = ck_idx(node_c(out.ck.p, idx));
+    if node_e(out.ck.p, idx) == 1 {
+        out = cg_block(out, body);
+    } else {
+        out = cg_expr(out, body);
+    }
+    out.indefer = 0;
+    if out.err != 0 { return out; }
+    out.a = asm_ret(out.a);
+    out.a = asm_label(out.a, lskip);
+    out.defers = buf_push_u32_le(out.defers, lbody);
+    out.defers = buf_push_u32_le(out.defers, 0);
+    if out.defers.err != 0 {
+        return cg_fail(out, 210, node_span_s(out.ck.p, idx));
+    }
+    out.a = asm_mov_r64_imm(out.a, 0, 0);
+    return cg_check_asm(out);
+}
+
+// Push a loop record (24-byte stride; see header).
+fn cg_push_loop(cg: Codegen, brk: i64, cont: i64, at: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    out.loops = buf_push_u32_le(out.loops, brk);
+    out.loops = buf_push_u32_le(out.loops, cont);
+    out.loops = buf_push_u32_le(out.loops, 0);
+    out.loops = buf_push_u32_le(out.loops, 0);
+    out.loops = buf_push_u32_le(out.loops, out.defers.len);
+    out.loops = buf_push_u32_le(out.loops, 0);
+    if out.loops.err != 0 {
+        return cg_fail(out, 210, at);
+    }
+    return out;
+}
+
+// for over a range (.. excl / ..= incl): loop var IS the counter
+// slot; body may mutate it (checked increment after the body).
+fn cg_for_range(cg: Codegen, idx: i64, iter: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut p: Parser = out.ck.p;
+    let mut inclusive: i64 = 0;
+    if node_a(p, iter) == 39 {
+        inclusive = 1;
+    }
+    let mut ltop: i64 = 0;
+    let mut lcont: i64 = 0;
+    let mut lend: i64 = 0;
+    out = cg_fresh(out);
+    ltop = out.tmp_hash;
+    out = cg_fresh(out);
+    lcont = out.tmp_hash;
+    out = cg_fresh(out);
+    lend = out.tmp_hash;
+    let mut saved_slot: i64 = out.next_slot;
+    let mut saved_locals: i64 = out.locals.len;
+    let mut saved_loops: i64 = out.loops.len;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tcur: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut thi: i64 = out.tmp_hash;
+    out = cg_expr(out, ck_idx(node_c(p, iter)));
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tcur, 0);
+    let mut hi_node: i64 = ck_idx(node_d(p, iter));
+    if hi_node < 0 {
+        return cg_fail(out, 201, node_span_s(p, idx));
+    }
+    out = cg_expr(out, hi_node);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * thi, 0);
+    out = cg_push_loop(out, lend, lcont, node_span_s(p, idx));
+    if out.err != 0 { return out; }
+    out = cg_push_local(out, node_a(p, idx), node_b(p, idx), tcur, 4, 0);
+    if out.err != 0 { return out; }
+    out.a = asm_label(out.a, ltop);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tcur);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * thi);
+    out.a = asm_cmp_r64_r64(out.a, 0, 1);
+    if inclusive == 1 {
+        out.a = asm_jcc_label(out.a, 15, lend);
+    } else {
+        out.a = asm_jcc_label(out.a, 13, lend);
+    }
+    out = cg_block(out, ck_idx(node_d(p, idx)));
+    if out.err != 0 { return out; }
+    out.a = asm_label(out.a, lcont);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tcur);
+    out.a = asm_add_r64_imm(out.a, 0, 1);
+    out.a = asm_jcc_label(out.a, 0, out.trap);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tcur, 0);
+    out.a = asm_jmp_label(out.a, ltop);
+    out.a = asm_label(out.a, lend);
+    out.loops = ck_buf_trunc(out.loops, saved_loops);
+    out = cg_trunc_locals(out, saved_locals);
+    out.next_slot = saved_slot;
+    out.a = asm_mov_r64_imm(out.a, 0, 0);
+    return cg_check_asm(out);
+}
+
+// for over arrays/Bytes/str: cursor temp + per-iteration element
+// load into the loop-var slot. Str elements are UTF-8 scalars.
+fn cg_for_coll(cg: Codegen, idx: i64, iter: i64, ity: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut p: Parser = out.ck.p;
+    let mut elem_ty: i64 = 0;
+    if ity == 13 {
+        elem_ty = 6;
+    }
+    if ity == 12 {
+        elem_ty = 14;
+    }
+    let mut ltop: i64 = 0;
+    let mut lcont: i64 = 0;
+    let mut lend: i64 = 0;
+    out = cg_fresh(out);
+    ltop = out.tmp_hash;
+    out = cg_fresh(out);
+    lcont = out.tmp_hash;
+    out = cg_fresh(out);
+    lend = out.tmp_hash;
+    let mut saved_slot: i64 = out.next_slot;
+    let mut saved_locals: i64 = out.locals.len;
+    let mut saved_loops: i64 = out.loops.len;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tptr: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tcur: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tadv: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tvar: i64 = out.tmp_hash;
+    out = cg_expr(out, iter);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tptr, 0);
+    out.a = asm_mov_r64_imm(out.a, 0, 0);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tcur, 0);
+    out.a = asm_mov_r64_imm(out.a, 0, 1);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tadv, 0);
+    out = cg_push_loop(out, lend, lcont, node_span_s(p, idx));
+    if out.err != 0 { return out; }
+    out = cg_push_local(out, node_a(p, idx), node_b(p, idx), tvar,
+        elem_ty, 0,);
+    if out.err != 0 { return out; }
+    out.a = asm_label(out.a, ltop);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tptr);
+    out.a = asm_mov_r64_load(out.a, 1, 0, 0);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tcur);
+    out.a = asm_cmp_r64_r64(out.a, 0, 1);
+    out.a = asm_jcc_label(out.a, 13, lend);
+    if ity == 12 {
+        out = cg_for_str_elem(out, tptr, tcur, tvar, tadv);
+        if out.err != 0 { return out; }
+    } else if ity == 13 {
+        out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tptr);
+        out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tcur);
+        out.a = asm_add_r64_imm(out.a, 1, 8);
+        out.a = asm_add_r64_r64(out.a, 0, 1);
+        out = cg_movzx_byte0(out, 0, 0);
+    } else {
+        out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tptr);
+        out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tcur);
+        out = cg_shift_imm(out, 1, 4, 3);
+        out.a = asm_add_r64_imm(out.a, 1, 8);
+        out.a = asm_add_r64_r64(out.a, 0, 1);
+        out.a = asm_mov_r64_load(out.a, 0, 0, 0);
+    }
+    if out.err != 0 { return out; }
+    if ity != 12 {
+        out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tvar, 0);
+    }
+    out = cg_block(out, ck_idx(node_d(p, idx)));
+    if out.err != 0 { return out; }
+    out.a = asm_label(out.a, lcont);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tcur);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tadv);
+    out.a = asm_add_r64_r64(out.a, 0, 1);
+    out.a = asm_jcc_label(out.a, 0, out.trap);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tcur, 0);
+    out.a = asm_jmp_label(out.a, ltop);
+    out.a = asm_label(out.a, lend);
+    out.loops = ck_buf_trunc(out.loops, saved_loops);
+    out = cg_trunc_locals(out, saved_locals);
+    out.next_slot = saved_slot;
+    out.a = asm_mov_r64_imm(out.a, 0, 0);
+    return cg_check_asm(out);
+}
+
+// UTF-8 scalar decode at [tptr+8+tcur] -> tvar, advance in tadv.
+// Invalid/truncated sequences decode best-effort (documented).
+fn cg_for_str_elem(cg: Codegen, tptr: i64, tcur: i64, tvar: i64,
+    tadv: i64,) -> Codegen {
+    let mut out: Codegen = cg;
+    out = cg_fresh(out);
+    let mut l1: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut l2: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut l3: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut ldone: i64 = out.tmp_hash;
+    // R8 = byte0
+    out.a = asm_mov_r64_load(out.a, 8, 5, 0 - 8 * tptr);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tcur);
+    out.a = asm_add_r64_imm(out.a, 8, 8);
+    out.a = asm_add_r64_r64(out.a, 8, 1);
+    out = cg_movzx_byte0(out, 8, 8);
+    out.a = asm_mov_r64_imm(out.a, 0, 1);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tadv, 0);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tvar, 8);
+    out.a = asm_cmp_r64_imm(out.a, 8, 128);
+    out.a = asm_jcc_label(out.a, 2, ldone);
+    out.a = asm_cmp_r64_imm(out.a, 8, 224);
+    out.a = asm_jcc_label(out.a, 2, l2);
+    out.a = asm_cmp_r64_imm(out.a, 8, 240);
+    out.a = asm_jcc_label(out.a, 2, l3);
+    // 4-byte
+    out.a = asm_mov_r64_load(out.a, 9, 5, 0 - 8 * tptr);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tcur);
+    out.a = asm_add_r64_imm(out.a, 9, 8);
+    out.a = asm_add_r64_imm(out.a, 1, 1);
+    out.a = asm_add_r64_r64(out.a, 9, 1);
+    out = cg_movzx_byte0(out, 9, 9);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out.a = asm_mov_r64_imm(out.a, 1, 7);
+    out = cg_and_rr(out, 0, 1);
+    out = cg_shift_imm(out, 0, 4, 18);
+    out.a = asm_mov_r64_r64(out.a, 1, 9);
+    out.a = asm_mov_r64_imm(out.a, 10, 63);
+    out = cg_and_rr(out, 1, 10);
+    out = cg_shift_imm(out, 1, 4, 12);
+    out = cg_or_rr(out, 0, 1);
+    out.a = asm_mov_r64_load(out.a, 10, 5, 0 - 8 * tptr);
+    out.a = asm_mov_r64_load(out.a, 11, 5, 0 - 8 * tcur);
+    out.a = asm_add_r64_imm(out.a, 10, 10);
+    out.a = asm_add_r64_r64(out.a, 10, 11);
+    out = cg_movzx_byte0(out, 10, 10);
+    out.a = asm_mov_r64_r64(out.a, 1, 10);
+    out.a = asm_mov_r64_imm(out.a, 11, 63);
+    out = cg_and_rr(out, 1, 11);
+    out = cg_shift_imm(out, 1, 4, 6);
+    out = cg_or_rr(out, 0, 1);
+    out.a = asm_mov_r64_load(out.a, 10, 5, 0 - 8 * tptr);
+    out.a = asm_mov_r64_load(out.a, 11, 5, 0 - 8 * tcur);
+    out.a = asm_add_r64_imm(out.a, 10, 11);
+    out.a = asm_add_r64_r64(out.a, 10, 11);
+    out = cg_movzx_byte0(out, 10, 10);
+    out.a = asm_mov_r64_r64(out.a, 1, 10);
+    out.a = asm_mov_r64_imm(out.a, 11, 63);
+    out = cg_and_rr(out, 1, 11);
+    out = cg_or_rr(out, 0, 1);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tvar, 0);
+    out.a = asm_mov_r64_imm(out.a, 0, 4);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tadv, 0);
+    out.a = asm_jmp_label(out.a, ldone);
+    out.a = asm_label(out.a, l3);
+    out.a = asm_mov_r64_load(out.a, 9, 5, 0 - 8 * tptr);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tcur);
+    out.a = asm_add_r64_imm(out.a, 9, 8);
+    out.a = asm_add_r64_imm(out.a, 1, 1);
+    out.a = asm_add_r64_r64(out.a, 9, 1);
+    out = cg_movzx_byte0(out, 9, 9);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out.a = asm_mov_r64_imm(out.a, 1, 15);
+    out = cg_and_rr(out, 0, 1);
+    out = cg_shift_imm(out, 0, 4, 12);
+    out.a = asm_mov_r64_r64(out.a, 1, 9);
+    out.a = asm_mov_r64_imm(out.a, 10, 63);
+    out = cg_and_rr(out, 1, 10);
+    out = cg_shift_imm(out, 1, 4, 6);
+    out = cg_or_rr(out, 0, 1);
+    out.a = asm_mov_r64_load(out.a, 10, 5, 0 - 8 * tptr);
+    out.a = asm_mov_r64_load(out.a, 11, 5, 0 - 8 * tcur);
+    out.a = asm_add_r64_imm(out.a, 10, 10);
+    out.a = asm_add_r64_r64(out.a, 10, 11);
+    out = cg_movzx_byte0(out, 10, 10);
+    out.a = asm_mov_r64_r64(out.a, 1, 10);
+    out.a = asm_mov_r64_imm(out.a, 11, 63);
+    out = cg_and_rr(out, 1, 11);
+    out = cg_or_rr(out, 0, 1);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tvar, 0);
+    out.a = asm_mov_r64_imm(out.a, 0, 3);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tadv, 0);
+    out.a = asm_jmp_label(out.a, ldone);
+    out.a = asm_label(out.a, l2);
+    out.a = asm_mov_r64_load(out.a, 9, 5, 0 - 8 * tptr);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tcur);
+    out.a = asm_add_r64_imm(out.a, 9, 8);
+    out.a = asm_add_r64_imm(out.a, 1, 1);
+    out.a = asm_add_r64_r64(out.a, 9, 1);
+    out = cg_movzx_byte0(out, 9, 9);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out.a = asm_mov_r64_imm(out.a, 1, 31);
+    out = cg_and_rr(out, 0, 1);
+    out = cg_shift_imm(out, 0, 4, 6);
+    out.a = asm_mov_r64_r64(out.a, 1, 9);
+    out.a = asm_mov_r64_imm(out.a, 10, 63);
+    out = cg_and_rr(out, 1, 10);
+    out = cg_or_rr(out, 0, 1);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tvar, 0);
+    out.a = asm_mov_r64_imm(out.a, 0, 2);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tadv, 0);
+    out.a = asm_label(out.a, ldone);
+    return cg_check_asm(out);
+}
+
+fn cg_for(cg: Codegen, idx: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut iter: i64 = ck_idx(node_c(out.ck.p, idx));
+    if iter >= 0 && node_tag(out.ck.p, iter) == 12 {
+        let mut rtag: i64 = node_a(out.ck.p, iter);
+        if rtag == 38 || rtag == 39 {
+            return cg_for_range(out, idx, iter);
+        }
+    }
+    let mut ity: i64 = cg_ty(out, iter);
+    if ity == 12 || ity == 13 || ity == 16 || ity == 0 || ity == 19 {
+        return cg_for_coll(out, idx, iter, ity);
+    }
+    return cg_fail(out, 201, node_span_s(out.ck.p, idx));
+}
+
+// Slice copy: fresh [len][payload] record of base[lo..hi]
+// (bytes for str/Bytes, qwords for arrays; bounds trap 101).
+fn cg_slice(cg: Codegen, idx: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut p: Parser = out.ck.p;
+    let mut base: i64 = ck_idx(node_c(p, idx));
+    let mut lo_node: i64 = ck_idx(node_d(p, idx));
+    let mut hi_node: i64 = ck_idx(node_e(p, idx));
+    let mut bty: i64 = cg_ty(out, base);
+    let mut saved_slot: i64 = out.next_slot;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tb: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tlo: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut thi: i64 = out.tmp_hash;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tlen: i64 = out.tmp_hash;
+    out = cg_expr(out, base);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tb, 0);
+    out.a = asm_mov_r64_load(out.a, 1, 0, 0);
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tlen, 1);
+    if lo_node >= 0 {
+        out = cg_expr(out, lo_node);
+        if out.err != 0 { return out; }
+    } else {
+        out.a = asm_mov_r64_imm(out.a, 0, 0);
+    }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tlo, 0);
+    if hi_node >= 0 {
+        out = cg_expr(out, hi_node);
+        if out.err != 0 { return out; }
+    } else {
+        out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tlen);
+    }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * thi, 0);
+    // bounds: 0 <= lo <= hi <= len
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tlo);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, out.trap);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * thi);
+    out.a = asm_cmp_r64_r64(out.a, 0, 1);
+    out.a = asm_jcc_label(out.a, 7, out.trap);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tlen);
+    out.a = asm_cmp_r64_r64(out.a, 1, 0);
+    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * thi);
+    out.a = asm_cmp_r64_r64(out.a, 0, 1);
+    out.a = asm_jcc_label(out.a, 7, out.trap);
+    // newlen in R8 = hi - lo
+    out.a = asm_mov_r64_load(out.a, 8, 5, 0 - 8 * thi);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tlo);
+    out.a = asm_sub_r64_r64(out.a, 8, 1);
+    if bty == 16 {
+        out.a = asm_mov_r64_r64(out.a, 0, 8);
+        out = cg_shift_imm(out, 0, 4, 3);
+        out.a = asm_add_r64_imm(out.a, 0, 8);
+    } else {
+        out.a = asm_mov_r64_r64(out.a, 0, 8);
+        out.a = asm_add_r64_imm(out.a, 0, 9);
+    }
+    out = cg_bump_alloc(out);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_r64(out.a, 10, 0);
+    out.a = asm_mov_r64_store(out.a, 10, 0, 8);
+    out.a = asm_mov_r64_r64(out.a, 7, 10);
+    out.a = asm_add_r64_imm(out.a, 7, 8);
+    out.a = asm_mov_r64_load(out.a, 6, 5, 0 - 8 * tb);
+    out.a = asm_add_r64_imm(out.a, 6, 8);
+    out.a = asm_mov_r64_load(out.a, 1, 5, 0 - 8 * tlo);
+    if bty == 16 {
+        out = cg_shift_imm(out, 1, 4, 3);
+        out.a = asm_add_r64_r64(out.a, 6, 1);
+        out.a = asm_mov_r64_r64(out.a, 1, 8);
+        out.a = asm_emit(out.a, 243);
+        out.a = asm_emit(out.a, 72);
+        out.a = asm_emit(out.a, 165);
+    } else {
+        out.a = asm_add_r64_r64(out.a, 6, 1);
+        out.a = asm_mov_r64_r64(out.a, 1, 8);
+        out.a = asm_emit(out.a, 243);
+        out.a = asm_emit(out.a, 164);
+        out.a = asm_mov_r64_r64(out.a, 1, 10);
+        out.a = asm_add_r64_imm(out.a, 1, 8);
+        out.a = asm_add_r64_r64(out.a, 1, 8);
+        out.a = asm_store_byte_imm(out.a, 1, 0);
+    }
+    out.a = asm_mov_r64_r64(out.a, 0, 10);
+    out.next_slot = saved_slot;
+    return cg_check_asm(out);
+}
+
+// Struct literal: fields evaluated in written order and pushed,
+// then stored at their declared offsets in a fresh record.
+fn cg_structlit(cg: Codegen, idx: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut p: Parser = out.ck.p;
+    let mut s: i64 = node_a(p, idx);
+    let mut e: i64 = node_b(p, idx);
+    let mut ts: i64 = cg_tail_start(out, s, e);
+    let mut si: i64 = cg_struct_lookup(out, ts, e);
+    if si < 0 {
+        return cg_fail(out, 201, s);
+    }
+    let mut nfields: i64 = buf_u32_le(out.ck.structs, si * 16 + 8);
+    let mut offs: Buffer = buf_new();
+    let mut cur: i64 = ck_idx(node_c(p, idx));
+    let mut rcur: i64 = ck_idx(node_pad(p, idx));
+    while cur >= 0 && out.err == 0 {
+        let mut nxt: i64 = ck_idx(node_next(p, cur));
+        if rcur < 0 {
+            return cg_fail(out, 201, s);
+        }
+        let mut pos: i64 = cg_field_pos_of(out, si, param_s(p, rcur),
+            param_e(p, rcur),);
+        if pos < 0 {
+            return cg_fail(out, 201, s);
+        }
+        out = cg_expr(out, cur);
+        if out.err != 0 { return out; }
+        out.a = asm_push_r64(out.a, 0);
+        offs = buf_push_u32_le(offs, pos * 8);
+        rcur = ck_idx(param_next(p, rcur));
+        cur = nxt;
+    }
+    if out.err != 0 { return out; }
+    if offs.err != 0 {
+        return cg_fail(out, 210, s);
+    }
+    out.a = asm_mov_r64_imm(out.a, 0, 8 * nfields);
+    out = cg_bump_alloc(out);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_r64(out.a, 10, 0);
+    let mut j: i64 = node_d(p, idx) - 1;
+    while j >= 0 {
+        out.a = asm_pop_r64(out.a, 1);
+        out.a = asm_mov_r64_store(out.a, 10, buf_u32_le(offs, j * 4), 1);
+        j = j - 1;
+    }
+    out.a = asm_mov_r64_r64(out.a, 0, 10);
+    return cg_check_asm(out);
+}
+
+// Preallocate match bind slots from one pattern (first
+// alternative, seed-style): locals are pushed and truncated by
+// the caller after the arm.
+fn cg_pat_collect(cg: Codegen, pat: i64, ty: i64, aux: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    if pat < 0 || out.err != 0 {
+        return out;
+    }
+    let mut kind: i64 = node_e(out.ck.p, pat);
+    if kind == 1 {
+        let mut slot: i64 = out.next_slot;
+        out.next_slot = slot + 1;
+        out = cg_note_slot(out);
+        out = cg_push_local(out, node_a(out.ck.p, pat),
+            node_b(out.ck.p, pat), slot, ty, aux,);
+        if out.err == 0 && node_d(out.ck.p, pat) == 1 {
+            out = cg_pat_collect(out, ck_idx(node_c(out.ck.p, pat)),
+                ty, aux,);
+        }
+        return out;
+    }
+    if kind == 2 || kind == 3 || kind == 6 {
+        let mut cur: i64 = ck_idx(node_c(out.ck.p, pat));
+        while cur >= 0 && out.err == 0 {
+            let mut nxt: i64 = ck_idx(node_next(out.ck.p, cur));
+            out = cg_pat_collect(out, cur, 0, 0);
+            cur = nxt;
+        }
+        return out;
+    }
+    return out;
+}
+
+// Test pattern `pat` against the value in slot; jump to `fail`
+// on mismatch. Payloads are materialised into temp slots.
+fn cg_pat_test(cg: Codegen, pat: i64, slot: i64, ff: i64,
+    sty: i64, saux: i64,) -> Codegen {
+    let mut out: Codegen = cg;
+    if pat < 0 || out.err != 0 {
+        return out;
+    }
+    let mut p: Parser = out.ck.p;
+    let mut kind: i64 = node_e(p, pat);
+    if kind == 0 {
+        return out;
+    }
+    if kind == 1 {
+        let mut bslot: i64 = cg_local_slot(out, node_a(p, pat),
+            node_b(p, pat),);
+        if bslot < 0 {
+            return cg_fail(out, 201, node_a(p, pat));
+        }
+        out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
+        out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * bslot, 0);
+        if node_d(p, pat) == 1 {
+            out = cg_pat_test(out, ck_idx(node_c(p, pat)), slot, ff,
+                sty, saux,);
+        }
+        return cg_check_asm(out);
+    }
+    if kind == 4 {
+        out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
+        out.a = asm_mov_r64_imm(out.a, 10, node_value(p, pat));
+        out.a = asm_cmp_r64_r64(out.a, 0, 10);
+        out.a = asm_jcc_label(out.a, 5, ff);
+        return cg_check_asm(out);
+    }
+    if kind == 5 {
+        let mut tok: i64 = node_a(p, pat);
+        let mut ttok: i64 = tok_tag(p.lx, tok);
+        if ttok == 17 || ttok == 18 {
+            let mut bv: i64 = 0;
+            if ttok == 17 {
+                bv = 1;
+            }
+            out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
+            out.a = asm_cmp_r64_imm(out.a, 0, bv);
+            out.a = asm_jcc_label(out.a, 5, ff);
+            return cg_check_asm(out);
+        }
+        if ttok == 4 {
+            out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
+            out.a = asm_mov_r64_imm(out.a, 10, tok_value(p.lx, tok));
+            out.a = asm_cmp_r64_r64(out.a, 0, 10);
+            out.a = asm_jcc_label(out.a, 5, ff);
+            return cg_check_asm(out);
+        }
+        if ttok == 3 || ttok == 5 {
+            out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
+            out.a = asm_push_r64(out.a, 0);
+            out = cg_emit_str_lit(out, tok);
+            if out.err != 0 { return out; }
+            out.a = asm_mov_r64_r64(out.a, 1, 0);
+            out.a = asm_pop_r64(out.a, 0);
+            out.want_streq = 1;
+            out.a = asm_call(out.a, out.streq);
+            out.a = asm_test_r64_r64(out.a, 0, 0);
+            out.a = asm_jcc_label(out.a, 4, ff);
+            return cg_check_asm(out);
+        }
+        return cg_fail(out, 201, node_span_s(p, pat));
+    }
+    if kind == 2 || kind == 3 {
+        let mut s: i64 = node_a(p, pat);
+        let mut e: i64 = node_b(p, pat);
+        let mut tag: i64 = 0 - 1;
+        if ck_word_eq(out.ck, s, e, "Ok") {
+            tag = 0;
+        } else if ck_word_eq(out.ck, s, e, "Err") {
+            tag = 1;
+        } else if ck_word_eq(out.ck, s, e, "Some") {
+            tag = 0;
+        } else {
+            let mut ei: i64 = 0 - 1;
+            if saux >= 1000000 {
+                ei = saux - 1000000;
+                tag = cg_variant_tag(out, ei, s, e);
+            } else {
+                ei = cg_variant_enum(out, s, e);
+                if ei >= 0 {
+                    tag = cg_variant_tag(out, ei, s, e);
+                }
+            }
+            if tag < 0 {
+                return cg_fail(out, 201, s);
+            }
+        }
+        out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
+        out.a = asm_mov_r64_load(out.a, 1, 0, 0);
+        out.a = asm_cmp_r64_imm(out.a, 1, tag);
+        out.a = asm_jcc_label(out.a, 5, ff);
+        let mut saved_slot: i64 = out.next_slot;
+        let mut i: i64 = 0;
+        let mut cur: i64 = ck_idx(node_c(p, pat));
+        while cur >= 0 && out.err == 0 {
+            let mut nxt: i64 = ck_idx(node_next(p, cur));
+            out = cg_temp(out);
+            if out.err != 0 { return out; }
+            let mut tsub: i64 = out.tmp_hash;
+            out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
+            out.a = asm_mov_r64_load(out.a, 0, 0, 8 + 8 * i);
+            out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tsub, 0);
+            out = cg_pat_test(out, cur, tsub, ff, 0, 0);
+            out.next_slot = saved_slot;
+            i = i + 1;
+            cur = nxt;
+        }
+        return cg_check_asm(out);
+    }
+    if kind == 6 {
+        let mut base_off: i64 = 0;
+        if sty == 16 {
+            base_off = 8;
+        }
+        let mut saved_slot2: i64 = out.next_slot;
+        let mut i2: i64 = 0;
+        let mut cur2: i64 = ck_idx(node_c(p, pat));
+        while cur2 >= 0 && out.err == 0 {
+            let mut nxt2: i64 = ck_idx(node_next(p, cur2));
+            out = cg_temp(out);
+            if out.err != 0 { return out; }
+            let mut tsub2: i64 = out.tmp_hash;
+            out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
+            out.a = asm_mov_r64_load(out.a, 0, 0, base_off + 8 * i2);
+            out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tsub2, 0);
+            out = cg_pat_test(out, cur2, tsub2, ff, 0, 0);
+            out.next_slot = saved_slot2;
+            i2 = i2 + 1;
+            cur2 = nxt2;
+        }
+        return cg_check_asm(out);
+    }
+    return cg_fail(out, 201, node_span_s(p, pat));
+}
+
+fn cg_match(cg: Codegen, idx: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut p: Parser = out.ck.p;
+    let mut scrut: i64 = ck_idx(node_c(p, idx));
+    let mut sty: i64 = cg_ty(out, scrut);
+    let mut saux: i64 = cg_aux(out, scrut);
+    let mut saved_slot: i64 = out.next_slot;
+    out = cg_temp(out);
+    if out.err != 0 { return out; }
+    let mut tscr: i64 = out.tmp_hash;
+    out = cg_expr(out, scrut);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tscr, 0);
+    out = cg_fresh(out);
+    let mut lend: i64 = out.tmp_hash;
+    let mut arm: i64 = ck_idx(node_d(p, idx));
+    while arm >= 0 && out.err == 0 {
+        let mut anxt: i64 = ck_idx(node_next(p, arm));
+        let mut saved_locals: i64 = out.locals.len;
+        let mut saved_slot2: i64 = out.next_slot;
+        let mut head: i64 = ck_idx(node_c(p, arm));
+        out = cg_pat_collect(out, head, sty, saux);
+        if out.err != 0 { return out; }
+        out = cg_fresh(out);
+        let mut lwin: i64 = out.tmp_hash;
+        out = cg_fresh(out);
+        let mut lnext: i64 = out.tmp_hash;
+        let mut alt: i64 = head;
+        while alt >= 0 && out.err == 0 {
+            let mut anxt2: i64 = ck_idx(node_next(p, alt));
+            out = cg_fresh(out);
+            let mut lfail: i64 = out.tmp_hash;
+            out = cg_pat_test(out, alt, tscr, lfail, sty, saux);
+            if out.err != 0 { return out; }
+            out.a = asm_jmp_label(out.a, lwin);
+            out.a = asm_label(out.a, lfail);
+            alt = anxt2;
+        }
+        out.a = asm_jmp_label(out.a, lnext);
+        out.a = asm_label(out.a, lwin);
+        let mut guard: i64 = ck_idx(node_d(p, arm));
+        if guard >= 0 {
+            out = cg_expr(out, guard);
+            if out.err != 0 { return out; }
+            out.a = asm_test_r64_r64(out.a, 0, 0);
+            out.a = asm_jcc_label(out.a, 4, lnext);
+        }
+        let mut body: i64 = ck_idx(node_e(p, arm));
+        if body >= 0 {
+            out = cg_expr(out, body);
+            if out.err != 0 { return out; }
+        } else {
+            out.a = asm_mov_r64_imm(out.a, 0, 0);
+        }
+        out.a = asm_jmp_label(out.a, lend);
+        out.a = asm_label(out.a, lnext);
+        out = cg_trunc_locals(out, saved_locals);
+        out.next_slot = saved_slot2;
+        arm = anxt;
+    }
+    if out.err != 0 { return out; }
+    out.a = asm_jmp_label(out.a, out.trap);
+    out.a = asm_label(out.a, lend);
+    out.next_slot = saved_slot;
     return cg_check_asm(out);
 }
 
@@ -740,10 +2969,22 @@ fn cg_expr(cg: Codegen, idx: i64) -> Codegen {
         out.a = asm_mov_r64_imm(out.a, 0, node_value(p, idx));
         return cg_check_asm(out);
     }
+    if tag == 5 || tag == 7 {
+        return cg_emit_str_lit(out, node_a(p, idx));
+    }
     if tag == 10 {
         let mut slot: i64 =
             cg_local_slot(out, node_a(p, idx), node_b(p, idx));
         if slot < 0 {
+            if ck_word_eq(out.ck, node_a(p, idx), node_b(p, idx),
+                "None",) {
+                return cg_emit_rec(out, 1, 1, 1, 0);
+            }
+            let mut cinit: i64 = cg_const_init(out, node_a(p, idx),
+                node_b(p, idx),);
+            if cinit >= 0 {
+                return cg_expr(out, cinit);
+            }
             return cg_fail(out, 202, node_a(p, idx));
         }
         out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
@@ -756,6 +2997,133 @@ fn cg_expr(cg: Codegen, idx: i64) -> Codegen {
     if tag == 3 { return cg_block(out, idx); }
     if tag == 17 { return cg_while(out, idx); }
     if tag == 20 { return cg_expr(out, ck_idx(node_c(p, idx))); }
+    if tag == 21 {
+        let mut base: i64 = ck_idx(node_c(p, idx));
+        if base >= 0 && node_tag(p, base) == 10 {
+            let mut bs: i64 = node_a(p, base);
+            let mut be: i64 = node_b(p, base);
+            if cg_local_slot(out, bs, be) < 0 &&
+                cg_const_init(out, bs, be) < 0 {
+                let mut ei0: i64 = cg_enum_lookup(out, bs, be);
+                if ei0 >= 0 {
+                    let mut vtag0: i64 = cg_variant_tag(out, ei0,
+                        node_a(p, idx), node_b(p, idx),);
+                    if vtag0 >= 0 {
+                        let mut mp0: i64 = cg_enum_maxpay(out, ei0);
+                        return cg_emit_rec(out, 1, vtag0, mp0, 0);
+                    }
+                }
+            }
+        }
+        let mut off: i64 = cg_field_offset(out, cg_aux(out, base),
+            node_a(p, idx), node_b(p, idx),);
+        if off < 0 {
+            return cg_fail(out, 201, node_a(p, idx));
+        }
+        out = cg_expr(out, base);
+        if out.err != 0 { return out; }
+        out.a = asm_mov_r64_load(out.a, 0, 0, off);
+        return cg_check_asm(out);
+    }
+    if tag == 22 {
+        let mut bt: i64 = cg_ty(out, ck_idx(node_c(p, idx)));
+        let mut wb: i64 = 0;
+        if bt == 12 || bt == 13 {
+            wb = 1;
+        }
+        out = cg_index_addr(out, idx, wb);
+        if out.err != 0 { return out; }
+        if wb == 1 {
+            out = cg_movzx_byte0(out, 0, 0);
+        } else {
+            out.a = asm_mov_r64_load(out.a, 0, 0, 0);
+        }
+        return cg_check_asm(out);
+    }
+    if tag == 23 { return cg_slice(out, idx); }
+    if tag == 24 {
+        let mut cnt: i64 = node_d(p, idx);
+        let mut cur: i64 = ck_idx(node_c(p, idx));
+        while cur >= 0 && out.err == 0 {
+            let mut nxt: i64 = ck_idx(node_next(p, cur));
+            out = cg_expr(out, cur);
+            if out.err == 0 {
+                out.a = asm_push_r64(out.a, 0);
+            }
+            cur = nxt;
+        }
+        if out.err != 0 { return out; }
+        return cg_emit_rec(out, 1, cnt, cnt, cnt);
+    }
+    if tag == 30 { return cg_structlit(out, idx); }
+    if tag == 31 { return cg_match(out, idx); }
+    if tag == 33 {
+        // Unit ctors leave d at the NONE sentinel (parser).
+        let mut ccnt: i64 = node_d(p, idx);
+        if ccnt == 4294967295 {
+            ccnt = 0;
+        }
+        return cg_ctor_by_name(out, node_a(p, idx), node_b(p, idx),
+            ck_idx(node_c(p, idx)), ccnt,);
+    }
+    if tag == 34 {
+        if out.indefer > 0 {
+            return cg_fail(out, 201, node_span_s(p, idx));
+        }
+        out = cg_fresh(out);
+        let mut lerr: i64 = out.tmp_hash;
+        out = cg_fresh(out);
+        let mut lend2: i64 = out.tmp_hash;
+        out = cg_expr(out, ck_idx(node_c(p, idx)));
+        if out.err != 0 { return out; }
+        out.a = asm_mov_r64_load(out.a, 1, 0, 0);
+        out.a = asm_cmp_r64_imm(out.a, 1, 1);
+        out.a = asm_jcc_label(out.a, 4, lerr);
+        out.a = asm_cmp_r64_imm(out.a, 1, 0);
+        out.a = asm_jcc_label(out.a, 5, out.trap);
+        out.a = asm_mov_r64_load(out.a, 0, 0, 8);
+        out.a = asm_jmp_label(out.a, lend2);
+        out.a = asm_label(out.a, lerr);
+        if out.defers.len > 0 {
+            out = cg_seal_unwind(out, 0);
+            if out.err != 0 { return out; }
+        }
+        out.a = asm_jmp_label(out.a, out.ret_hash);
+        out.a = asm_label(out.a, lend2);
+        return cg_check_asm(out);
+    }
+    if tag == 35 {
+        let mut cnt2: i64 = node_d(p, idx);
+        let mut cur2: i64 = ck_idx(node_c(p, idx));
+        while cur2 >= 0 && out.err == 0 {
+            let mut nxt2: i64 = ck_idx(node_next(p, cur2));
+            out = cg_expr(out, cur2);
+            if out.err == 0 {
+                out.a = asm_push_r64(out.a, 0);
+            }
+            cur2 = nxt2;
+        }
+        if out.err != 0 { return out; }
+        return cg_emit_rec(out, 0, 0, cnt2, cnt2);
+    }
+    if tag == 36 {
+        if out.indefer > 0 {
+            return cg_fail(out, 201, node_span_s(p, idx));
+        }
+        out = cg_expr(out, ck_idx(node_c(p, idx)));
+        if out.err != 0 { return out; }
+        out.a = asm_push_r64(out.a, 0);
+        out = cg_emit_rec(out, 1, 1, 1, 1);
+        if out.err != 0 { return out; }
+        if out.defers.len > 0 {
+            out = cg_seal_unwind(out, 0);
+            if out.err != 0 { return out; }
+        }
+        out.a = asm_jmp_label(out.a, out.ret_hash);
+        return cg_check_asm(out);
+    }
+    if tag == 37 { return cg_for(out, idx); }
+    if tag == 38 { return cg_defer_stmt(out, idx); }
     return cg_fail(out, 201, node_span_s(p, idx));
 }
 
@@ -769,11 +3137,15 @@ fn cg_let(cg: Codegen, idx: i64) -> Codegen {
     } else {
         ty = cg_ty(out, init);
     }
+    let mut aux: i64 = cg_aux(out, init);
     out = cg_expr(out, init);
     if out.err != 0 { return out; }
+    out = cg_normalize_reg(out, 0, ty);
     let mut slot: i64 = out.next_slot;
     out.next_slot = out.next_slot + 1;
-    out = cg_push_local(out, node_a(p, idx), node_b(p, idx), slot, ty);
+    out = cg_note_slot(out);
+    out = cg_push_local(out, node_a(p, idx), node_b(p, idx), slot, ty,
+        aux,);
     if out.err != 0 { return out; }
     out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * slot, 0);
     return cg_check_asm(out);
@@ -784,42 +3156,95 @@ fn cg_assign(cg: Codegen, idx: i64) -> Codegen {
     let mut p: Parser = out.ck.p;
     let mut place: i64 = ck_idx(node_c(p, idx));
     let mut val: i64 = ck_idx(node_d(p, idx));
-    if place < 0 || node_tag(p, place) != 10 {
+    let mut op: i64 = node_a(p, idx);
+    if place < 0 {
         return cg_fail(out, 201, node_span_s(p, idx));
     }
-    let mut slot: i64 =
-        cg_local_slot(out, node_a(p, place), node_b(p, place));
-    if slot < 0 {
-        return cg_fail(out, 202, node_a(p, place));
+    if node_tag(p, place) == 10 {
+        let mut slot: i64 =
+            cg_local_slot(out, node_a(p, place), node_b(p, place));
+        if slot < 0 {
+            return cg_fail(out, 202, node_a(p, place));
+        }
+        if op == 0 {
+            out = cg_expr(out, val);
+            if out.err != 0 { return out; }
+            out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * slot, 0);
+            return cg_check_asm(out);
+        }
+        if op < 40 || op > 44 {
+            return cg_fail(out, 201, node_span_s(p, idx));
+        }
+        out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
+        out.a = asm_push_r64(out.a, 0);
+        out = cg_expr(out, val);
+        if out.err != 0 { return out; }
+        out.a = asm_mov_r64_r64(out.a, 1, 0);
+        out.a = asm_pop_r64(out.a, 0);
+        out = cg_alu(out, op, node_span_s(p, idx),
+            cg_local_ty(out, node_a(p, place), node_b(p, place)),);
+        if out.err != 0 { return out; }
+        out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * slot, 0);
+        return cg_check_asm(out);
     }
-    let mut op: i64 = node_a(p, idx);
+    // Generic place (Field/Index/*r): address first, then the
+    // value; compound reads the old value through the address.
+    let mut byte_store: i64 = 0;
+    if node_tag(p, place) == 22 {
+        let mut bt: i64 = cg_ty(out, ck_idx(node_c(p, place)));
+        if bt == 12 {
+            return cg_fail(out, 201, node_span_s(p, idx));
+        }
+        if bt == 13 {
+            byte_store = 1;
+        }
+    }
+    out = cg_addr(out, place);
+    if out.err != 0 { return out; }
+    out.a = asm_push_r64(out.a, 0);
     if op == 0 {
         out = cg_expr(out, val);
         if out.err != 0 { return out; }
-        out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * slot, 0);
+        out.a = asm_mov_r64_r64(out.a, 1, 0);
+        out.a = asm_pop_r64(out.a, 0);
+        if byte_store == 1 {
+            out.a = asm_store_byte_r64(out.a, 0, 1);
+        } else {
+            out.a = asm_mov_r64_store(out.a, 0, 0, 1);
+        }
         return cg_check_asm(out);
     }
     if op < 40 || op > 44 {
         return cg_fail(out, 201, node_span_s(p, idx));
     }
-    out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
+    out.a = asm_mov_r64_load(out.a, 0, 0, 0);
     out.a = asm_push_r64(out.a, 0);
     out = cg_expr(out, val);
     if out.err != 0 { return out; }
     out.a = asm_mov_r64_r64(out.a, 1, 0);
     out.a = asm_pop_r64(out.a, 0);
-    out = cg_alu(out, op, node_span_s(p, idx));
+    out = cg_alu(out, op, node_span_s(p, idx), cg_ty(out, place));
+    if out.err != 0 { return out; }
+    out.a = asm_pop_r64(out.a, 1);
+    out.a = asm_mov_r64_store(out.a, 1, 0, 0);
     return cg_check_asm(out);
 }
 
 fn cg_return(cg: Codegen, idx: i64) -> Codegen {
     let mut out: Codegen = cg;
+    if out.indefer > 0 {
+        return cg_fail(out, 201, node_span_s(out.ck.p, idx));
+    }
     let mut eidx: i64 = ck_idx(node_c(out.ck.p, idx));
     if eidx >= 0 {
         out = cg_expr(out, eidx);
         if out.err != 0 { return out; }
     } else {
         out.a = asm_mov_r64_imm(out.a, 0, 0);
+    }
+    if out.defers.len > 0 {
+        out = cg_seal_unwind(out, 0);
+        if out.err != 0 { return out; }
     }
     out.a = asm_jmp_label(out.a, out.ret_hash);
     return cg_check_asm(out);
@@ -834,15 +3259,24 @@ fn cg_stmt(cg: Codegen, idx: i64) -> Codegen {
     if tag == 15 { return cg_return(out, idx); }
     if tag == 16 { return cg_assign(out, idx); }
     if tag == 17 { return cg_while(out, idx); }
+    if tag == 37 { return cg_for(out, idx); }
+    if tag == 38 { return cg_defer_stmt(out, idx); }
     if tag == 18 || tag == 19 {
-        if out.loops.len < 16 {
+        if out.loops.len < 24 {
             return cg_fail(out, 207, node_span_s(out.ck.p, idx));
         }
-        let mut pos: i64 = out.loops.len - 16;
+        if out.indefer > 0 &&
+            out.loops.len - 24 < out.indefer - 1 {
+            return cg_fail(out, 201, node_span_s(out.ck.p, idx));
+        }
+        let mut pos: i64 = out.loops.len - 24;
         let mut h: i64 = buf_u32_le(out.loops, pos);
         if tag == 19 {
             h = buf_u32_le(out.loops, pos + 4);
         }
+        let mut dheight: i64 = buf_u32_le(out.loops, pos + 16);
+        out = cg_call_defers(out, dheight);
+        if out.err != 0 { return out; }
         out.a = asm_jmp_label(out.a, h);
         return cg_check_asm(out);
     }
@@ -862,6 +3296,7 @@ fn cg_block(cg: Codegen, idx: i64) -> Codegen {
     }
     let mut saved_len: i64 = out.locals.len;
     let mut saved_slot: i64 = out.next_slot;
+    let mut saved_def: i64 = out.defers.len;
     let mut cur: i64 = ck_idx(node_c(out.ck.p, idx));
     while cur >= 0 && out.err == 0 {
         let mut nxt: i64 = ck_idx(node_next(out.ck.p, cur));
@@ -874,6 +3309,12 @@ fn cg_block(cg: Codegen, idx: i64) -> Codegen {
             out = cg_expr(out, tail);
         } else {
             out.a = asm_mov_r64_imm(out.a, 0, 0);
+        }
+    }
+    if out.err == 0 && out.defers.len > saved_def {
+        out = cg_seal_unwind(out, saved_def);
+        if out.err == 0 {
+            out.defers = ck_buf_trunc(out.defers, saved_def);
         }
     }
     out = cg_trunc_locals(out, saved_len);
@@ -893,28 +3334,86 @@ fn cg_global_lets(cg: Codegen) -> i64 {
     return n;
 }
 
+// Kind-aware subtree search (children per parser.nova header;
+// count fields are never walked as node indices). `idx` may be
+// a raw arena field (NONE handled here).
+fn cg_has_chain(cg: Codegen, head: i64, want: i64) -> Bool {
+    let mut cur: i64 = ck_idx(head);
+    while cur >= 0 {
+        if cg_subtree_has(cg, cur, want) {
+            return true;
+        }
+        cur = ck_idx(node_next(cg.ck.p, cur));
+    }
+    return false;
+}
+
+fn cg_subtree_has(cg: Codegen, idx0: i64, want: i64) -> Bool {
+    let mut idx: i64 = ck_idx(idx0);
+    if idx < 0 {
+        return false;
+    }
+    let mut p: Parser = cg.ck.p;
+    let mut tag: i64 = node_tag(p, idx);
+    if tag == want {
+        return true;
+    }
+    if tag == 3 {
+        return cg_has_chain(cg, node_c(p, idx), want) ||
+            cg_subtree_has(cg, node_e(p, idx), want);
+    }
+    if tag == 31 {
+        return cg_subtree_has(cg, node_c(p, idx), want) ||
+            cg_has_chain(cg, node_d(p, idx), want);
+    }
+    if tag == 32 {
+        return cg_has_chain(cg, node_c(p, idx), want) ||
+            cg_subtree_has(cg, node_d(p, idx), want) ||
+            cg_subtree_has(cg, node_e(p, idx), want);
+    }
+    if tag == 39 {
+        return cg_has_chain(cg, node_c(p, idx), want);
+    }
+    if tag == 24 || tag == 30 || tag == 33 || tag == 35 {
+        return cg_has_chain(cg, node_c(p, idx), want);
+    }
+    if tag == 11 {
+        return cg_has_chain(cg, node_c(p, idx), want);
+    }
+    if tag == 12 || tag == 14 || tag == 16 || tag == 17 ||
+        tag == 22 || tag == 37 {
+        if cg_subtree_has(cg, node_c(p, idx), want) {
+            return true;
+        }
+        if cg_subtree_has(cg, node_d(p, idx), want) {
+            return true;
+        }
+        if tag == 14 {
+            return cg_subtree_has(cg, node_e(p, idx), want);
+        }
+        return false;
+    }
+    if tag == 2 || tag == 13 || tag == 15 || tag == 20 ||
+        tag == 21 || tag == 34 || tag == 36 || tag == 38 {
+        return cg_subtree_has(cg, node_c(p, idx), want);
+    }
+    if tag == 23 {
+        return cg_subtree_has(cg, node_c(p, idx), want) ||
+            cg_subtree_has(cg, node_d(p, idx), want) ||
+            cg_subtree_has(cg, node_e(p, idx), want);
+    }
+    return false;
+}
+
 fn cg_fn(cg: Codegen, decl: i64) -> Codegen {
     let mut out: Codegen = cg;
     let mut p: Parser = out.ck.p;
-    let mut pcount: i64 = node_d(p, decl);
     let mut retty: i64 = node_value(p, decl);
-    if pcount > 6 {
-        return cg_fail(out, 212, node_a(p, decl));
-    }
-    if retty != 0 && retty != 4 && retty != 11 && retty != 15 {
-        return cg_fail(out, 205, node_a(p, decl));
-    }
-    let mut pidx: i64 = ck_idx(node_pad(p, decl));
-    while pidx >= 0 {
-        let mut pty: i64 = param_ty(p, pidx);
-        if pty != 4 && pty != 11 {
-            return cg_fail(out, 205, param_s(p, pidx));
-        }
-        pidx = ck_idx(param_next(p, pidx));
-    }
     if out.err != 0 { return out; }
     out = cg_trunc_locals(out, 0);
     out.loops = ck_buf_trunc(out.loops, 0);
+    out.defers = ck_buf_trunc(out.defers, 0);
+    out.indefer = 0;
     out.next_slot = 1;
     out = cg_fresh(out);
     out.ret_hash = out.tmp_hash;
@@ -929,85 +3428,238 @@ fn cg_fn(cg: Codegen, decl: i64) -> Codegen {
     let mut pp: i64 = ck_idx(node_pad(p, decl));
     while pp >= 0 && out.err == 0 {
         let mut slot: i64 = j + 1;
-        out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * slot, cg_arg_reg(j));
+        let mut pty: i64 = param_ty(p, pp);
+        if j < 6 {
+            out = cg_normalize_reg(out, cg_arg_reg(j), pty);
+            out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * slot,
+                cg_arg_reg(j),);
+        } else {
+            out.a = asm_mov_r64_load(out.a, 0, 5, 16 + 8 * (j - 6));
+            out = cg_normalize_reg(out, 0, pty);
+            out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * slot, 0);
+        }
         out = cg_push_local(out, param_s(p, pp), param_e(p, pp), slot,
-            param_ty(p, pp),);
+            pty, 0,);
         out.next_slot = slot + 1;
+        out = cg_note_slot(out);
         j = j + 1;
         pp = ck_idx(param_next(p, pp));
     }
     if out.err != 0 { return out; }
+    // Dedicated seal slot when the fn contains any defer (the
+    // only construct needing ret_slot; ?/fail/return seals only
+    // run while defers are live, which implies one exists).
+    out.ret_slot = 0;
+    if cg_subtree_has(out, ck_idx(node_c(p, decl)), 38) {
+        out.ret_slot = out.next_slot;
+        out.next_slot = out.next_slot + 1;
+        out = cg_note_slot(out);
+    }
     out = cg_block(out, ck_idx(node_c(p, decl)));
     if out.err != 0 { return out; }
     out.a = asm_label(out.a, out.ret_hash);
+    out = cg_normalize_reg(out, 0, retty);
     out.a = asm_leave(out.a);
     out.a = asm_ret(out.a);
     return cg_check_asm(out);
 }
 
-pub fn cg_compile(ck: Checked) -> Codegen {
-    let mut cg: Codegen = Codegen { ck: ck,
-        a: Asm { code: buf_big(), labs: buf_new(), fixes: buf_new(),
-            err: 0, },
-        locals: arena_in(), loops: buf_new(), lits: buf_new(),
-        data: buf_new(), err: 0, err_pos: 0, nextid: 0, tmp_hash: 0,
-        trap: 0, ret_hash: 0, printint: 0, frame_bytes: 0,
-        scratch_end: 0,
-        next_slot: 1, };
-    if ck.err != 0 {
-        cg.err = ck.err;
-        cg.err_pos = ck.err_pos;
-        return cg;
+// Extra-frame scan: temp slots are needed by index/slice/match/
+// for/argv_get and by str concat (BinOp + on str operands). The
+// latter needs a param/let type walk. tmp_hash=1 when found.
+fn cg_scan_walk(cg: Codegen, idx: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    if idx < 0 || out.err != 0 || out.tmp_hash == 1 {
+        return out;
     }
-    let mut prog: i64 = cg_prog_head(cg);
+    let mut tag: i64 = node_tag(out.ck.p, idx);
+    if tag == 2 {
+        let mut init: i64 = ck_idx(node_c(out.ck.p, idx));
+        out = cg_scan_walk(out, init);
+        if out.err != 0 || out.tmp_hash == 1 {
+            return out;
+        }
+        let mut ty: i64 = 0;
+        if node_e(out.ck.p, idx) == 1 {
+            ty = node_pad(out.ck.p, idx);
+        } else {
+            ty = cg_ty(out, init);
+        }
+        out = cg_push_local(out, node_a(out.ck.p, idx),
+            node_b(out.ck.p, idx), 1, ty, cg_aux(out, init),);
+        return out;
+    }
+    if tag == 3 {
+        let mut saved: i64 = out.locals.len;
+        let mut cur: i64 = ck_idx(node_c(out.ck.p, idx));
+        while cur >= 0 && out.err == 0 && out.tmp_hash != 1 {
+            let mut nxt: i64 = ck_idx(node_next(out.ck.p, cur));
+            out = cg_scan_walk(out, cur);
+            cur = nxt;
+        }
+        if out.tmp_hash != 1 {
+            out = cg_scan_walk(out, ck_idx(node_e(out.ck.p, idx)));
+        }
+        out = cg_trunc_locals(out, saved);
+        return out;
+    }
+    if tag == 12 && node_a(out.ck.p, idx) == 40 {
+        if cg_ty(out, ck_idx(node_c(out.ck.p, idx))) == 12 ||
+            cg_ty(out, ck_idx(node_d(out.ck.p, idx))) == 12 {
+            out.tmp_hash = 1;
+            return out;
+        }
+    }
+    // Kind-aware children (never walk count fields as nodes).
+    if tag == 14 || tag == 12 || tag == 16 || tag == 17 ||
+        tag == 22 || tag == 37 {
+        out = cg_scan_walk(out, ck_idx(node_c(out.ck.p, idx)));
+        if out.err != 0 || out.tmp_hash == 1 {
+            return out;
+        }
+        out = cg_scan_walk(out, ck_idx(node_d(out.ck.p, idx)));
+        if out.err != 0 || out.tmp_hash == 1 {
+            return out;
+        }
+        if tag == 14 {
+            out = cg_scan_walk(out, ck_idx(node_e(out.ck.p, idx)));
+        }
+        return out;
+    }
+    if tag == 23 {
+        out = cg_scan_walk(out, ck_idx(node_c(out.ck.p, idx)));
+        if out.err != 0 || out.tmp_hash == 1 {
+            return out;
+        }
+        out = cg_scan_walk(out, ck_idx(node_d(out.ck.p, idx)));
+        if out.err != 0 || out.tmp_hash == 1 {
+            return out;
+        }
+        out = cg_scan_walk(out, ck_idx(node_e(out.ck.p, idx)));
+        return out;
+    }
+    if tag == 31 {
+        out = cg_scan_walk(out, ck_idx(node_c(out.ck.p, idx)));
+        if out.err != 0 || out.tmp_hash == 1 {
+            return out;
+        }
+        out = cg_scan_chain(out, ck_idx(node_d(out.ck.p, idx)));
+        return out;
+    }
+    if tag == 32 {
+        out = cg_scan_chain(out, ck_idx(node_c(out.ck.p, idx)));
+        if out.err != 0 || out.tmp_hash == 1 {
+            return out;
+        }
+        out = cg_scan_walk(out, ck_idx(node_d(out.ck.p, idx)));
+        if out.err != 0 || out.tmp_hash == 1 {
+            return out;
+        }
+        out = cg_scan_walk(out, ck_idx(node_e(out.ck.p, idx)));
+        return out;
+    }
+    if tag == 39 || tag == 24 || tag == 30 || tag == 33 ||
+        tag == 35 || tag == 11 {
+        out = cg_scan_chain(out, ck_idx(node_c(out.ck.p, idx)));
+        return out;
+    }
+    if tag == 13 || tag == 15 || tag == 20 || tag == 21 ||
+        tag == 34 || tag == 36 || tag == 38 {
+        out = cg_scan_walk(out, ck_idx(node_c(out.ck.p, idx)));
+        return out;
+    }
+    return out;
+}
+
+fn cg_scan_chain(cg: Codegen, head: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut cur: i64 = head;
+    while cur >= 0 && out.err == 0 && out.tmp_hash != 1 {
+        let mut nxt: i64 = ck_idx(node_next(out.ck.p, cur));
+        out = cg_scan_walk(out, cur);
+        cur = nxt;
+    }
+    return out;
+}
+
+fn cg_scan_extra(cg: Codegen) -> i64 {
+    let mut out: Codegen = cg;
+    let mut i: i64 = 0;
+    while i < out.ck.p.count {
+        let mut tag: i64 = node_tag(out.ck.p, i);
+        if tag == 22 || tag == 23 || tag == 31 || tag == 37 {
+            return 1;
+        }
+        if tag == 11 {
+            let mut s: i64 = node_a(out.ck.p, i);
+            let mut e: i64 = node_b(out.ck.p, i);
+            let mut ts: i64 = cg_tail_start(out, s, e);
+            if ck_word_eq(out.ck, ts, e, "argv_get") {
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    // Per-fn env walk for str concat (params/lets tracked).
+    let mut prog: i64 = cg_prog_head(out);
     if prog < 0 {
-        return cg_fail(cg, 201, 0);
+        return 0;
     }
-    let mut main_decl: i64 = 0 - 1;
-    let mut cur: i64 = ck_idx(node_a(ck.p, prog));
-    while cur >= 0 {
-        if node_tag(ck.p, cur) == 1 &&
-            ck_word_eq(ck, node_a(ck.p, cur), node_b(ck.p, cur), "main") {
-            main_decl = cur;
+    let mut decl: i64 = ck_idx(node_a(out.ck.p, prog));
+    while decl >= 0 {
+        if node_tag(out.ck.p, decl) == 1 {
+            out = cg_trunc_locals(out, 0);
+            out.tmp_hash = 0;
+            let mut pp: i64 = ck_idx(node_pad(out.ck.p, decl));
+            while pp >= 0 {
+                out = cg_push_local(out, param_s(out.ck.p, pp),
+                    param_e(out.ck.p, pp), 1, param_ty(out.ck.p, pp),
+                    0,);
+                pp = ck_idx(param_next(out.ck.p, pp));
+            }
+            out = cg_scan_walk(out, ck_idx(node_c(out.ck.p, decl)));
+            if out.tmp_hash == 1 {
+                return 1;
+            }
         }
-        cur = ck_idx(node_next(ck.p, cur));
+        decl = ck_idx(node_next(out.ck.p, decl));
     }
-    if main_decl < 0 {
-        return cg_fail(cg, 211, 0);
-    }
-    // Uniform frame for every fn (max params + all Let nodes + 4
-    // scratch slots): one shared print-int body can then address
-    // the caller's scratch via the same [rbp - scratch_end].
-    let mut maxp: i64 = 0;
-    let mut scan: i64 = ck_idx(node_a(ck.p, prog));
-    while scan >= 0 {
-        if node_tag(ck.p, scan) == 1 && node_d(ck.p, scan) > maxp {
-            maxp = node_d(ck.p, scan);
-        }
-        scan = ck_idx(node_next(ck.p, scan));
-    }
-    let mut nlets2: i64 = cg_global_lets(cg);
-    // +4 slots of scratch above the locals and +4 more slots of
-    // padding below it, so the backward itoa writes stay above
-    // rsp even after the call to the print-int subroutine pushes
-    // its return address (seed frame does the same +32).
-    let mut slots2: i64 = maxp + nlets2 + 8;
+    return 0;
+}
+
+// One full emission pass on a prepared probe (heap/slot_cap
+// preset in the probe fields; seed allows at most 6 params).
+// `extra` temp slots are added to the uniform frame.
+fn cg_once(probe: Codegen, prog: i64, main_decl: i64, maxp: i64,
+    nlets: i64, extra: i64,) -> Codegen {
+    let mut ck: Checked = probe.ck;
+    let mut cg: Codegen = probe;
+    let mut slots2: i64 = maxp + nlets + extra + 8;
     cg.frame_bytes = ((slots2 * 8 + 15) / 16) * 16;
-    cg.scratch_end = (maxp + nlets2) * 8 + 32;
+    cg.scratch_end = (maxp + nlets + extra) * 8 + 32;
     cg = cg_fresh(cg);
     cg.trap = cg.tmp_hash;
     cg = cg_fresh(cg);
     cg.printint = cg.tmp_hash;
-    let mut mh: i64 =
-        cg_hash_span(ck.p, node_a(ck.p, main_decl), node_b(ck.p, main_decl));
-    cg.a = asm_call(cg.a, mh);
-    let mut main_ret: i64 = node_value(ck.p, main_decl);
-    if main_ret == 0 || main_ret == 15 {
-        cg.a = asm_mov_r64_imm(cg.a, 0, 0);
-    }
-    cg.a = asm_mov_r64_r64(cg.a, 7, 0);
-    cg.a = asm_mov_r64_imm(cg.a, 0, 60);
-    cg.a = asm_syscall(cg.a);
+    cg = cg_fresh(cg);
+    cg.printuint = cg.tmp_hash;
+    cg = cg_fresh(cg);
+    cg.printstr = cg.tmp_hash;
+    cg = cg_fresh(cg);
+    cg.printchar = cg.tmp_hash;
+    cg = cg_fresh(cg);
+    cg.streq = cg.tmp_hash;
+    cg = cg_fresh(cg);
+    cg.readfile = cg.tmp_hash;
+    cg = cg_fresh(cg);
+    cg.writefile = cg.tmp_hash;
+    cg = cg_fresh(cg);
+    cg.mainerr = cg.tmp_hash;
+    // Bodies only: the entry stub is emitted by cg_compile into
+    // a separate Asm after the bodies (heap need is known then)
+    // and merged in front (labels/fixups offset-adjusted). The
+    // trap stub leads the bodies, landing right after the entry
+    // stub exactly as in the Stage 5a layout.
     cg.a = asm_label(cg.a, cg.trap);
     cg.a = asm_mov_r64_imm(cg.a, 7, 101);
     cg.a = asm_mov_r64_imm(cg.a, 0, 60);
@@ -1025,6 +3677,40 @@ pub fn cg_compile(ck: Checked) -> Codegen {
     cg = cg_print_int(cg);
     if cg.err != 0 { return cg; }
     cg.a = asm_ret(cg.a);
+    if cg.want_printuint == 1 {
+        cg.a = asm_label(cg.a, cg.printuint);
+        cg = cg_print_uint(cg);
+        if cg.err != 0 { return cg; }
+        cg.a = asm_ret(cg.a);
+    }
+    if cg.want_printstr == 1 {
+        cg = cg_add_lit_str(cg, "");
+        if cg.err != 0 { return cg; }
+        let mut nl: i64 = cg.tmp_hash;
+        cg.a = asm_label(cg.a, cg.printstr);
+        cg = cg_printstr_sub(cg, nl);
+        if cg.err != 0 { return cg; }
+    }
+    if cg.want_printchar == 1 {
+        cg.a = asm_label(cg.a, cg.printchar);
+        cg = cg_printchar_sub(cg);
+        if cg.err != 0 { return cg; }
+    }
+    if cg.want_streq == 1 {
+        cg.a = asm_label(cg.a, cg.streq);
+        cg = cg_streq_sub(cg);
+        if cg.err != 0 { return cg; }
+    }
+    if cg.want_readfile == 1 {
+        cg.a = asm_label(cg.a, cg.readfile);
+        cg = cg_readfile_sub(cg);
+        if cg.err != 0 { return cg; }
+    }
+    if cg.want_writefile == 1 {
+        cg.a = asm_label(cg.a, cg.writefile);
+        cg = cg_writefile_sub(cg);
+        if cg.err != 0 { return cg; }
+    }
     // Append literal data, labelling each payload at its final
     // offset, then patch every rel32 fixup (asm_finish).
     let mut li: i64 = 0;
@@ -1040,6 +3726,133 @@ pub fn cg_compile(ck: Checked) -> Codegen {
         }
         li = li + 16;
     }
+    // No asm_finish here: cg_compile merges an entry Asm in
+    // front of these bodies and finishes the merged buffer.
+    return cg_check_asm(cg);
+}
+
+pub fn cg_compile(ck: Checked) -> Codegen {
+    let mut probe: Codegen = Codegen { ck: ck,
+        a: Asm { code: buf_big(), labs: buf_new(), fixes: buf_new(),
+            err: 0, },
+        locals: arena_in(), loops: buf_new(), lits: buf_new(),
+        data: buf_new(), err: 0, err_pos: 0, nextid: 0, tmp_hash: 0,
+        trap: 0, ret_hash: 0, printint: 0, frame_bytes: 0,
+        scratch_end: 0,
+        next_slot: 1, defers: buf_new(), heap: 0,
+        hwater: 0, slot_cap: 0, ret_slot: 0, indefer: 0,
+        want_printuint: 0, want_printstr: 0, want_printchar: 0,
+        want_streq: 0, want_readfile: 0, want_writefile: 0,
+        printuint: 0, printstr: 0, printchar: 0, streq: 0,
+        readfile: 0, writefile: 0, mainerr: 0, };
+    if ck.err != 0 {
+        probe.err = ck.err;
+        probe.err_pos = ck.err_pos;
+        return probe;
+    }
+    let mut prog: i64 = cg_prog_head(probe);
+    if prog < 0 {
+        return cg_fail(probe, 201, 0);
+    }
+    let mut main_decl: i64 = 0 - 1;
+    let mut cur: i64 = ck_idx(node_a(ck.p, prog));
+    while cur >= 0 {
+        if node_tag(ck.p, cur) == 1 &&
+            ck_word_eq(ck, node_a(ck.p, cur), node_b(ck.p, cur), "main") {
+            main_decl = cur;
+        }
+        cur = ck_idx(node_next(ck.p, cur));
+    }
+    if main_decl < 0 {
+        return cg_fail(probe, 211, 0);
+    }
+    let mut maxp: i64 = 0;
+    let mut scan: i64 = ck_idx(node_a(ck.p, prog));
+    while scan >= 0 {
+        if node_tag(ck.p, scan) == 1 && node_d(ck.p, scan) > maxp {
+            maxp = node_d(ck.p, scan);
+        }
+        scan = ck_idx(node_next(ck.p, scan));
+    }
+    let mut nlets: i64 = cg_global_lets(probe);
+    // Single pass: scan decides the temp-slot frame extension;
+    // bodies emit first (into cg.a), the entry stub (with the
+    // mmap prologue iff some body bump-allocated) goes into a
+    // fresh Asm and merges in front with offset adjustment.
+    let mut extra: i64 = 0;
+    if cg_scan_extra(probe) == 1 {
+        extra = 64;
+    }
+    probe.heap = 0;
+    probe.slot_cap = maxp + nlets + extra + 4;
+    let mut cg: Codegen =
+        cg_once(probe, prog, main_decl, maxp, nlets, extra);
+    if cg.err != 0 {
+        return cg;
+    }
+    let mut ma: Asm = Asm { code: buf_big(), labs: buf_new(),
+        fixes: buf_new(), err: 0, };
+    let mut main_ret: i64 = node_value(ck.p, main_decl);
+    if cg.heap == 1 {
+        ma = asm_mov_r64_load(ma, 13, 4, 0);
+        ma = asm_lea_r64_mem(ma, 14, 4, 8);
+        ma = asm_mov_r64_imm(ma, 0, 9);
+        ma = asm_mov_r64_imm(ma, 7, 0);
+        ma = asm_mov_r64_imm(ma, 6, 262144);
+        ma = asm_mov_r64_imm(ma, 2, 3);
+        ma = asm_mov_r64_imm(ma, 10, 34);
+        ma = asm_mov_r64_imm(ma, 8, 0 - 1);
+        ma = asm_mov_r64_imm(ma, 9, 0);
+        ma = asm_syscall(ma);
+        ma = asm_mov_r64_imm(ma, 10, 0 - 4095);
+        ma = asm_cmp_r64_r64(ma, 0, 10);
+        ma = asm_jcc_label(ma, 3, cg.trap);
+        ma = asm_mov_r64_store(ma, 0, 0, 13);
+        ma = asm_mov_r64_store(ma, 0, 8, 14);
+        ma = asm_mov_r64_r64(ma, 3, 0);
+        ma = asm_add_r64_imm(ma, 3, 16);
+        ma = asm_mov_r64_r64(ma, 12, 0);
+        ma = asm_add_r64_imm(ma, 12, 262144);
+    }
+    let mut mh: i64 =
+        cg_hash_span(ck.p, node_a(ck.p, main_decl), node_b(ck.p, main_decl));
+    ma = asm_call(ma, mh);
+    if main_ret == 17 {
+        ma = asm_mov_r64_load(ma, 1, 0, 0);
+        ma = asm_cmp_r64_imm(ma, 1, 0);
+        ma = asm_jcc_label(ma, 5, cg.mainerr);
+        ma = asm_mov_r64_load(ma, 0, 0, 8);
+    }
+    if main_ret == 0 || main_ret == 15 || main_ret == 18 {
+        ma = asm_mov_r64_imm(ma, 0, 0);
+    }
+    ma = asm_mov_r64_r64(ma, 7, 0);
+    ma = asm_mov_r64_imm(ma, 0, 60);
+    ma = asm_syscall(ma);
+    if main_ret == 17 {
+        ma = asm_label(ma, cg.mainerr);
+        ma = asm_mov_r64_imm(ma, 7, 1);
+        ma = asm_mov_r64_imm(ma, 0, 60);
+        ma = asm_syscall(ma);
+    }
+    let mut base: i64 = buf_len(ma.code);
+    let mut li: i64 = 0;
+    while li + 8 <= cg.a.labs.len {
+        ma.labs = buf_push_u32_le(ma.labs, buf_u32_le(cg.a.labs, li));
+        ma.labs = buf_push_u32_le(ma.labs,
+            buf_u32_le(cg.a.labs, li + 4) + base,);
+        li = li + 8;
+    }
+    let mut fi: i64 = 0;
+    while fi + 8 <= cg.a.fixes.len {
+        ma.fixes = buf_push_u32_le(ma.fixes,
+            buf_u32_le(cg.a.fixes, fi) + base,);
+        ma.fixes = buf_push_u32_le(ma.fixes,
+            buf_u32_le(cg.a.fixes, fi + 4),);
+        fi = fi + 8;
+    }
+    ma.code = buf_append(ma.code, cg.a.code);
+    cg.a = ma;
     cg.a = asm_finish(cg.a);
     return cg_check_asm(cg);
 }

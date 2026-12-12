@@ -46,11 +46,14 @@
 // 256 KiB bump arena, see the read loop below). The
 // checker/codegen arenas further cap locals/code (see those
 // files' headers). In particular this driver CANNOT yet compile
-// the S1 sources themselves: the parser now accepts their
-// declarations (see the selfparse probe in tests/), but the
-// checker/codegen skeletons reject struct/enum/match/Result/str
-// values and >6-arg calls. That is the Stage 4/5 gap, not a
-// driver bug (see README).
+// the S1 sources themselves: the cap above rejects the combined
+// set before lexing, and even single-file chunks of a few KiB
+// trap 101 inside this process on the seed's 256 KiB bump arena
+// (65,545 B read charge per read_file plus input-sized packed
+// lex/parse arenas; measured 2026-12-12, see README). The
+// checker/codegen now accept struct/enum/match/Result/str/>6-arg
+// forms (tests/codegenwide_main.nova); the arena budget and the
+// fixed codegen buffer caps are the remaining S2 blockers.
 //
 // Publish limits: write_file opens O_WRONLY|O_CREAT|O_TRUNC with
 // mode 0644 (codegen.rs gen_write_file:5784-5795 HEAD) -- there is

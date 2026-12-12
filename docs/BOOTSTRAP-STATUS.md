@@ -220,6 +220,84 @@ claim:** S2/S3 still do not exist; next blockers in driver
 order are (1) seed-arena/driver-cap relief, (2) codegen
 widening (201 on match etc.), not checker acceptance of forms.
 
+Update 2026-12-12 (codegen widening; blocker 3b below):
+`src/s1/codegen.nova` (135,948 B / 3,858 lines) now emits struct
+decls via literals/field access+assign (incl. compound), enum
+ctors (leading-dot/dotted/unit; records `[tag][payloads]`
+zero-filled to enum max payload) and `match` (bind/`@`/literal/
+ctor/tuple patterns, alternatives, guards), Result/Option
+records with `?` (identity-From only) and `fail`, main returning
+Result (Ok payload = exit code, Err = exit 1), `for` over
+ranges (`..`/`..=`) and arrays/Bytes/str (UTF-8 scalar decode),
+`defer` LIFO on structured exits (block fallthrough, return,
+break/continue crossing the block, `?`, `fail`; trap 101 does
+not unwind), str values + concat/`==`/`!=`/`len`/index/slice/
+print (static `[len][bytes][NUL]` layout), char and Bytes basics
+where cheap (no Bytes print/concat), array/tuple literals,
+bitwise `|`/`&`/`^` and checked shifts, int-width conversions
+and param/return/let normalisation (128-bit in 64 bits,
+documented), `&`/`*`, const inits, and the seed intrinsics
+`len`/`argv_len`/`argv_get`/`read_file`/`write_file`/
+`bump_alloc`. Heap values bump-allocate from a 256 KiB mmap
+arena (RBX/R12) installed in the entry stub only when the
+program allocates; bodies are emitted first and the entry stub
+merged in front, with a scan deciding the temp-slot frame
+extension — Stage-5a programs stay byte-identical. One narrow
+checker fix rode along: slice bounds are int-checked
+(`ck_whint`) instead of Bool-checked (`ck_whcond` rejected
+every literal bound, 105); checkwide's 17 pinned verdicts are
+unchanged. Evidence (both `src/s0seed/target/debug/s0seed`
+and `build/bootstrap/s0`, all artifacts `elf_check.py
+--strict` clean): fib ELF still 925 B sha256 `6ab5daa8…69d`
+via codegen driver AND B3 driver, codegen/asm/lexparse/check
+driver stdout byte-identical (lexparse/asm-test binaries
+byte-identical; check binary differs only by the slice fix);
+new probe `tests/codegenwide_main.nova` (13 snippets, one
+process each) emits strict ELF whose runs match exactly —
+match snippet (was codegen 201) 75/12, struct/enum snippet
+3/7/8/34 and 0/5/5/5, Result `?`/`fail` exit 0 (42) and exit 1
+after printing 1, for/defer snippet 6/10/2 and defer order
+3/2/4/1/5/6/100, str/array 60/3/abcd/98/2/true, bitwise
+8/32/16/7/6/-4/13, 8-arg calls 36/15, tuple/char/Bytes
+7/200/A/2/104/104/105/true, widths+multibyte str iteration
+44/4294967295/4464/-56/a/é, bad-shift trap 101. Extra B3 spot
+checks pass (defer-in-loop across break, `fail`+defer,
+alternatives/`@`/guards, nested-field assign, Option `?`,
+`&mut`/`*`). Front-end probes re-run: selfparse whole-file
+counts unchanged for elf (1206/732) and buffer (1395/666);
+chunked aggregates over the grown tree (342,693 B): asm
+3578/1589, buffer 1395/666, checker 13262/7127, codegen
+33913/18080 (97 chunks, one chunk — the large
+`cg_for_str_elem` fn — excluded: lexer arena err 20 in
+chunk isolation), elf 1206/732, lexer 5411/2983, main
+1741/943 (effects-brace split merged), parser 16533/8952;
+selfcheck chunked: 355/360 chunks err 0, 5 splitter
+artifacts (effects-brace splits in main ×2, the same lexer
+arena chunk, one chunk-mode 106 across a split boundary,
+one arena-trap chunk in parser). Canonical fixpoint tool
+rerun: still FAIL exit 1 — S1 rebuilt by S0 (352,550 B,
+sha256 `3b100d34…669`, strict-clean), S2 NOT-READY because
+the B3 driver's 49,152 B cap rejects the eight files after
+three reads (cumulative 86,150) before lexing; chunked B3
+attempts (single-file concatenations, buffer+stub 8 KB
+through buffer+asm+elf+stub 29 KB) all trap 101 inside the
+S1 process on the seed 256 KiB arena (65,545 B read charge
+per read + input-sized packed lex/parse arenas + checker/
+codegen arenas), before any codegen verdict. Residual
+codegen gaps: interpolation holes never reach codegen
+(lexer err 11; concat emits instead), `.Some`/`.None`
+patterns are checker-rejected 110 strict (codegen handles
+them), parser compound assign is still err 8 (codegen
+implements it, unreachable today), trap 101 skips defer
+unwinding, struct-payload ctors zero-fill (parser drops
+payloads), aux-unknown field access uses global field-name
+search. **No fixpoint claim:** S2/S3 still do not exist;
+blocker 3b (codegen form acceptance) is closed — remaining
+order is (1) seed-arena/driver-cap relief for single-process
+whole-TU compilation, (2) codegen/checker arena growth
+(16 KiB code buffer, 512-entry label/fixup tables, checker
+caps) toward whole-program emission sizes.
+
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS
 additionally requires the strict ELF profile (BS-E), the syscall
@@ -450,6 +528,16 @@ healthy today. They do not show multi-file `src(S1)` compilation
    Per-slice exit checks as in `src/s1/README.md` §6 Stage 5
    (seed e2e ports, oracle differentials, trap fixtures,
    `elf_check --strict` on every artifact).
+   *Status 2026-12-12: form acceptance done — struct/enum/
+   match/Result/`?`/`fail`/`for`/defer/str values/bitwise/
+   shifts/>6-arg stack ABI/char+Bytes basics emit and run
+   correctly on 13 pinned snippets (§0 codegen update) plus
+   B3 spot checks, fib byte-identical. Still open in this
+   step: the hard caps (16 KiB code buffer in `buffer.nova`+
+   `codegen.nova`, 512-entry asm label/fixup tables, checker
+   arena caps), trap-unwinding of defers, interpolation
+   execution (lexer err 11 today), seed-e2e/oracle-diff
+   corpus ports, and single-process whole-TU emission sizes.*
 7. **Canonical fixpoint rehearsal (Stage 6, labelled S1a).**
    `python3 tools/bootstrap_fixpoint.py --source src/s1/buffer.nova
    … (all 8, sorted)` with S0 installed per step 1: S1:=S0(src),

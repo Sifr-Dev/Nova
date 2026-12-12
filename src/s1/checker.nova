@@ -1013,6 +1013,14 @@ fn ck_whcond(ck: Checked, cond_ty: i64, at: i64) -> Checked {
     return ck_fail(ck, 105, at);
 }
 
+// Slice bounds must be int-typed (or Unknown/custom).
+fn ck_whint(ck: Checked, ty: i64, at: i64) -> Checked {
+    if ty == 0 || ty == 19 || ck_is_int_ty(ty) {
+        return ck;
+    }
+    return ck_fail(ck, 105, at);
+}
+
 fn ck_expr(ck: Checked, idx: i64) -> Checked {
     let mut out: Checked = ck;
     if idx < 0 || out.err != 0 {
@@ -1109,13 +1117,13 @@ fn ck_expr(ck: Checked, idx: i64) -> Checked {
             if out.err != 0 {
                 return out;
             }
-            out = ck_whcond(out, out.last_ty, node_span_s(out.p, lo));
+            out = ck_whint(out, out.last_ty, node_span_s(out.p, lo));
         }
         let mut hi: i64 = ck_idx(node_e(out.p, idx));
         if out.err == 0 && hi >= 0 {
             out = ck_expr(out, hi);
             if out.err == 0 {
-                out = ck_whcond(out, out.last_ty,
+                out = ck_whint(out, out.last_ty,
                     node_span_s(out.p, hi),);
             }
         }

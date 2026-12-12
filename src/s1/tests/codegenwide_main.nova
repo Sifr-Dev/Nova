@@ -1,0 +1,97 @@
+// Stage 5 widening test driver: lex + parse + check + codegen
+// ONE embedded snippet selected by argv case number 1..13, wrap
+// with elf_wrap_checked, print verdicts and ELF bytes (decimal,
+// after the ELF marker) exactly like tests/codegen_main.nova so
+// a harness can materialise each artifact. One case per process:
+// each snippet's arenas come from the seed's never-freed bump
+// arena. Run all (from src/s1/, driver built as below):
+//   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do /tmp/s1cgwide $i > /tmp/case$i.out; done
+// then materialise the byte lines after ELF, elf_check --strict,
+// chmod +x, and run. Expected EMITTED-program behaviour (see
+// each case in pick()): 1: 75/12; 2: 3/7/8/34; 3: 0/5/5/5;
+// 4: 42 exit 0; 5: 1 exit 1; 6: 6/10/2; 7: 60/3/abcd/98/2/true;
+// 8: 3/2/4/1/5/6/100; 9: 8/32/16/7/6/-4/13; 10: 36/15;
+// 11: 7/200/A/2/104/104/105/true; 12: 44/4294967295/4464/-56/a/é;
+// 13: prints 1 then traps 101 (bad shift).
+// Known checker gap (not codegen): `.Some`/`.None` match patterns
+// are rejected strict-mode (110) by checker.nova, so case 3
+// exercises Option records without pattern-matching them.
+//
+// Multi-file build (from src/s1/):
+//   s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova tests/codegenwide_main.nova -o /tmp/s1cgwide
+
+use buffer;
+use checker;
+use codegen;
+use elf;
+use lexer;
+use parser;
+
+fn print_bytes(b: Buffer) {
+    let mut i: i64 = 0;
+    while i < b.len {
+        print(buf_get(b, i));
+        i = i + 1;
+    }
+}
+
+fn cg_snippet(s: str) -> Codegen {
+    let lx: Lexed = lex_text(s);
+    let p: Parser = parse_lexed(lx);
+    let ck: Checked = check_program(p);
+    return cg_compile(ck);
+}
+
+fn pick(n: str) -> str {
+    if n ==
+    "1" { return "enum Shape {{ .Circle(i64), .Rect(i64, i64), }} fn area(s: Shape) -> i64 {{ return match s {{ .Circle(r) => r * r * 3, .Rect(w, h) => w * h, }}; }} fn main() {{ print(area(.Circle(5))); print(area(Shape.Rect(3, 4))); }}"; }
+    if n ==
+    "2" { return "struct Point {{ x: i64, y: i64 }} fn sum(p: Point) -> i64 {{ return p.x + p.y; }} fn main() {{ let mut p: Point = Point {{ x: 3, y: 4 }}; print(p.x); print(sum(p)); p.y = p.y + 1; print(sum(p)); let q: Point = Point {{ x: 30, y: 4 }}; print(sum(q)); }}"; }
+    if n ==
+    "3" { return "enum E {{ .A(i64), .B }} fn m(e: E) -> i64 {{ return match e {{ .A(v) => v + 1, .B => 0, }}; }} fn get(o: Option<i64>) -> i64 {{ return match o {{ _ => 5, }}; }} fn main() {{ print(m(.B)); print(m(E.A(4))); print(get(Some(9))); print(get(None)); }}"; }
+    if n ==
+    "4" { return "fn one_more(x: i64) -> Result<i64, str> {{ if x < 0 {{ fail \"neg\"; }} Ok(x + 1) }} fn main() -> Result<Unit, str> {{ let y = one_more(41)?; print(y); Ok(()) }}"; }
+    if n ==
+    "5" { return "fn one_more(x: i64) -> Result<i64, str> {{ if x < 0 {{ fail \"neg\"; }} Ok(x + 1) }} fn main() -> Result<Unit, str> {{ print(1); let y = one_more(0 - 5)?; print(y); Ok(()) }}"; }
+    if n ==
+    "6" { return "fn main() {{ let mut s: i64 = 0; for i in 0..4 {{ s = s + i; }} print(s); let mut t: i64 = 0; for j in 0..=4 {{ t = t + j; }} print(t); let mut u: i64 = 0; for k in 0..100 {{ if k == 3 {{ break; }} if k == 1 {{ continue; }} u = u + k; }} print(u); }}"; }
+    if n ==
+    "7" { return "fn main() {{ let a: Array[i64] = [10, 20, 30]; let mut s: i64 = 0; for v in a {{ s = s + v; }} print(s); print(len(a)); let w: str = \"ab\" + \"cd\"; print(w); print(w[1]); print(len(w[1..3])); print(w == \"abcd\"); }}"; }
+    if n ==
+    "8" { return "fn f() -> i64 {{ defer print(1); {{ defer print(2); print(3); }} print(4); return 5; }} fn main() {{ defer print(100); print(f()); print(6); }}"; }
+    if n ==
+    "9" { return "fn main() {{ print(12 & 10); print(1 << 5); print(256 >> 4); print(5 | 2); print(5 ^ 3); print((0 - 8) >> 1); let mut x: i64 = 3; x = x << 2 | 1; print(x); }}"; }
+    if n ==
+    "10" { return "fn h(a: i64, b: i64, c: i64, d: i64, e: i64, g: i64, hh: i64, i: i64) -> i64 {{ return a + b + c + d + e + g + hh + i; }} fn main() {{ print(h(1, 2, 3, 4, 5, 6, 7, 8)); print(h(h(1, 1, 1, 1, 1, 1, 1, 1), 1, 1, 1, 1, 1, 1, 1)); }}"; }
+    if n ==
+    "11" { return "fn main() {{ print(match (3, 4) {{ (a, b) => a + b, }}); let t = (10, 20); print(match t {{ (x, y) => x * y, }}); let c: char = 'A'; print(c); let bs: Bytes = b\"hi\"; print(len(bs)); print(bs[0]); for v in bs {{ print(v); }} print(bs == b\"hi\"); }}"; }
+    if n ==
+    "12" { return "fn main() {{ print(u8(300)); print(u32(0 - 1)); print(u16(70000)); print(i8(200)); for c in \"aé\" {{ print(c); }} }}"; }
+    return "fn main() {{ print(1); print(1 << 64); print(2); }}";
+}
+
+fn main() -> i64 !{IoWrite, alloc} {
+    if argv_len() < 2 {
+        print("usage: cgwide CASE");
+        return 2;
+    }
+    match argv_get(1) {
+        .Ok(sel) => {
+            let cg: Codegen = cg_snippet(pick(sel));
+            print(cg.ck.err);
+            print(cg.err);
+            let mut elf: Buffer = elf_wrap_checked(cg.a.code, 0);
+            print(elf.err);
+            print(elf_validate(elf));
+            print(buf_len(elf));
+            print(buf_get(elf, 0));
+            print(buf_get(elf, 1));
+            print(buf_get(elf, 2));
+            print(buf_get(elf, 3));
+            print("ELF");
+            print_bytes(elf);
+        },
+        .Err(_) => { return 2; },
+    }
+    return 0;
+}

@@ -97,6 +97,75 @@ the cap the checker now passes and codegen rejects with 201 —
 codegen widening is the next stage, S2/S3 still do not exist,
 no fixpoint is claimed. Evidence: `docs/BOOTSTRAP-STATUS.md` §0.
 
+**Status update 2026-12-12 (codegen widening, blocker 3b):**
+`codegen.nova` (now 135,948 B / 3,858 lines) emits the forms the
+checker accepts: struct decls via literals/field load+store
+(incl. compound)/params/returns, enums (leading-dot, dotted,
+unit ctors; tag+payload records `[tag][payloads]` zero-filled
+to the enum max payload, seed-shaped), `match` (bind/`@`/int/
+char/bool/str/ctor/tuple patterns, alternatives, guards),
+Result/Option records with `?` (identity-From: the Err/None
+record is returned as-is) and `fail`, Result-`main` (Ok payload
+= exit code, Err = exit 1), `for` over ranges (`..`/`..=`),
+arrays, Bytes and str (UTF-8 scalar decode), `defer` LIFO on
+structured exits (block fallthrough, return, break/continue,
+`?`, `fail`; bodies are internal subroutines; trap 101 does not
+unwind), str values (static `[len][bytes][NUL]` layout, concat,
+`==`/`!=`, `len`, index, slice, print), char (literal/compare/
+print/str-iteration), Bytes basics (literal/`len`/index/slice/
+for/`==`; no print/concat), arrays/tuples, bitwise `|`/`&`/`^`
+and shifts (bad count traps 101), int-width conversions plus
+param/return/let normalisation (8/16/32-bit canonical; i128/
+u128 compute in 64 bits, documented), `&`/`&mut`/`*`, const
+inits re-emitted per use, and intrinsics `len`/`argv_len`/
+`argv_get`/`read_file`/`write_file`/`bump_alloc` (argv_get Err
+payload is the index). >6 args use the SysV stack convention
+(reversal of the stacked args into place). Allocation needs a
+256 KiB mmap bump arena (RBX/R12), set up in the entry stub
+only when the program allocates; the entry stub is emitted
+into a separate Asm after the bodies and merged in front
+(scan decides the temp-slot frame extension), so Stage-5a-only
+programs are byte-identical: fib ELF still 925 B / sha256
+`6ab5daa8…69d` via both drivers, codegen-driver and asm-test
+stdout byte-identical, lexparse and check stdout/driver
+binaries unchanged on their drivers (check binary changed
+only by the checker slice-bound fix below; stdout identical).
+One small checker fix rode along: slice bounds now require
+int types (`ck_whint`; they were wrongly `ck_whcond`-checked
+as Bool, rejecting every literal bound with 105) — checkwide's
+17 pinned verdicts are unchanged. New probe
+`tests/codegenwide_main.nova` (13 snippets, one per process,
+same seed-arena reason) pins runtime behaviour: all 13 emit
+strict-clean ELF and run exactly as documented in its header
+(enum match 75/12, structs 3/7/8/34, Result exit 0/1, for/defer
+orderings, bitwise, 8-arg calls 36/15, tuple/char/Bytes,
+widths incl. multibyte str iteration, bad-shift trap 101) —
+under BOTH seed binaries. Extra B3-driver spot checks
+(defer-in-loop break, `fail`+defer, match alternatives/`@`/
+guards, nested struct field assign, Option `?`, `&mut`/`*`)
+also pass. Known residual gaps, honestly: interpolation holes
+still die in the lexer (err 11; concat is the emitting form),
+`.Some`/`.None` match patterns are checker-rejected 110 in
+strict mode (codegen handles them; checker gap), parser
+compound assign (`+=` on any place) is still err 8 upstream
+(codegen implements it; plain assign used in tests), trap 101
+skips defer unwinding, struct-payload ctors zero-fill (parser
+drops payloads), and field access on aux-unknown bases uses
+the checker's global field-name search. Self-compile: the
+canonical fixpoint tool still FAILs exit 1 — S1 rebuilt by S0
+(352,550 B, sha256 `3b100d34…669`, strict-clean), S2 rejected
+by the driver's 49,152 B combined-source cap (cumulative
+86,150 after three reads, as before); chunked B3 attempts
+(single-file buffer+elf+stub concatenations of 8–29 KB) trap
+101 inside the S1 process on the seed 256 KiB arena
+(65,545 B/read charge + input-sized packed arenas), and
+codegen's fixed buffers (16 KiB code, 512-entry label/fixup
+tables, checker arena caps) are orders of magnitude below a
+whole-TU self-compile. **No fixpoint claim:** S2/S3 still do
+not exist; next blockers are seed-arena/driver-cap relief
+and codegen/checker arena growth, not form acceptance.
+Evidence: `docs/BOOTSTRAP-STATUS.md` §0.
+
 **Status: plan + hello/Stage 1/Stage 2/Stage 3-checker/Stage 5a codegen skeleton fragments. There is no S1 compiler.**
 `main.nova` in this directory began as the full extent of S1 code: the
 hello program of the oracle/Python-codegen/pre-freeze seed
@@ -321,6 +390,7 @@ src/s1/
   tests/           driver mains (modules tests.asm_test_main /
                    tests.lexparse_main / tests.check_main /
                    tests.checkwide_main / tests.codegen_main /
+                    tests.codegenwide_main /
                    tests.selfparse_main / tests.selfcheck_main), each compiled multi-file
                    with its library subset; harness spec §7       [per stage]
 ```
@@ -422,6 +492,7 @@ s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf
 s0seed buffer.nova lexer.nova parser.nova tests/selfparse_main.nova -o /tmp/s1selfparse && /tmp/s1selfparse elf.nova   # front-end probe (2026-12-12): path / 0 / 1206 / 0 / 732
 s0seed buffer.nova lexer.nova parser.nova checker.nova tests/selfcheck_main.nova -o /tmp/s1selfcheck && /tmp/s1selfcheck elf.nova   # checker probe: path / 0 / 0 / 0 / 0 for elf.nova whole-file
 s0seed buffer.nova lexer.nova parser.nova checker.nova tests/checkwide_main.nova -o /tmp/s1checkwide && for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17; do /tmp/s1checkwide $i; done   # 0 0 0 109 109 0 0 0 0 0 110 110 110 109 102 105 103
+s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova tests/codegenwide_main.nova -o /tmp/s1cgwide && for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do /tmp/s1cgwide $i; done   # 13 snippets: errs 0/0, strict ELF, exact runtime output (header)
 ```
 
 **Front-end probe (2026-12-12, widening evidence).** The probe
