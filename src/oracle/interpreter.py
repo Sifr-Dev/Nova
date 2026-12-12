@@ -73,6 +73,23 @@ sleep / scope-exit auto-join, as the spec requires.  Surface constructs:
                        Bound to the binding places visible at registration
                        (snapshot of dicts, shared _Binding objects).
 
+Actors (spec/actors.md v1 slice, on the same scheduler): `spawn_actor(capacity:
+N, init: S, handler)` inside `scope{}` returns `Ok(ActorRef)` and spawns the
+handler as a scope task; `post(&ref, m)` is nonblocking (`Err(.MailboxFull)`
+when pending == capacity), `send(&ref, m)` blocks for a slot, `ask(&ref, m)`
+blocks for the reply, `stop(&ref)` is idempotent.  Pending-slot accounting,
+handler `Err` terminal `Failed` to standing askers then `Stopped` to later
+callers, `Ok((s, None))` to an ask as `Err(.NoReply)`, and handler traps exit
+101 are implemented on per-ask reply chans + a wakeup-token chan; successful
+enqueues linearize synchronously in the caller's segment (the actor wakes at
+its next checkpoint), and scope exit stops its actors before the auto-join.
+Path expressions `Type::assoc(..)` / `Type::CONST` dispatch to builtin
+`Duration` constructors, `i64::MAX`/`MIN`, declared-enum qualified ctors, and
+user inherent-impl associated fns.  Slices `x[a..b]` (open ends allowed)
+follow TX-SLICE (Str byte boundaries, Bytes any byte); `par_map`/`par_reduce`
+run sequentially in the caller with the canonical-tree / lowest-index-error
+results of spec/parallel.md (budget validated, concurrency not simulated).
+
 Effect sets `!{...}` (incl. Suspend/ThreadSpawn) are parsed and dropped:
 the oracle enforces no effects.  Scheduler exceptions are converted at
 task/scope boundaries: child traps keep their Trap kind/exit 101, other
@@ -81,7 +98,9 @@ Trap("deadlock", ...), root cancellation as Trap("cancelled", ...).
 """
 from __future__ import annotations
 import sys
+from collections import deque
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from . import ast_nodes as A
 from .lexer import ParseError  # re-exported
@@ -90,7 +109,8 @@ from .parser import I64_MAX, I64_MIN, parse
 __all__ = ["Trap", "FakeWorld", "Interpreter", "run_source", "display",
            "RunResult", "ParseError", "HandleValue", "ChanValue",
            "StructValue", "EnumValue", "ArrayValue", "TensorValue",
-           "TupleValue", "VecValue", "RangeValue"]
+           "TupleValue", "VecValue", "RangeValue", "BytesValue",
+           "DurationValue", "ActorRefValue"]
 
 
 def _load_scheduler():
@@ -118,7 +138,8 @@ _DeadlockError = _sched.DeadlockError
 _TaskFailed = _sched.TaskFailed
 _BUILTINS = {"print", "chan", "send", "recv", "sleep", "join",
              "len", "chars", "to_string", "Vec", "reshape", "reshape_checked",
-             "Ok", "Err", "Some", "None"}
+             "Ok", "Err", "Some", "None", "from_utf8", "bytes_of",
+             "spawn_actor", "post", "ask", "stop", "par_map", "par_reduce"}
 
 
 class Trap(Exception):
@@ -174,6 +195,8 @@ def _seq_items(v):
         return list(v.flat)
     if isinstance(v, TupleValue):
         return list(v.items)
+    if isinstance(v, BytesValue):
+        return list(v.data)
     if isinstance(v, RangeValue):
         return list(v)
     m = _collections_module()
@@ -228,6 +251,10 @@ def _values_equal(a, b) -> bool:
     if isinstance(a, RangeValue):
         return (a.start == b.start and a.end == b.end
                 and a.inclusive == b.inclusive)
+    if isinstance(a, BytesValue):
+        return a.data == b.data
+    if isinstance(a, DurationValue):
+        return a.nanos == b.nanos
     try:
         return bool(a == b)
     except Exception:
@@ -252,6 +279,8 @@ def _clone(v):
         return TensorValue(v.shape, [_clone(x) for x in v.flat])
     if isinstance(v, TupleValue):
         return TupleValue(tuple(_clone(x) for x in v.items))
+    if isinstance(v, BytesValue):
+        return BytesValue(bytearray(v.data))
     m = _collections_module()
     if m is not None and isinstance(v, m.Some):
         return m.Some(_clone(v.value))
@@ -406,6 +435,9 @@ class RangeValue:
         self.start, self.end, self.inclusive = start, end, bool(inclusive)
 
     def __iter__(self):
+        if self.start is None or self.end is None:
+            raise Trap("type", "open-ended range (..b / a..) has no "
+                               "iteration value outside a slice")
         cur = self.start
         while (cur <= self.end) if self.inclusive else (cur < self.end):
             yield cur
@@ -418,6 +450,95 @@ class RangeValue:
 
     def __repr__(self):
         return f"RangeValue({self.start}..{'=' if self.inclusive else ''}{self.end})"
+
+
+class BytesValue:
+    """Nova `Bytes` / `[u8]` (TX-OWN): a mutable byte container.  Slicing
+    yields a fresh BytesValue copy (the oracle tracks no view lifetime);
+    index reads yield u8 ints, index writes/`push` mutate in place."""
+    __slots__ = ("data",)
+
+    def __init__(self, data=b""):
+        self.data = bytearray(data)
+
+    def __len__(self):
+        return len(self.data)
+
+    def __iter__(self):
+        return iter(self.data)
+
+    def __getitem__(self, i):
+        return self.data[i]
+
+    def __eq__(self, other):
+        return _values_equal(self, other) if isinstance(other, BytesValue) else NotImplemented
+
+    def __repr__(self):
+        return f"BytesValue({bytes(self.data)!r})"
+
+
+class DurationValue:
+    """Nova `Duration` (spec/timers.md section 1): a non-negative span,
+    stored as a checked i64 nanosecond count.  Scheduler durations are
+    virtual-clock units; 1 unit here is 1 millisecond."""
+    __slots__ = ("nanos",)
+
+    def __init__(self, nanos):
+        self.nanos = nanos
+
+    def __eq__(self, other):
+        return _values_equal(self, other) if isinstance(other, DurationValue) else NotImplemented
+
+    def __repr__(self):
+        return f"DurationValue({self.nanos}ns)"
+
+
+@dataclass
+class _ActorEnvelope:
+    msg: object = None
+    reply_chan: object = None  # scheduler Chan(1) for asks, else None
+
+
+@dataclass
+class _ActorWaiter:
+    """A send/ask caller parked waiting for a mailbox slot.  The actor (or
+    stop/failure) sets `outcome` then delivers one token on `signal_chan`:
+    ("enqueued", _), ("stopped", _), ("failed", e), or ("trap", Trap)."""
+    kind: str = ""               # "send" | "ask"
+    msg: object = None
+    reply_chan: object = None
+    signal_chan: object = None
+    outcome: object = None
+
+
+class ActorRefValue:
+    """Nova `ActorRef<M, R, E>` (spec/actors.md): thread-safe handle to a
+    scope-spawned actor task.  Shares identity across clones (like
+    Chan/Handle): the mailbox is the actor's private FIFO deque, bounded
+    by `capacity` *pending* messages (in-flight does not count)."""
+    __slots__ = ("capacity", "fail_err", "handle", "handler_name",
+                 "mailbox", "sched", "space_waiters", "state", "status",
+                 "token_chan", "trap")
+
+    def __init__(self, capacity, handler_name, state, sched):
+        self.capacity = capacity
+        self.handler_name = handler_name
+        self.state = state
+        self.mailbox: deque = deque()
+        self.space_waiters: deque = deque()
+        self.status = "alive"    # alive | stopped | failed | trapped
+        self.fail_err = None
+        self.trap = None
+        self.token_chan = _SchedChan(max(1, capacity))
+        self.sched = sched
+        self.handle = None
+
+    def __repr__(self):
+        return (f"ActorRefValue(handler={self.handler_name!r}, "
+                f"pending={len(self.mailbox)}, status={self.status!r})")
+
+
+ActorValue = ActorRefValue  # short alias
 
 
 def display(value) -> str:
@@ -448,6 +569,9 @@ def _typename(v) -> str:
     if isinstance(v, TensorValue): return "Tensor"
     if isinstance(v, TupleValue): return "tuple"
     if isinstance(v, RangeValue): return "Range"
+    if isinstance(v, BytesValue): return "Bytes"
+    if isinstance(v, DurationValue): return "Duration"
+    if isinstance(v, ActorRefValue): return "ActorRef"
     if _is_vec_like(v): return "Vec"
     if _enum_view(v) is not None: return "Option"
     return type(v).__name__
@@ -508,6 +632,7 @@ class ChanValue:
 class _ScopeRecord:
     sched_scope: object = None      # runtime.scheduler.Scope
     handles: list = field(default_factory=list)  # HandleValue, spawn order
+    actors: list = field(default_factory=list)   # ActorRefValue, spawn order
     finished: bool = False
 
 
@@ -724,6 +849,8 @@ class Interpreter:
 
     @staticmethod
     def _require_duration(v, what):
+        if isinstance(v, DurationValue):
+            return Fraction(v.nanos, 1_000_000)  # scheduler units are millis
         if not _is_int(v):
             raise Trap("type", f"{what} needs an i64 duration, got {_typename(v)}")
         if v < 0:
@@ -810,7 +937,71 @@ class Interpreter:
             offset = offset * dim + self._bounds(ix, dim)
         return offset
 
+    def _resolve_slice(self, rng, length):
+        """RangeValue + length -> (start, end_exclusive) byte/element
+        bounds (TX-SLICE).  Open ends default to 0/length; `..=b` means
+        end_exclusive b+1.  OOB / reversed bounds trap (never a Result)."""
+        def _end(v, what):
+            if v is None: return None
+            return self._require_index(v, what)
+        start = 0 if rng.start is None else _end(rng.start, "slice start")
+        raw_end = length if rng.end is None else _end(rng.end, "slice end")
+        end = raw_end + 1 if (rng.inclusive and rng.end is not None) else raw_end
+        if not (0 <= start <= length and 0 <= end <= length and start <= end):
+            raise Trap("index-out-of-bounds",
+                       f"slice [{start}..{end}] out of bounds (length {length})")
+        return start, end
+
+    def _get_slice(self, obj, rng):
+        if type(obj) is str:
+            try:
+                encoded = obj.encode("utf-8")
+            except UnicodeEncodeError:
+                raise Trap("invalid-utf8",
+                           "Str contains lone surrogates; not valid UTF-8") from None
+            start, end = self._resolve_slice(rng, len(encoded))
+
+            def _on_boundary(i):
+                return i == len(encoded) or (encoded[i] & 0xC0) != 0x80
+
+            if not _on_boundary(start) or not _on_boundary(end):
+                raise Trap("slice-boundary",
+                           f"slice [{start}..{end}] splits a multi-byte scalar")
+            return encoded[start:end].decode("utf-8")
+        if isinstance(obj, BytesValue):
+            start, end = self._resolve_slice(rng, len(obj.data))
+            return BytesValue(obj.data[start:end])
+        if isinstance(obj, ArrayValue):
+            start, end = self._resolve_slice(rng, len(obj.items))
+            return ArrayValue(obj.items[start:end])
+        if isinstance(obj, VecValue):
+            start, end = self._resolve_slice(rng, len(obj.items))
+            return VecValue(obj.items[start:end])
+        if _is_vec_like(obj):
+            items = _seq_items(obj)
+            start, end = self._resolve_slice(rng, len(items))
+            return VecValue(items[start:end])
+        if isinstance(obj, TensorValue):
+            if len(obj.shape) != 1:
+                raise Trap("type", "Tensor slice needs a 1-D tensor in this subset")
+            start, end = self._resolve_slice(rng, len(obj.flat))
+            return TensorValue((end - start,), obj.flat[start:end])
+        if isinstance(obj, TupleValue):
+            start, end = self._resolve_slice(rng, len(obj.items))
+            return TupleValue(obj.items[start:end])
+        raise Trap("type", f"{_typename(obj)} cannot be sliced")
+
     def _get_index(self, obj, indices):
+        if len(indices) == 1 and isinstance(indices[0], RangeValue):
+            return self._get_slice(obj, indices[0])
+        if type(obj) is str:
+            raise Trap("type", "Str cannot be indexed by an integer "
+                               "(TX-SLICE: use a slice s[a..b] or chars(s))")
+        if isinstance(obj, BytesValue):
+            indices = [self._require_index(i) for i in indices]
+            if len(indices) != 1:
+                raise Trap("arity", f"Bytes takes 1 index, got {len(indices)}")
+            return obj.data[self._bounds(indices[0], len(obj.data))]
         indices = [self._require_index(i) for i in indices]
         if isinstance(obj, ArrayValue):
             if len(indices) != 1:
@@ -826,6 +1017,14 @@ class Interpreter:
         raise Trap("type", f"{_typename(obj)} cannot be indexed")
 
     def _set_index(self, obj, indices, value):
+        if isinstance(obj, BytesValue):
+            indices = [self._require_index(i) for i in indices]
+            if len(indices) != 1:
+                raise Trap("arity", f"Bytes takes 1 index, got {len(indices)}")
+            if not _is_int(value) or not 0 <= value <= 255:
+                raise Trap("value", f"Bytes element must be a u8 (0..255), got {value!r}")
+            obj.data[self._bounds(indices[0], len(obj.data))] = value
+            return
         indices = [self._require_index(i) for i in indices]
         if isinstance(obj, ArrayValue):
             if len(indices) != 1:
@@ -878,6 +1077,9 @@ class Interpreter:
         if isinstance(v, TensorValue): return "Tensor"
         if isinstance(v, TupleValue): return "tuple"
         if isinstance(v, RangeValue): return "Range"
+        if isinstance(v, BytesValue): return "Bytes"
+        if isinstance(v, DurationValue): return "Duration"
+        if isinstance(v, ActorRefValue): return "ActorRef"
         if isinstance(v, HandleValue): return "Handle"
         if isinstance(v, ChanValue): return "Chan"
         if _is_bool(v): return "bool"
@@ -1068,6 +1270,9 @@ class Interpreter:
         exactly like `while` bodies do."""
         iterable = yield from self._eval(stmt.iterable, env)
         if isinstance(iterable, RangeValue):
+            if iterable.start is None or iterable.end is None:
+                raise Trap("type", "open-ended range (..b / a..) cannot be "
+                                   "iterated outside a slice")
             cur, end, incl = iterable.start, iterable.end, iterable.inclusive
             while True:
                 if (cur > end) if incl else (cur >= end):
@@ -1161,6 +1366,11 @@ class Interpreter:
         plain fallthrough path; suppresses child outcomes when the host
         already trapped/was cancelled (host outcome seals first)."""
         sched_scope = record.sched_scope
+        # actors.md section 2/6.3: scope exit stops every actor spawned in
+        # the scope BEFORE joining its tasks, so blocked askers/senders wake
+        # with Stopped instead of deadlocking the join.
+        for actor in record.actors:
+            self._actor_stop(actor)
         try:
             if host_exc is None:
                 try:
@@ -1369,6 +1579,11 @@ class Interpreter:
                 raise Trap("type", f"range endpoints must be i64, got "
                                    f"{_typename(start)} and {_typename(end)}")
             return RangeValue(start, end, expr.inclusive)
+        if isinstance(expr, A.BytesLit): return BytesValue(expr.value)
+        if isinstance(expr, A.Borrow):
+            return (yield from self._eval(expr.operand, env))
+        if isinstance(expr, A.PathExpr):
+            return self._eval_path_value(expr.parts)
         if isinstance(expr, A.BoolLit): return expr.value
         if isinstance(expr, A.Var):
             bind = self._lookup(env.scopes, expr.name)
@@ -1387,11 +1602,22 @@ class Interpreter:
             return self._checked(-v)
         if isinstance(expr, A.Binary):
             return (yield from self._eval_binary(expr, env))
+        if isinstance(expr, A.TrailingCall):
+            yield from self._eval_args(expr.args, env)  # args still evaluate L-to-R
+            raise Trap("type", f"{expr.name}(...){{}} trailing-block construct "
+                               "is unsupported in this subset (timers surface)")
         if isinstance(expr, A.Call):
             return (yield from self._eval_call(expr, env))
         if isinstance(expr, A.MethodCall):
             return (yield from self._eval_method(expr, env))
         if isinstance(expr, A.Field):
+            if isinstance(expr.obj, A.Var) \
+                    and self._lookup(env.scopes, expr.obj.name) is None \
+                    and expr.obj.name[:1].isupper() and expr.name[:1].isupper() \
+                    and expr.obj.name not in self.functions:
+                # Qualified enum ctor `Type.Variant` (Timer `AttemptsErr.Io`
+                # spelling): the head names a type, not a bound variable.
+                return self._make_ctor_value(expr.name, [])
             obj = yield from self._eval(expr.obj, env)
             return self._get_field(obj, expr.name)
         if isinstance(expr, A.UnitLit):
@@ -1409,6 +1635,13 @@ class Interpreter:
             return TupleValue(tuple(items))
         if isinstance(expr, A.Index):
             obj = yield from self._eval(expr.obj, env)
+            if len(expr.indices) == 1 and isinstance(expr.indices[0], A.Range):
+                # Slice: open ends stay None (a standalone Range eval traps
+                # them); endpoints evaluate L-to-R.
+                rng = expr.indices[0]
+                start = None if rng.start is None else (yield from self._eval(rng.start, env))
+                end = None if rng.end is None else (yield from self._eval(rng.end, env))
+                return self._get_slice(obj, RangeValue(start, end, rng.inclusive))
             indices = []
             for ix in expr.indices:
                 indices.append((yield from self._eval(ix, env)))
@@ -1485,6 +1718,25 @@ class Interpreter:
         labelled = yield from self._eval_args(expr.args or [], env)
         self._reject_labels(labelled, f".{expr.variant}()")
         return self._make_ctor_value(expr.variant, [v for _l, v in labelled])
+
+    def _eval_path_value(self, parts):
+        """Value (non-call) path: builtin associated consts and declared
+        enum unit variants (`i64::MAX`, `Duration::ZERO`, `E::Unit`)."""
+        if len(parts) == 2:
+            head, last = parts
+            if head == "i64" and last == "MAX": return I64_MAX
+            if head == "i64" and last == "MIN": return I64_MIN
+            if head == "Duration" and last == "ZERO": return DurationValue(0)
+            for enum_decl, var in self.enum_variants.get(last, []):
+                if enum_decl.name == head and var.struct_fields is None:
+                    if var.arity != 0:
+                        raise Trap("arity", f"{head}::{last} takes {var.arity} "
+                                            f"argument(s), got 0")
+                    return EnumValue(head, last, ())
+        raise Trap("type", f"path {'::'.join(parts)} is not a value in this "
+                           "subset (associated fns are callable; only "
+                           "i64::MAX/MIN, Duration::ZERO, and enum unit "
+                           "variants are values)")
 
     def _make_ctor_value(self, variant, args):
         args = tuple(_clone(v) for v in args)
@@ -1730,10 +1982,18 @@ class Interpreter:
         raise Trap("internal", f"unknown operator {op!r}")
 
     def _eval_call(self, expr: A.Call, env: _Env):
+        if isinstance(expr.callee, A.PathExpr):
+            return (yield from self._eval_path_call(expr, env))
         # Callee identity resolved first, then args strictly left-to-right,
         # then arity checked -- so arg side effects precede an arity trap.
         name = expr.callee.name if isinstance(expr.callee, A.Var) else None
         is_builtin = name is not None and self._is_builtin_name(name, env)
+        if is_builtin and name == "spawn_actor":
+            # The handler argument is a function item, never evaluated.
+            return (yield from self._eval_spawn_actor(expr.args, env))
+        if is_builtin and name in ("par_map", "par_reduce"):
+            # The element/combine argument is a function item, never evaluated.
+            return (yield from self._eval_par(name, expr.args, env))
         if name is not None and name not in self.functions and not is_builtin:
             yield from self._eval(expr.callee, env)  # raises unbound / yields non-callable value
             raise Trap("type", f"{name!r} is not a function")
@@ -1775,6 +2035,26 @@ class Interpreter:
             if len(args) != 1:
                 raise Trap("arity", f"to_string takes 1 argument, got {len(args)}")
             return (yield from self._display_of(args[0], env))
+        if name == "from_utf8":
+            self._reject_labels(labelled_args, "from_utf8()")
+            if len(args) != 1:
+                raise Trap("arity", f"from_utf8 takes 1 argument, got {len(args)}")
+            if not isinstance(args[0], BytesValue):
+                raise Trap("type", f"from_utf8 needs Bytes, got {_typename(args[0])}")
+            try:
+                return EnumValue("Result", "Ok", (bytes(args[0].data).decode("utf-8"),))
+            except UnicodeDecodeError:
+                return EnumValue("Result", "Err", (EnumValue(None, "Utf8Error", ()),))
+        if name == "bytes_of":
+            self._reject_labels(labelled_args, "bytes_of()")
+            if len(args) != 1:
+                raise Trap("arity", f"bytes_of takes 1 argument, got {len(args)}")
+            if type(args[0]) is not str:
+                raise Trap("type", f"bytes_of needs Str/String, got {_typename(args[0])}")
+            try:
+                return BytesValue(args[0].encode("utf-8"))
+            except UnicodeEncodeError:
+                raise Trap("invalid-utf8", "Str contains lone surrogates") from None
         if name in ("reshape", "reshape_checked"):
             self._reject_labels(labelled_args, f"{name}()")
             if len(args) != 1:
@@ -1786,9 +2066,24 @@ class Interpreter:
                 raise Trap("arity", f"print takes 1 argument, got {len(args)}")
             self.world.print((yield from self._display_of(args[0], env)))
             return None
+        if name == "post":
+            if len(args) != 2:
+                raise Trap("arity", f"post takes 2 arguments, got {len(args)}")
+            return self._actor_post(args[0], args[1])
+        if name == "ask":
+            if len(args) != 2:
+                raise Trap("arity", f"ask takes 2 arguments, got {len(args)}")
+            return (yield from self._actor_ask_gen(args[0], args[1], env))
+        if name == "stop":
+            if len(args) != 1:
+                raise Trap("arity", f"stop takes 1 argument, got {len(args)}")
+            self._actor_stop_op(args[0])
+            return None
         if name == "send":
             if len(args) != 2:
                 raise Trap("arity", f"send takes 2 arguments, got {len(args)}")
+            if isinstance(args[0], ActorRefValue):
+                return (yield from self._actor_send_gen(args[0], args[1], env))
             chan = self._require_chan(args[0], "send")
             yield from env.ctx.send(chan, args[1])  # checkpoint
             return None
@@ -1807,6 +2102,475 @@ class Interpreter:
                 raise Trap("arity", f"join takes 1 argument, got {len(args)}")
             return (yield from self._join_handle(self._require_handle(args[0], "join"), env))
         raise Trap("internal", f"unknown builtin {name!r}")
+
+    # -- actors (spec/actors.md) --
+    @staticmethod
+    def _result_ok(v):
+        return EnumValue("Result", "Ok", (_clone(v),))
+
+    @staticmethod
+    def _result_err(enum_name, variant, payload=()):
+        inner = EnumValue(enum_name, variant,
+                          tuple(_clone(x) for x in payload))
+        return EnumValue("Result", "Err", (inner,))
+
+    @staticmethod
+    def _deliver_now(sched, chan, value):
+        """Synchronous chan delivery without yielding the caller (the
+        simulator's send_now harness-pre-fill precedent, via its own
+        waiter-pop/wake helpers): hand off to a blocked receiver, else
+        buffer.  Successful actor enqueues linearize at this point in the
+        caller's segment; the woken task runs at its next checkpoint."""
+        recv = sched._pop_valid_recv_waiter(chan)
+        if recv is not None:
+            rtask, _bid = recv
+            rtask.received_value = value
+            sched._wake(rtask, "event")
+            sched._wake_select_waiters(chan)
+            return
+        chan._buffer.append(value)
+        sched._wake_select_waiters(chan)
+
+    @staticmethod
+    def _actor_require_ref(v, what):
+        if not isinstance(v, ActorRefValue):
+            raise Trap("type", f"{what} needs an ActorRef, got {_typename(v)}")
+        return v
+
+    def _actor_enqueue(self, actor, envelope):
+        actor.mailbox.append(envelope)
+        self._deliver_now(actor.sched, actor.token_chan, True)
+
+    @staticmethod
+    def _actor_slot_free(actor):
+        return (actor.status == "alive" and not actor.space_waiters
+                and len(actor.mailbox) < actor.capacity)
+
+    def _actor_post(self, ref, msg):
+        actor = self._actor_require_ref(ref, "post")
+        if actor.status != "alive":
+            return self._result_err("PostError", "Stopped")
+        if not self._actor_slot_free(actor):
+            return self._result_err("PostError", "MailboxFull")
+        self._actor_enqueue(actor, _ActorEnvelope(_clone(msg), None))
+        return self._result_ok(None)
+
+    def _actor_send_gen(self, ref, msg, env: _Env):
+        actor = self._actor_require_ref(ref, "send")
+        if actor.status != "alive":
+            return self._result_err("SendError", "Stopped")
+        if self._actor_slot_free(actor):
+            self._actor_enqueue(actor, _ActorEnvelope(_clone(msg), None))
+            return self._result_ok(None)
+        waiter = _ActorWaiter("send", _clone(msg), None, _SchedChan(1))
+        actor.space_waiters.append(waiter)
+        try:
+            yield from env.ctx.recv(waiter.signal_chan)
+        except (_Cancelled, _DeadlineExceeded):
+            if waiter in actor.space_waiters:
+                actor.space_waiters.remove(waiter)
+            raise
+        if waiter.outcome is not None and waiter.outcome[0] == "enqueued":
+            return self._result_ok(None)
+        if waiter.outcome is not None and waiter.outcome[0] == "trap":
+            raise waiter.outcome[1]
+        return self._result_err("SendError", "Stopped")
+
+    def _actor_ask_gen(self, ref, msg, env: _Env):
+        actor = self._actor_require_ref(ref, "ask")
+        if actor.status != "alive":
+            return self._result_err("AskError", "Stopped")
+        reply_chan = _SchedChan(1)
+        if self._actor_slot_free(actor):
+            self._actor_enqueue(actor, _ActorEnvelope(_clone(msg), reply_chan))
+        else:
+            waiter = _ActorWaiter("ask", _clone(msg), reply_chan, _SchedChan(1))
+            actor.space_waiters.append(waiter)
+            try:
+                yield from env.ctx.recv(waiter.signal_chan)
+            except (_Cancelled, _DeadlineExceeded):
+                if waiter in actor.space_waiters:
+                    actor.space_waiters.remove(waiter)
+                raise
+            outcome = waiter.outcome
+            if outcome is None or outcome[0] == "stopped":
+                return self._result_err("AskError", "Stopped")
+            if outcome[0] == "failed":
+                return self._result_err("AskError", "Failed", (outcome[1],))
+            if outcome[0] == "trap":
+                raise outcome[1]
+            # "enqueued": message transferred by the actor; wait for reply
+        kind, val = (yield from env.ctx.recv(reply_chan))
+        if kind == "ok":
+            return self._result_ok(val)
+        if kind == "failed":
+            return self._result_err("AskError", "Failed", (val,))
+        if kind == "trap":
+            raise val
+        if kind == "noreply":
+            return self._result_err("AskError", "NoReply")
+        return self._result_err("AskError", "Stopped")
+
+    def _actor_stop_op(self, ref):
+        self._actor_stop(self._actor_require_ref(ref, "stop"))
+
+    def _actor_stop(self, actor: ActorRefValue):
+        """Explicit stop / scope-exit stop (idempotent): queued messages
+        are dropped (their askers get Stopped), space-waiters wake Stopped,
+        the in-flight handler (if any) completes and still replies."""
+        if actor.status != "alive":
+            return
+        actor.status = "stopped"
+        for item in list(actor.mailbox):
+            if item.reply_chan is not None:
+                self._deliver_now(actor.sched, item.reply_chan, ("stopped", None))
+        actor.mailbox.clear()
+        for w in list(actor.space_waiters):
+            w.outcome = ("stopped", None)
+            self._deliver_now(actor.sched, w.signal_chan, True)
+        actor.space_waiters.clear()
+        self._deliver_now(actor.sched, actor.token_chan, True)
+
+    def _actor_fill_slot(self, actor: ActorRefValue):
+        """Slot freed by a dequeue: transfer the oldest space-waiter's
+        message into the mailbox atomically (FIFO backpressure)."""
+        while actor.space_waiters and len(actor.mailbox) < actor.capacity \
+                and actor.status == "alive":
+            w = actor.space_waiters.popleft()
+            actor.mailbox.append(_ActorEnvelope(w.msg, w.reply_chan))
+            w.outcome = ("enqueued", None)
+            self._deliver_now(actor.sched, w.signal_chan, True)
+            self._deliver_now(actor.sched, actor.token_chan, True)
+
+    def _actor_fail(self, actor: ActorRefValue, inflight, err):
+        """Handler Err(e): terminal.  Standing askers (in-flight + queued +
+        space-waiting asks) get Failed(e); space-waiting sends get Stopped;
+        later operations get Stopped (status check)."""
+        actor.status = "failed"
+        actor.fail_err = _clone(err)
+        if inflight is not None and inflight.reply_chan is not None:
+            self._deliver_now(actor.sched, inflight.reply_chan,
+                              ("failed", _clone(err)))
+        for item in list(actor.mailbox):
+            if item.reply_chan is not None:
+                self._deliver_now(actor.sched, item.reply_chan,
+                                  ("failed", _clone(err)))
+        actor.mailbox.clear()
+        for w in list(actor.space_waiters):
+            w.outcome = ("failed", _clone(err)) if w.kind == "ask" \
+                else ("stopped", None)
+            self._deliver_now(actor.sched, w.signal_chan, True)
+        actor.space_waiters.clear()
+
+    def _actor_terminal_trap(self, actor: ActorRefValue, inflight, trap):
+        actor.status = "trapped"
+        actor.trap = trap
+        if inflight is not None and inflight.reply_chan is not None:
+            self._deliver_now(actor.sched, inflight.reply_chan, ("trap", trap))
+        for item in list(actor.mailbox):
+            if item.reply_chan is not None:
+                self._deliver_now(actor.sched, item.reply_chan, ("trap", trap))
+        actor.mailbox.clear()
+        for w in list(actor.space_waiters):
+            w.outcome = ("trap", trap)
+            self._deliver_now(actor.sched, w.signal_chan, True)
+        actor.space_waiters.clear()
+
+    def _actor_loop(self, actor: ActorRefValue, env: _Env):
+        interp = self
+        try:
+            while True:
+                if actor.status != "alive":
+                    return None
+                yield from env.ctx.recv(actor.token_chan)  # checkpoint
+                if actor.status != "alive":
+                    return None
+                if not actor.mailbox:
+                    continue  # stale token (stop drained between wake/run)
+                item = actor.mailbox.popleft()  # in-flight: no longer pending
+                self._actor_fill_slot(actor)
+                try:
+                    result = (yield from interp._call_function_gen(
+                        actor.handler_name, [actor.state, item.msg], env))
+                    view = _enum_view(result)
+                    if view is not None and view[0] == "Err" \
+                            and view[2] is None and len(view[1]) == 1:
+                        self._actor_fail(actor, item, view[1][0])
+                        return None
+                    if view is None or view[0] != "Ok" or view[2] is not None \
+                            or len(view[1]) != 1:
+                        raise Trap("type", f"actor handler {actor.handler_name!r} "
+                                           "must return Result<(S, Option<R>), E>, "
+                                           f"got {_typename(result)}")
+                    payload = view[1][0]
+                    if not isinstance(payload, TupleValue) or len(payload.items) != 2:
+                        raise Trap("type", f"actor handler {actor.handler_name!r} "
+                                           "Ok payload must be a (state, reply) tuple")
+                    new_state, reply_opt = payload.items
+                    if item.reply_chan is not None:
+                        rv = _enum_view(reply_opt)
+                        if rv is not None and rv[0] == "Some" and len(rv[1]) == 1:
+                            outcome = ("ok", _clone(rv[1][0]))
+                        elif rv is not None and rv[0] == "None" and len(rv[1]) == 0:
+                            outcome = ("noreply", None)
+                        else:
+                            raise Trap("type", f"actor handler {actor.handler_name!r} "
+                                               "reply must be Option, got "
+                                               f"{_typename(reply_opt)}")
+                    else:
+                        outcome = None
+                except (_Cancelled, _DeadlineExceeded):
+                    raise  # handled by the loop's outer clause
+                except Trap as t:
+                    # actors.md section 5: traps exit 101, never .Failed.
+                    self._actor_terminal_trap(actor, item, t)
+                    raise
+                except Exception as e:  # noqa: BLE001 -- internal bug: never strand askers
+                    t = Trap("internal",
+                             f"actor handler failed unexpectedly: {e!r}")
+                    self._actor_terminal_trap(actor, item, t)
+                    raise t
+                actor.state = new_state
+                if outcome is not None:
+                    # Delivered even if stop() ran during the handler (6.1).
+                    self._deliver_now(actor.sched, item.reply_chan, outcome)
+        except (_Cancelled, _DeadlineExceeded):
+            self._actor_stop(actor)
+            raise
+
+    def _eval_spawn_actor(self, raw_args, env: _Env):
+        vals: dict = {}
+        handler_name = None
+        filled: set = set()
+
+        def _handler_of(node):
+            return node.name if isinstance(node, A.Var) else None
+
+        for raw in raw_args:
+            if isinstance(raw, A.Labelled):
+                if raw.label in ("capacity", "init") and raw.label not in filled:
+                    filled.add(raw.label)
+                    vals[raw.label] = (yield from self._eval(raw.expr, env))
+                elif raw.label == "handler" and "handler" not in filled:
+                    filled.add("handler")
+                    handler_name = _handler_of(raw.expr)
+                    if handler_name is None:
+                        yield from self._eval(raw.expr, env)
+                        raise Trap("type", "spawn_actor handler must be a "
+                                           "function item")
+                else:
+                    yield from self._eval(raw.expr, env)
+                    raise Trap("type", f"spawn_actor() unknown or duplicate "
+                                       f"label {raw.label!r}")
+                continue
+            slot = next((s for s in ("capacity", "init", "handler")
+                         if s not in filled), None)
+            if slot is None:
+                yield from self._eval(raw, env)
+                raise Trap("arity", "spawn_actor takes capacity, init, and handler")
+            filled.add(slot)
+            if slot == "handler":
+                handler_name = _handler_of(raw)
+                if handler_name is None:
+                    yield from self._eval(raw, env)
+                    raise Trap("type", "spawn_actor handler must be a function item")
+            else:
+                vals[slot] = (yield from self._eval(raw, env))
+        if "capacity" not in vals or "init" not in vals or handler_name is None:
+            raise Trap("arity", "spawn_actor(capacity: N, init: S, handler) "
+                                "needs all three arguments")
+        if handler_name not in self.functions:
+            raise Trap("unbound", f"unknown handler fn {handler_name!r}")
+        if not env.scope_stack:
+            raise Trap("actor-outside-scope",
+                       "spawn_actor must be called inside scope{}")
+        record = env.scope_stack[-1]
+        if record.finished or record.sched_scope.finished:
+            raise Trap("scope-exited", "spawn_actor into a finished scope")
+        cap = vals["capacity"]
+        if not _is_int(cap):
+            raise Trap("type", f"actor capacity must be i64, got {_typename(cap)}")
+        if cap < 1:
+            raise Trap("capacity", f"actor capacity must be > 0, got {cap}")
+        actor = ActorRefValue(cap, handler_name, _clone(vals["init"]),
+                              env.ctx.scheduler)
+        interp = self
+
+        def _task(ctx, _a=actor):
+            aenv = _Env(ctx=ctx)
+            return (yield from interp._actor_loop(_a, aenv))
+
+        sched_handle = record.sched_scope.spawn(
+            _task, name=f"actor{len(record.actors)}")
+        hv = HandleValue(sched_handle, record)
+        actor.handle = hv
+        record.handles.append(hv)
+        record.actors.append(actor)
+        return EnumValue("Result", "Ok", (actor,))
+
+    # -- path calls (`Type::assoc(..)`) + builtin Duration --
+    def _duration_ctor(self, name, labelled_args):
+        self._reject_labels(labelled_args, f"Duration::{name}()")
+        args = [v for _l, v in labelled_args]
+        if len(args) != 1:
+            raise Trap("arity", f"Duration::{name} takes 1 argument, got {len(args)}")
+        v = args[0]
+        if not _is_int(v):
+            raise Trap("type", f"Duration::{name} argument must be i64, "
+                               f"got {_typename(v)}")
+
+        def _err_overflow():
+            return EnumValue("Result", "Err",
+                             (EnumValue("TimeError", "Overflow", ()),))
+
+        if name == "millis_const":
+            if v < 0:
+                raise Trap("value", f"Duration::millis_const must be >= 0, got {v}")
+            nanos = v * 1_000_000
+            if nanos > I64_MAX:
+                raise Trap("overflow", f"Duration::millis_const({v}) overflows")
+            return DurationValue(nanos)
+        if name == "from_millis":
+            if v < 0 or v * 1_000_000 > I64_MAX:
+                return _err_overflow()
+            return EnumValue("Result", "Ok", (DurationValue(v * 1_000_000),))
+        # from_nanos
+        if v < 0:
+            return _err_overflow()
+        return EnumValue("Result", "Ok", (DurationValue(v),))
+
+    def _eval_path_call(self, expr: A.Call, env: _Env):
+        parts = expr.callee.parts
+        if len(parts) == 2 and parts[0] == "Duration" \
+                and parts[1] in ("millis_const", "from_millis", "from_nanos"):
+            labelled = yield from self._eval_args(expr.args, env)
+            return self._duration_ctor(parts[1], labelled)
+        if len(parts) == 2:
+            head, last = parts
+            decl = self.methods.get((head, last))
+            if decl is not None and not decl.has_receiver:
+                labelled = yield from self._eval_args(expr.args, env)
+                self._reject_labels(labelled, f"{head}::{last}()")
+                args = [v for _l, v in labelled]
+                if len(args) != len(decl.params):
+                    raise Trap("arity", f"{head}::{last} takes "
+                                        f"{len(decl.params)} argument(s), got {len(args)}")
+                return (yield from self._call_method_gen(decl, None, args, env))
+            if last[:1].isupper():
+                # Qualified enum ctor `Backoff::Fixed(d)` (declared or
+                # leniently inferred, like dotted ctors).
+                labelled = yield from self._eval_args(expr.args, env)
+                self._reject_labels(labelled, f"{head}::{last}()")
+                args = [v for _l, v in labelled]
+                named = [(e, v) for e, v in self.enum_variants.get(last, [])
+                         if e.name == head]
+                if named:
+                    _e, first = named[0]
+                    if first.struct_fields is not None or first.arity != len(args):
+                        raise Trap("arity",
+                                   f"{head}::{last} takes "
+                                   f"{first.arity if first.struct_fields is None else 'struct field'} "
+                                   f"argument(s), got {len(args)}")
+                    return EnumValue(head, last,
+                                     tuple(_clone(a) for a in args))
+                if head in self.enums or head in self.structs or head in self.traits:
+                    raise Trap("type", f"{head} has no variant .{last}")
+                return EnumValue(head, last, tuple(_clone(a) for a in args))
+        if len(parts) > 2 and parts[-1] in self.functions \
+                and self._lookup(env.scopes, parts[-1]) is None:
+            labelled = yield from self._eval_args(expr.args, env)
+            self._reject_labels(labelled, f"{'::'.join(parts)}()")
+            args = [v for _l, v in labelled]
+            decl = self.functions[parts[-1]]
+            if len(args) != len(decl.params):
+                raise Trap("arity", f"{parts[-1]} takes {len(decl.params)} "
+                                    f"argument(s), got {len(args)}")
+            return (yield from self._call_function_gen(parts[-1], args, env))
+        yield from self._eval_args(expr.args, env)  # side effects first
+        raise Trap("type", f"path call {'::'.join(parts)}(...) is not "
+                           "supported in this subset (builtin Duration "
+                           "ctors, impl associated fns, and qualified enum "
+                           "ctors only)")
+
+    # -- par_map / par_reduce (sequential, canonical results) --
+    def _eval_par(self, name, raw_args, env: _Env):
+        vals: dict = {}
+        fn_name = None
+        for raw in raw_args:
+            if isinstance(raw, A.Labelled):
+                allowed = ("on", "budget") + (("init",) if name == "par_reduce" else ())
+                if raw.label in allowed and raw.label not in vals:
+                    vals[raw.label] = (yield from self._eval(raw.expr, env))
+                else:
+                    yield from self._eval(raw.expr, env)
+                    raise Trap("type", f"{name}() unknown or duplicate label "
+                                       f"{raw.label!r}")
+                continue
+            if fn_name is not None:
+                yield from self._eval(raw, env)
+                raise Trap("arity", f"{name} takes one element/combine fn")
+            if isinstance(raw, A.Var):
+                fn_name = raw.name
+            else:
+                yield from self._eval(raw, env)
+                raise Trap("type", f"{name}() element fn must be a function item")
+        if "on" not in vals:
+            raise Trap("arity", f"{name}(on: xs, ...) needs an on: argument")
+        if name == "par_reduce" and "init" not in vals:
+            raise Trap("arity", "par_reduce(on: xs, init: z, ...) needs init:")
+        if fn_name is None:
+            raise Trap("arity", f"{name} needs an element/combine fn item")
+        if "budget" in vals:
+            b = vals["budget"]
+            if not _is_int(b) or b < 1:
+                raise Trap("value", f"{name} budget must be >= 1, got {b!r}")
+        if fn_name not in self.functions:
+            raise Trap("unbound", f"unknown fn {fn_name!r}")
+        items = _seq_items(vals["on"])
+        if items is None:
+            raise Trap("type", f"{name} on: needs a sequence, "
+                               f"got {_typename(vals['on'])}")
+        items = list(items)
+
+        def _decode(result):
+            view = _enum_view(result)
+            if view is not None and view[2] is None and len(view[1]) == 1:
+                if view[0] == "Ok":
+                    return ("ok", view[1][0])
+                if view[0] == "Err":
+                    return ("err", view[1][0])
+            raise Trap("type", f"{fn_name} must return Result, got "
+                               f"{_typename(result)}")
+
+        if name == "par_map":
+            out = []
+            for item in items:
+                kind, val = _decode(
+                    (yield from self._call_function_gen(fn_name, [item], env)))
+                if kind == "err":
+                    return EnumValue("Result", "Err", (_clone(val),))
+                out.append(_clone(val))
+            return EnumValue("Result", "Ok", (ArrayValue(out),))
+        leaves = [vals["init"]] + items
+
+        def _tree(lo, hi):
+            if hi - lo == 1:
+                return ("ok", leaves[lo])
+                yield  # pragma: no cover - generator marker
+            mid = lo + (hi - lo) // 2
+            lk, lv = (yield from _tree(lo, mid))
+            if lk == "err":
+                return ("err", lv)
+            rk, rv = (yield from _tree(mid, hi))
+            if rk == "err":
+                return ("err", rv)
+            return _decode((yield from self._call_function_gen(
+                fn_name, [lv, rv], env)))
+
+        kind, val = (yield from _tree(0, len(leaves)))
+        if kind == "err":
+            return EnumValue("Result", "Err", (_clone(val),))
+        return EnumValue("Result", "Ok", (_clone(val),))
 
     def _make_chan(self, labelled_args) -> ChanValue:
         """chan<T>(capacity: N): exactly one positive capacity, labelled or
@@ -1851,6 +2615,8 @@ class Interpreter:
                 return len(v.encode("utf-8"))
             except UnicodeEncodeError:
                 raise Trap("invalid-utf8", "Str holds lone surrogates") from None
+        if isinstance(v, BytesValue):
+            return len(v.data)
         if isinstance(v, (ArrayValue, TensorValue, TupleValue, VecValue)):
             return len(v)
         m = _collections_module()
@@ -1993,6 +2759,15 @@ class Interpreter:
         return ((yield from self._eval(expr, env)), None)
 
     def _eval_method(self, expr: A.MethodCall, env: _Env):
+        if isinstance(expr.obj, A.Var) \
+                and self._lookup(env.scopes, expr.obj.name) is None \
+                and expr.obj.name[:1].isupper() and expr.name[:1].isupper() \
+                and expr.obj.name not in self.functions:
+            # Qualified enum ctor call `Type.Variant(args)`.
+            labelled_args = yield from self._eval_args(expr.args, env)
+            self._reject_labels(labelled_args, f"{expr.obj.name}::{expr.name}()")
+            return self._make_ctor_value(expr.name,
+                                         [v for _l, v in labelled_args])
         obj, _setter = yield from self._eval_place(expr.obj, env)  # receiver...
         labelled_args = yield from self._eval_args(expr.args, env)  # ...then args L-to-R
         self._reject_labels(labelled_args, f".{expr.name}()")
@@ -2035,6 +2810,40 @@ class Interpreter:
         if isinstance(obj, ChanValue) and expr.name == "recv":
             if args: raise Trap("arity", f"recv takes 0 arguments, got {len(args)}")
             return (yield from env.ctx.recv(obj.chan))  # checkpoint
+        if isinstance(obj, DurationValue) \
+                and expr.name in ("as_millis", "as_nanos", "as_secs", "is_zero"):
+            if args: raise Trap("arity", f"{expr.name} takes 0 arguments, got {len(args)}")
+            if expr.name == "as_millis": return obj.nanos // 1_000_000
+            if expr.name == "as_nanos": return obj.nanos
+            if expr.name == "as_secs": return obj.nanos // 1_000_000_000
+            return obj.nanos == 0
+        if isinstance(obj, BytesValue):
+            if expr.name == "push":
+                if len(args) != 1: raise Trap("arity", f"Bytes.push takes 1 argument, got {len(args)}")
+                if not _is_int(args[0]) or not 0 <= args[0] <= 255:
+                    raise Trap("value", f"Bytes.push needs a u8 (0..255), got {args[0]!r}")
+                self._require_mutable_place(expr.obj, env)
+                if _setter is None:
+                    raise Trap("immutable", "Bytes.push needs a mutable Bytes place")
+                obj.data.append(args[0])
+                return None
+            if expr.name == "to_owned":
+                if args: raise Trap("arity", f"to_owned takes 0 arguments, got {len(args)}")
+                return BytesValue(bytearray(obj.data))
+        if isinstance(obj, ActorRefValue):
+            if expr.name == "post":
+                if len(args) != 1: raise Trap("arity", f"post takes 1 argument, got {len(args)}")
+                return self._actor_post(obj, args[0])
+            if expr.name == "send":
+                if len(args) != 1: raise Trap("arity", f"send takes 1 argument, got {len(args)}")
+                return (yield from self._actor_send_gen(obj, args[0], env))
+            if expr.name == "ask":
+                if len(args) != 1: raise Trap("arity", f"ask takes 1 argument, got {len(args)}")
+                return (yield from self._actor_ask_gen(obj, args[0], env))
+            if expr.name == "stop":
+                if args: raise Trap("arity", f"stop takes 0 arguments, got {len(args)}")
+                self._actor_stop_op(obj)
+                return None
         if isinstance(obj, VecValue):
             if expr.name == "push":
                 if len(args) != 1: raise Trap("arity", f"push takes 1 argument, got {len(args)}")

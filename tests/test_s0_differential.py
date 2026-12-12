@@ -410,6 +410,17 @@ class TestS0Differential(unittest.TestCase):
         "for_defer_widths.nova": (b"10\n200\n55\n2\n1\n3\n999\n", 0),
     }
 
+    # Examples where s0seed and the oracle genuinely diverge (both pinned
+    # below, so convergence in either engine fails here and prompts
+    # reclassification to the plain differential branch): strings.nova
+    # indexes a Str by int -- s0seed yields the byte (105) and slices
+    # fine, while the oracle traps it ill-typed per TX-SLICE (101 after
+    # the 4-line prefix).  Previously masked by the oracle's slice
+    # ParseError falling back to the pin above.
+    EXAMPLE_DIVERGENCE = {
+        "strings.nova": (b"hi\nhiab\n2\ntrue\n", 101),  # oracle (stdout, exit)
+    }
+
     def test_examples_present_and_match_oracle(self):
         examples = sorted(S0_EXAMPLES.glob("*.nova"))
         self.assertTrue(examples, f"no examples under {S0_EXAMPLES}")
@@ -433,10 +444,15 @@ class TestS0Differential(unittest.TestCase):
                 self.assert_strict_elf(data, label)
                 run = self.run_elf(data)
                 got = (run.stdout, run.returncode)
-                try:
-                    want = oracle_expected(source)
-                except ParseError:
+                divergent = self.EXAMPLE_DIVERGENCE.get(path.name)
+                if divergent is not None:
+                    self.assertEqual(oracle_expected(source), divergent, label)
                     want = pin
+                else:
+                    try:
+                        want = oracle_expected(source)
+                    except ParseError:
+                        want = pin
                 self.assertEqual(got, want, label)
 
     def test_fib_variants_match_oracle(self):

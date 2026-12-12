@@ -15,11 +15,26 @@ class InterpStr:
     # segments alternating with hole expressions, evaluated L-to-R.
     parts: list = field(default_factory=list)
 @dataclass
+class BytesLit:
+    value: bytes = b""  # `b"hi"` byte-string literal (TX-OWN)
+@dataclass
 class Range:
-    # `a..b` / `a..=b` (open ends are None; only closed ranges evaluate).
+    # `a..b` / `a..=b` (open ends are None; only closed ranges evaluate
+    # as values -- open ends are slice-index positions, see parser).
     start: object = None
     end: object = None
     inclusive: bool = False
+@dataclass
+class PathExpr:
+    # `a::b[::c]` path expression (associated fn call / const / qualified
+    # ctor). `parts` are the identifier segments in source order.
+    parts: list = field(default_factory=list)
+@dataclass
+class Borrow:
+    # `&place` / `&mut place` borrow expression (no checker: evaluates to
+    # the operand value; an ActorRef borrow keeps the shared ref identity).
+    operand: object = None
+    mutable: bool = False
 @dataclass
 class BoolLit:
     value: bool
@@ -74,6 +89,15 @@ class Call:
 class Labelled:
     label: str
     expr: object
+@dataclass
+class TrailingCall:
+    # `timeout(d) { body }` / `retry(budget: b) { body }` / `every(...) { }`
+    # trailing-block construct calls (timers.md surface).  Parsed so the
+    # fixtures parse; evaluation traps (constructs unsupported, see README).
+    name: str = ""
+    args: list = field(default_factory=list)
+    body: object = None  # Block
+    type_args: list = field(default_factory=list)
 @dataclass
 class MethodCall:
     obj: object

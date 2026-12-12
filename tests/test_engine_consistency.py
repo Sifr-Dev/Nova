@@ -170,12 +170,37 @@ LEGAL_SUPPORTED: frozenset[str] = frozenset({
 # Checker rejects, oracle parses (checker-subset gaps), grouped by the
 # actual diagnostic/parse error that blocks the checker (probed; where
 # removing the cited construct makes check_source return [], it is the
-# sole blocker). Empty today: the former pins landed -- char literals
-# (checker lexer CHAR token, `char` patterns, `String` alias) and
-# `Result<Unit, E>` fall-off-end (implicit `Ok(())`, incl. bare
-# `return;`/`return ();`) moved the par-* and text_interpolation_display
-# fixtures to LEGAL_SUPPORTED.
-LEGAL_KNOWN_MISMATCHES: dict[str, str] = {}
+# sole blocker). Re-probed after the oracle grew actor ops (spawn_actor/
+# post/send/ask/stop + `&ref`), `::` path expressions, trailing-block
+# timeout/retry calls, slices `x[a..b]`, and Bytes literals: the fixtures
+# below now parse in the oracle but the checker still rejects them
+# (actor stdlib names UNKNOWN_NAME, slice SV205 parse, path/trailing
+# surface parse errors) -- both-accept (LEGAL_SUPPORTED) still fails on
+# the checker side, so they pin here, not in LEGAL_SUPPORTED.
+LEGAL_KNOWN_MISMATCHES: dict[str, str] = {
+    # actor stdlib ops + `&ref` borrow (checker: UNKNOWN_NAME spawn_actor/...)
+    "actors-ask-failure-pending": "checker-actor-stdlib-unknown",
+    "actors-ask-no-reply": "checker-actor-stdlib-unknown",
+    "actors-handler-uses-par-map": "checker-actor-stdlib-unknown",
+    "actors-mailbox-full-post": "checker-actor-stdlib-unknown",
+    "actors-post-send-ask-order": "checker-actor-stdlib-unknown",
+    "actors-send-blocks-backpressure": "checker-actor-stdlib-unknown",
+    "actors-stop-semantics": "checker-actor-stdlib-unknown",
+    # slices `x[a..b]` + Bytes/from_utf8 (checker: SV205 expected ']', got '..')
+    "text_bytes": "checker-slice-parse-sv205",
+    "text_len_slice": "checker-slice-parse-sv205",
+    "text_owned_borrowed": "checker-slice-parse-sv205",
+    "text_slice_mid_scalar_panics": "checker-slice-parse-sv205",
+    # `::` path calls / trailing-block timeout-retry (checker parse/UNKNOWN)
+    "TIMER-legal-01-min-inheritance": "checker-path-and-trailing-block",
+    "TIMER-legal-02-scoped-timer-generation": "checker-path-and-trailing-block",
+    "TIMER-legal-03-timeout-retry-budget": "checker-path-and-trailing-block",
+    "TIMER-legal-06-watchdog-single-owner": "checker-path-and-trailing-block",
+    "TIMER-legal-08-watchdog-stale-feed": "checker-path-and-trailing-block",
+    # impl associated calls `Ns::m(..)` (checker: UNKNOWN_NAME)
+    "linear_token_commit": "checker-qualified-call",
+    "opaque_brand": "checker-qualified-call",
+}
 
 # Both engines reject (checker also rejects, so this is not a
 # checker-vs-oracle *mismatch*, but the fixture is legal and outside the
@@ -188,25 +213,15 @@ LEGAL_ORACLE_GAPS: dict[str, str] = {
     # plain `as` cast at `sealed.len() as i64` (8:26): oracle "expected
     # expression, got 'as'", checker SV201 at the same site
     "ALLOC-legal-04-sealed-publish": "oracle-cast-as",
-    # path expressions `Ns::f(..)` / timer surface syntax
-    "TIMER-legal-01-min-inheritance": "oracle-path-::",
-    "TIMER-legal-03-timeout-retry-budget": "oracle-path-::",
-    "TIMER-legal-04-periodic-skip-and-coalesce": "oracle-path-::",
-    "TIMER-legal-05-periodic-catchup-and-fail": "oracle-path-::",
-    "TIMER-legal-06-watchdog-single-owner": "oracle-path-::",
-    "TIMER-legal-08-watchdog-stale-feed": "oracle-path-::",
-    # `Timer::after(..)` path syntax (its `for i in 0..2` now parses)
-    "TIMER-legal-02-scoped-timer-generation": "oracle-path-::",
+    # `every(...) { |tick| ... }` trailing closures (the `::` paths and
+    # trailing-block surface now parse; 01/02/03/06/08 moved to
+    # LEGAL_KNOWN_MISMATCHES -- checker still rejects, oracle parses)
+    "TIMER-legal-04-periodic-skip-and-coalesce": "oracle-closure-pipe",
+    "TIMER-legal-05-periodic-catchup-and-fail": "oracle-closure-pipe",
     # `wcet[...]` tier attribute on fn declarations
     "TIMER-legal-07-wcet-tiers": "oracle-wcet-attribute",
-    # actor ops (`&actor` borrow form, ask/post/stop surface)
-    "actors-ask-failure-pending": "oracle-actor-ops-and-borrow-ref",
-    "actors-ask-no-reply": "oracle-actor-ops-and-borrow-ref",
-    "actors-handler-uses-par-map": "oracle-actor-ops-and-borrow-ref",
-    "actors-mailbox-full-post": "oracle-actor-ops-and-borrow-ref",
-    "actors-post-send-ask-order": "oracle-actor-ops-and-borrow-ref",
-    "actors-send-blocks-backpressure": "oracle-actor-ops-and-borrow-ref",
-    "actors-stop-semantics": "oracle-actor-ops-and-borrow-ref",
+    # actor ops, slices, and `::` paths now parse in the oracle (moved to
+    # LEGAL_KNOWN_MISMATCHES on re-probe: checker rejects, oracle parses)
     # comptime fn / `type` decl / `trait` decl (oracle program = fn/struct/enum)
     "dynamic_comptime_reflect": "oracle-comptime-type-trait-decl",
     "dynamic_typeid": "oracle-comptime-type-trait-decl",
@@ -219,17 +234,13 @@ LEGAL_ORACLE_GAPS: dict[str, str] = {
     # square-bracket generic parameter lists on fn declarations
     # (indexed_generic_shape now both-accepts -- see LEGAL_SUPPORTED)
     "indexed_successor": "oracle-square-generic-fn-params",
-    # `impl` declarations (checker also rejects the `Ns::m(..)` calls)
-    "linear_token_commit": "oracle-impl-decl-and-qualified-call",
-    "opaque_brand": "oracle-impl-decl-and-qualified-call",
+    # `impl` associated calls `Ns::m(..)` now parse in the oracle (moved
+    # to LEGAL_KNOWN_MISMATCHES: checker rejects, oracle parses)
     # closures `|x| ...`
     "par-nested-helping-progress": "oracle-closure-pipe",
     "par-trailing-closure-form": "oracle-closure-pipe",
-    # slices `x[a..b]`
-    "text_bytes": "oracle-slice-range",
-    "text_len_slice": "oracle-slice-range",
-    "text_owned_borrowed": "oracle-slice-range",
-    "text_slice_mid_scalar_panics": "oracle-slice-range",
+    # slices `x[a..b]` now parse in the oracle (moved to
+    # LEGAL_KNOWN_MISMATCHES: checker rejects SV205, oracle parses)
 }
 
 # Illegal fixtures that currently are NOT cleanly rejected (accepted, or

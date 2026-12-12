@@ -449,7 +449,7 @@ class Parser:
 
     def _starts_expr(self):
         return self.peek().kind in (
-            "INT", "STRING", "IDENT", "(", "[", "-", "!", ".",
+            "INT", "STRING", "BYTES", "IDENT", "(", "[", "-", "!", "&", ".",
             "scope", "shield", "spawn", "select", "match")
 
     # GRAMMAR.md §5 precedence, loosest first. Bitwise `| ^ &` sit between
@@ -468,6 +468,10 @@ class Parser:
         return left
 
     def _unary(self):
+        if self.at("&"):  # borrow expression `&place` / `&mut place`
+            self.pos += 1
+            mutable = self.eat("mut")
+            return A.Borrow(self._unary(), mutable)
         if self.at("-") or self.at("!"):
             op = self.peek().kind; self.pos += 1
             # -9223372036854775808: magnitude literal is out of positive range.
@@ -568,6 +572,15 @@ class Parser:
             if self.at("("):
                 expr = A.Call(expr, self._parse_call_args())
                 continue
+            if self.at("{") and isinstance(expr, A.Call) \
+                    and isinstance(expr.callee, A.Var) \
+                    and expr.callee.name in ("timeout", "retry", "every"):
+                # Trailing-block construct `timeout(d) { body }` (timers.md):
+                # parsed as a unit so the block is not a bare statement.
+                body = self.parse_block()
+                expr = A.TrailingCall(expr.callee.name, expr.args, body,
+                                      getattr(expr, "type_args", []))
+                continue
             # Generic call `name<T>(...)` / `name[T](...)` (Vec<i64>(...),
             # reshape_checked[Array[i64, 3]](...), legacy chan[T](...)):
             # speculative -- roll back unless `(` follows the closing
@@ -585,16 +598,19 @@ class Parser:
             if self.at("["):
                 self.pos += 1
                 if self.at("..") or self.at("..="):
-                    self.error("slice ranges are unsupported in the oracle subset")
+                    # open-start slice `[..b]` / `[..=b]` / `[..]`
+                    inclusive = self.at("..=")
+                    self.pos += 1
+                    end = None if self.at("]") else self._binary(0)
+                    self.expect("]")
+                    expr = A.Index(expr, [A.Range(None, end, inclusive)])
+                    continue
                 indices = []
                 while True:
-                    ht = self.peek()
                     ix = self.parse_expr()
-                    if isinstance(ix, A.Range):
-                        raise ParseError(
-                            "slice ranges are unsupported in the oracle subset",
-                            ht.line, ht.col)
                     indices.append(ix)
+                    if isinstance(ix, A.Range):
+                        break  # slice `s[a..b]` / `s[a..]` / `s[a..=b]`: sole index
                     if not self.eat(","):
                         break
                     if self.at("]"):
@@ -811,6 +827,8 @@ class Parser:
             return A.IntLit(self._int_value(t))
         if t.kind == "STRING":
             self.pos += 1; return self._string_node(t)
+        if t.kind == "BYTES":
+            self.pos += 1; return A.BytesLit(t.value)
         if self.at("."):
             self.pos += 1
             variant = self.expect("IDENT").text
@@ -835,6 +853,14 @@ class Parser:
             self.pos += 1
             if t.text == "true": return A.BoolLit(True)
             if t.text == "false": return A.BoolLit(False)
+            if self.at("::"):  # path expression `Type::assoc` / `a::b::f`
+                parts = [t.text]
+                while self.eat("::"):
+                    parts.append(self.expect("IDENT").text)
+                if not cond_first and self.at("{") \
+                        and parts[-1] in self._struct_names:
+                    return A.StructLit(parts[-1], self._parse_struct_inits())
+                return A.PathExpr(parts)
             # Declared structs anywhere in the file, plus any capitalised
             # name (unknown types then trap dynamically as unbound structs,
             # instead of misparsing as Var + block). Lowercase names stay

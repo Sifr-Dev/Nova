@@ -199,8 +199,9 @@ class TestRanges(unittest.TestCase):
             run_source("fn main() { for i in ..3 { print(i); } }")
         with self.assertRaises(ParseError):  # ranges are non-associative
             run_source("fn main() { for i in 0..5..10 { print(i); } }")
-        with self.assertRaises(ParseError):  # slices stay unsupported
-            run_source('fn main() { let s = "abc"; print(s[0..2]); }')
+        # slices `s[a..b]` are supported (TX-SLICE byte boundaries)
+        self.assertEqual(lines_of('fn main() { let s = "abc"; print(s[0..2]); }'),
+                         ["ab"])
 
 
 class TestChars(unittest.TestCase):

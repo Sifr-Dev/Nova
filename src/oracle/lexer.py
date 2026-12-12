@@ -6,7 +6,8 @@ Interpolation holes ``{expr}`` are lexed as raw hole-source parts on the
 STRING token (``Token.value`` is a part list when a hole is present, a
 plain str otherwise); ``{{``/``}}`` are literal braces (TX-INTERP).
 Char literals become one-scalar STRING tokens (the oracle's ``char``
-representation is a 1-codepoint str).
+representation is a 1-codepoint str).  Byte literals ``b"..."`` become
+BYTES tokens (ASCII + ``\\xNN`` escapes only, no interpolation; TX-OWN).
 
 Identifiers follow GRAMMAR.md section 2.2: strict Unicode 17.0.0
 XID_Start/XID_Continue from the generated tables in
@@ -198,6 +199,30 @@ def tokenize(source: str) -> list[Token]:
             while i < n and source[i:i+2] != "*/": advance()
             if i >= n: err("unterminated block comment", ln, cl)
             advance(2); continue
+        if ch == "b" and i + 1 < n and source[i + 1] == '"':  # byte literal `b"..."` (TX-OWN: ASCII + \xNN escapes, no interpolation)
+            advance()  # 'b'
+            data = bytearray()
+            advance()  # opening quote
+            while True:
+                if i >= n or source[i] == "\n": err("unterminated byte string literal", ln, cl)
+                c = source[i]
+                if c == '"': advance(); break
+                if c == "\\":
+                    advance()  # backslash
+                    if i >= n: err("unterminated escape", ln, cl)
+                    e = source[i]; advance()
+                    simple = {"n": 10, "r": 13, "t": 9, "\\": 92, '"': 34, "0": 0, "'": 39}
+                    if e in simple: data.append(simple[e]); continue
+                    if e == "x":
+                        hexd = source[i:i + 2]
+                        if len(hexd) != 2 or any(h not in "0123456789abcdefABCDEF" for h in hexd):
+                            err("byte literal \\x escape needs two hex digits", ln, cl)
+                        advance(2); data.append(int(hexd, 16)); continue
+                    err(f"unknown escape \\{e} in byte literal", ln, cl)
+                if ord(c) > 127: err("byte literal must be ASCII (use \\xNN escapes)", ln, cl)
+                data.append(ord(c)); advance()
+            toks.append(Token("BYTES", "", ln, cl, bytes(data)))
+            continue
         if is_xid_start(ch):  # ident / keyword (Unicode 17.0.0 XID, see above)
             j = i
             while i < n and is_xid_continue(source[i]): advance()
