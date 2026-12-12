@@ -43,7 +43,8 @@
 //                                         parser.nova; 12 unused here)
 // Gaps vs the full Stage 2 target (src/s1/README.md Stage 2, B13/B14/
 // B18): ASCII identifiers only (no XID/NFC yet); integer magnitudes
-// capped at u32::MAX (s0seed allows u64::MAX) and >255-byte idents
+// up to u64::MAX (error 5 beyond; tok_value readback saturates to
+// -1 at >= 2^63, see buffer.nova buf_u64_le) and >255-byte idents
 // rejected; float literals rejected (`.` after digits, except `..`);
 // string interpolation holes are an error (11) instead of being
 // lexed -- `{{`/`}}` collapse to literal braces; `\xNN` in a `str`
@@ -53,7 +54,7 @@
 // packed growable arenas via buffer.nova buf_packed, sized from
 // the input; explicit large limits, overflow is error 20, never
 // silent truncation): lex_text src is packed with capacity
-// exactly len(s); toks arena_toks(n) has capacity 8*n+4096 logical
+// exactly len(s); toks arena_toks(n) has capacity 7*n+4096 logical
 // bytes (n = src byte len; own-source files measure ~5x, dense
 // one-byte-token inputs up to 24x would overflow 20); pool has
 // capacity n+16 (every pooled byte comes from a distinct source
@@ -97,7 +98,7 @@ pub fn arena_in() -> Buffer {
 }
 
 fn arena_toks(n: i64) -> Buffer {
-    return buf_packed(n * 8 + 4096);
+    return buf_packed(n * 7 + 4096);
 }
 
 fn lx_new(src: Buffer) -> Lexed {
@@ -562,7 +563,8 @@ fn lx_int(lx: Lexed) -> Lexed {
         if c1 == 98 { radix = 2; }
         out.pos = start + 2;
     }
-    let mut v: i64 = 0;
+    let mut v: u64 = 0;
+    let mut maxu: u64 = 18446744073709551615;
     let mut any: Bool = false;
     let mut prev_digit: Bool = false;
     let mut done: Bool = false;
@@ -581,10 +583,10 @@ fn lx_int(lx: Lexed) -> Lexed {
             let mut d: i64 = digit_for_radix(c, radix);
             if d < 0 {
                 done = true;
-            } else if v > (4294967295 - d) / radix {
+            } else if v > (maxu - u64(d)) / u64(radix) {
                 out = lx_fail(out, 5, start);
             } else {
-                v = v * radix + d;
+                v = v * u64(radix) + u64(d);
                 any = true;
                 prev_digit = true;
                 out.pos = out.pos + 1;
@@ -605,7 +607,21 @@ fn lx_int(lx: Lexed) -> Lexed {
     if out.err != 0 {
         return out;
     }
-    return lx_emit(out, 2, start, out.pos, v, 0);
+    out = lx_emit(out, 2, start, out.pos, 0, 0);
+    if out.err == 0 {
+        let mut vpos: i64 = (out.count - 1) * 24 + 16;
+        let mut vv: u64 = v;
+        let mut kk: i64 = 0;
+        while kk < 8 {
+            out.toks = buf_set(out.toks, vpos + kk, i64(vv % 256));
+            vv = vv / 256;
+            kk = kk + 1;
+        }
+        if out.toks.err != 0 {
+            out = lx_fail(out, 20, start);
+        }
+    }
+    return out;
 }
 
 fn lx_ident(lx: Lexed) -> Lexed {

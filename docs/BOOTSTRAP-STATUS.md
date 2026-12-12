@@ -114,22 +114,58 @@ uncommitted seed change relaxing `write_file` to accept
 raw slot memory — header count bytes from element 0 — not packed
 bytes; probe-verified, not relied on.)
 
-Why S2 still cannot be built, in the order the driver/front-end
-will hit them: (1) skeleton caps — combined source 190,244 B vs
-1,024 B lexer arena (`src/s1/lexer.nova` `arena_in`), 128 tokens,
-85 nodes, 1,024 B code arena; (2) skeleton parser accepts only
-`fn` decls (`src/s1/parser.nova` `parse_program` err 1/12) — every
-S1 file begins with `use`/`struct`/`enum`; (3) skeleton
-checker/codegen reject struct/enum/`match`/`Result`/`for`/str
-values and >6 args (codegen errs 201–212) — the driver itself
-sticks out of the skeleton subset on all of these; (4) seed
-runtime limits above (64 KiB read cap, 65,545 B per-read arena
-charge, 0644/no-rename publish, no stderr). **No fixpoint claim:**
-S1 exists and is strict-clean; S2/S3 do not exist, so
-`SHA256(S1)==SHA256(S2)==SHA256(S3)` is unverified and currently
-false-by-absence. Next unblock is front-end widening (source-sized
-arenas, struct/enum/use parsing, checker/codegen completion per
-`src/s1/README.md` §6), not driver work.
+Update 2026-12-12 (front-end widening; blockers 1–2 below):
+lexer/parser arenas are now packed input-sized `buf_packed`
+arenas (7 logical bytes per i64 slot via `bump_alloc`; caps:
+src = input length, toks `7*len+4096`, pool `len+16`, nodes
+`10*len+4096`, record arena `len/2+2048` logical bytes, errors
+20/30 on overflow; int literals to u64::MAX) and the parser
+accepts `use`/`pub`/`struct`/`enum`/`type`/`const` declarations
+(names + field/variant records retained), struct literals,
+leading-dot ctors, tuples, `match` (patterns/guards/`@`/`fail`
+arms), `?`, `for`, `defer`, bitwise/shift ops, `&`/`&mut`/`*`,
+dotted calls, labelled args (`src/s1/parser.nova` header).
+Evidence (both `src/s0seed/target/debug/s0seed` and
+`build/bootstrap/s0`, all binaries `elf_check.py --strict`
+clean): lexparse/check drivers unchanged (`0/91/0/46`,
+`0/103/101`); asm/codegen drivers byte-identical incl. the
+925 B fib ELF sha256 `6ab5daa8…69d`; new probe driver
+`src/s1/tests/selfparse_main.nova` (lex+parse only) parses
+every top-level declaration of all eight `src/s1/*.nova`
+(207,950 B total) with lexer/parser errors 0 — aggregated
+tokens/nodes: asm 3578/1589, buffer 1395/666, checker
+5814/3158, codegen 8680/4531, elf 1206/732, lexer 5411/2983,
+main 1741/943, parser 16533/8952 (per-declaration chunks in
+separate processes, aggregation cross-checked against the two
+files that also pass whole-file in one process, buffer/elf
+counts identical; the other six trap 101 single-process on
+the seed's never-freed 256 KiB bump arena — an arena-exhaustion
+trap, not a lexer/parser error). A snippet exercising all the
+new forms parses err 0 (388/141) through the probe; through the
+B3 driver the checker rejects a combined snippet (105) and
+codegen a match-only snippet (201, observed).
+
+Why S2 still cannot be built, in the order the driver/back-end
+will hit them: (1) seed-runtime arena budget — single-process
+whole-TU lex+parse of the six larger files exceeds 256 KiB
+(read charge 65,545 B/file + packed src/toks/pool/nodes), and
+the B3 driver's combined-source cap is now 49,152 B
+(rejects the 8-file set cleanly, exit 1, after 3 reads — no
+trap); the lexer's own 1,024 B/128-token/85-node caps are gone;
+(2) ~~skeleton parser accepts only `fn` decls~~ — done for
+lex/parse (probe above; checker/codegen untouched, next stage);
+(3) skeleton checker/codegen reject struct/enum/`match`/
+`Result`/`for`/str values and >6 args (codegen errs 201–212;
+checker 105 observed) — the driver itself sticks out of the
+skeleton subset on all of these; (4) seed runtime limits above
+(64 KiB read cap, 65,545 B per-read arena charge, 0644/
+no-rename publish, no stderr, byte-encoding stopgap).
+**No fixpoint claim:** S1 exists and is strict-clean; S2/S3 do
+not exist, so `SHA256(S1)==SHA256(S2)==SHA256(S3)` is
+unverified and currently false-by-absence. Next unblock is
+checker/codegen widening (Stage 4/5 per `src/s1/README.md` §6)
+plus seed-arena/driver-cap relief for single-process
+whole-TU compilation, not front-end acceptance.
 
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS
@@ -329,9 +365,17 @@ healthy today. They do not show multi-file `src(S1)` compilation
    Dogfood exit check: an S1-front-end driver lexes/parses/checks
    all of `src/s1/*.nova` with err 0 (today the drivers only ever
    process ≤128-token embedded snippets).
+   *Status 2026-12-12: lex/parse half done — packed input-sized
+   lexer/parser arenas + struct/enum/use/type/const/struct-lit/
+   match/for/defer/fail/`?` parsing (probe evidence in §0 above:
+   all eight files err 0 chunked across processes; buffer/elf
+   also whole-file). Still open in this step: checker arenas and
+   checker acceptance (step 5), single-process whole-TU parses
+   under the seed arena, and the recursion-depth cap (B16).*
 5. **Checker completion (Stage 4).** Effects/borrows/exhaustiveness
    and struct/enum/use resolution (all listed as absent in the
-   `checker.nova` header), width lattice beyond the lexer's u32 cap.
+   `checker.nova` header), width lattice (lexer now accepts
+   u64 magnitudes; readback saturates ≥2^63).
    Exit check: S1's own checker accepts all of `src/s1/*.nova`
    (dogfood rule) and rejects the seed e2e negative cases.
 6. **Codegen completion (Stages 5b–5e).** Emit own source:

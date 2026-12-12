@@ -13,6 +13,34 @@ exist and no fixpoint is claimed — full evidence in
 except where noted; "no S1 binary / no file-argv driver (B3)" claims
 are superseded by this note.
 
+**Status update 2026-12-12 (front-end widening, blockers 1–2):**
+`lexer.nova`/`parser.nova` (and `buffer.nova`'s arena layer) now
+accept S1's own source *forms*: packed growable arenas replace the
+fixed 1,024 B / 128-token / 85-node literals (input-sized
+`buf_packed` factories; explicit caps with errors 20/30 — see the
+file headers and §3 probe note), int magnitudes to u64::MAX, and
+the parser accepts top-level `use`/`pub`/`struct`/`enum`/`type`/
+`const` declarations (arena records: names, field/variant records
+in the shared record arena), struct literals, leading-dot ctors,
+tuples, `match` (patterns/guards/`@`/`fail` arms), `?`, `for`,
+`defer`, bitwise/shift operators, `&`/`&mut`/`*` unary and ref
+types, dotted calls, and labelled arguments. Lexparse/check
+drivers are unchanged (`0/91/0/46`, `0/103/101`); asm/codegen
+drivers and the B3 fib ELF (925 B, sha256 `6ab5daa8…69d`) are
+byte-identical; all binaries `elf_check.py --strict` clean under
+both `src/s0seed/target/debug/s0seed` and `build/bootstrap/s0`.
+The new `tests/selfparse_main.nova` probe (lex+parse only) parses
+every top-level declaration of all eight `src/s1/*.nova` with
+lexer/parser errors 0 (per-declaration chunks in separate
+processes; seed 256 KiB bump arena bounds single-process
+whole-file parses — `buffer.nova`/`elf.nova` also pass whole-file
+in one process with identical counts; table in §3). The checker/
+codegen are untouched and still reject these forms (observed:
+checker 105 on a combined snippet, codegen 201 on a match-only
+snippet) and the B3 driver's own combined-source cap is now
+49,152 B, so S2/S3 still do not exist and no fixpoint is claimed.
+Evidence and remaining blockers: `docs/BOOTSTRAP-STATUS.md` §0.
+
 **Status: plan + hello/Stage 1/Stage 2/Stage 3-checker/Stage 5a codegen skeleton fragments. There is no S1 compiler.**
 `main.nova` in this directory began as the full extent of S1 code: the
 hello program of the oracle/Python-codegen/pre-freeze seed
@@ -72,14 +100,16 @@ driver reproduces its pre-migration stdout exactly, lexparse
 `0/91/0/46`, check `0/103/101`, asm-test and codegen-driver
 stdout byte-identical, the materialised 925 B fib ELF
 sha-identical, all strict-ELF clean, no s0seed multi-file limit
-hit), arenas are fixed
-literals sized per purpose for the seed's 256 KiB bump-arena budget
-(src 1024 slots, tokens 3072 = 128 tokens, pool/params/checker
-282-slot buffers, nodes 4096 = 85 nodes; errors 20/30/108 on
-overflow), and the lexer/parser/checker gaps are listed in their
-file headers (interpolation holes, u32 int cap, ASCII idents;
-struct/enum/use decls, `for`/`defer`/`match`, struct literals and
-dotted calls unsupported; checker has no effects/borrows/
+hit) (front-end widening 2026-12-12 supersedes the arena sizes
+in the next clause: lexer/parser arenas are packed input-sized
+`buf_packed` arenas with explicit overflow errors 20/30 — toks
+7*src+4096 logical bytes, pool src+16, nodes src*10+4096,
+record arena src/2+2048; checker/codegen arenas unchanged apart
+from `buf_new`/`buf_big` growing to 4096/16384 packed bytes),
+and the lexer/parser/checker gaps are listed in their
+file headers (interpolation holes, ASCII idents, >255-byte
+idents rejected; let patterns/closures unsupported, types kept
+as flat codes; checker has no effects/borrows/
 exhaustiveness/struct-enum resolution and several permissive
 Unknown-typed corners). Everything else
 in this document is the staged plan for growing
@@ -232,7 +262,7 @@ src/s1/
   diag.nova        diagnostic record + rendering (stderr, BS-*/NOVA-*)   [Stage 2+]
   tests/           driver mains (modules tests.asm_test_main /
                    tests.lexparse_main / tests.check_main /
-                   tests.codegen_main), each compiled multi-file
+                   tests.codegen_main / tests.selfparse_main), each compiled multi-file
                    with its library subset; harness spec §7       [per stage]
 ```
 
@@ -328,7 +358,37 @@ s0seed buffer.nova lexer.nova parser.nova tests/lexparse_main.nova -o /tmp/s1sta
 s0seed buffer.nova lexer.nova parser.nova checker.nova tests/check_main.nova -o /tmp/s1stage3 && /tmp/s1stage3  # 0 103 101
 s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova tests/codegen_main.nova -o /tmp/s1stage5 && /tmp/s1stage5
 s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova main.nova -o /tmp/s1 && /tmp/s1 -o /tmp/fibelf fib.nova   # B3 driver (2026-12-12): exits 0, /tmp/fibelf strict-clean, chmod +x to run
+s0seed buffer.nova lexer.nova parser.nova tests/selfparse_main.nova -o /tmp/s1selfparse && /tmp/s1selfparse elf.nova   # front-end probe (2026-12-12): path / 0 / 1206 / 0 / 732
 ```
+
+**Front-end probe (2026-12-12, widening evidence).** The probe
+driver lexes+parses argv files (no checker/codegen). One process
+= one or more whole files under the seed's never-freed 256 KiB
+bump arena (`read_file` alone charges 65,545 B/read, plus packed
+src/toks/pool/nodes/record arenas sized from the input), so a
+single-process whole-file run passes today only for
+`buffer.nova` (1395 tokens / 666 nodes) and `elf.nova`
+(1206 / 732); the other six files trap 101 on arena exhaustion
+mid-parse (not a lexer/parser error). The all-files probe
+therefore splits each file at top-level declaration boundaries
+(comment/string/brace-aware) and runs the probe once per
+declaration chunk in a separate process, aggregating
+tokens = Σchunk − (chunks−1) [extra EOFs] and
+nodes = Σchunk − (chunks−1) [extra Program nodes] (formula
+cross-checked against the two whole-file passes above, which
+match exactly). Every chunk of every file: lexer err 0,
+parser err 0. Aggregated counts (2026-12-12, both seed
+binaries): asm 3578 tok / 1589 nodes (55 chunks), buffer
+1395 / 666 (23), checker 5814 / 3158 (36), codegen 8680 / 4531
+(38), elf 1206 / 732 (5), lexer 5411 / 2983 (36), main
+1741 / 943 (12), parser 16533 / 8952 (77); total 207,950 B
+source. A hand-written snippet exercising use/const/type/
+struct/enum decls, match+patterns+guard+`@`+`fail`, struct
+literals, leading-dot ctors, tuples, `for`/`defer`, `?`,
+bitwise/shift, and `&mut`/`*` also parses err 0 (388 tokens /
+141 nodes) through the same driver; through the B3 driver it
+is rejected by the checker (105) and a match-only snippet by
+codegen (201) — checker/codegen widening is the next stage.
 
 The codegen recipe's driver set is the full seven-module library set.
 Verified 2026-12-12 against the pre-migration concatenation
@@ -492,8 +552,16 @@ char/Unit and int widths incl. literal ranges (105), immutable
 assignment (106), arity (107) — driven by `tests/check_main.nova`
 (valid 0 / duplicate fn 103 / undefined name 101, strict-ELF clean).
 The parser was extended to retain parameter records and flat type
-codes for this (node counts unchanged). Still open for the Stage 3
-exit: the full F0 surface above, the canonical dump printer, the
+codes for this (node counts unchanged). Front-end widening
+(2026-12-12, see status note at the top and §3 probe note): the
+parser now also retains struct-field/enum-variant/struct-lit-field
+records and accepts the own-source surface (decls, match, struct
+literals, `for`/`defer`/`fail`/`?`, tuples, bitwise/shift, ref
+types) with packed input-sized arenas — the selfparse probe
+parses every declaration of all eight `src/s1/*.nova` err 0
+(chunked across processes; single-process whole-file bounded by
+the seed arena). Still open for the Stage 3 exit: let
+patterns/closures, the canonical dump printer, the
 SV/NOVA-PARSE code mapping, and all corpus differentials; checker
 effects/borrows/exhaustiveness remain Stage 4.
 

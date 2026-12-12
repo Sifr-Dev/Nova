@@ -1,0 +1,58 @@
+// Front-end probe driver (lex + parse only): for each argv file
+// path, read the file and print five lines -- the path, lexer
+// err, token count (incl. EOF), parser err, node count (incl.
+// Program) -- in the lexparse_main output shape. Exit 0 iff every
+// lexer/parser err is 0, 1 if any is nonzero, 2 on usage (no
+// files / argv_get Err).
+//
+// Multi-file build (from the repo root, s0seed binary from
+// src/s0seed/target/debug/ after `cargo build` there; listing
+// order does not matter, modules are sorted before use):
+//   src/s0seed/target/debug/s0seed src/s1/buffer.nova \
+//     src/s1/lexer.nova src/s1/parser.nova \
+//     src/s1/tests/selfparse_main.nova -o /tmp/s1selfparse
+//   /tmp/s1selfparse src/s1/elf.nova
+//
+// NOTE (seed runtime limit, see src/s1/README.md probe note):
+// one invocation parses whole input files in a single process
+// under the seed's 256 KiB bump arena (read_file alone charges
+// 65,545 B per read). Whole-file runs work for small inputs;
+// the all-of-src/s1 probe harness (README) invokes this driver
+// per top-level-declaration chunk across separate processes and
+// aggregates the counts.
+
+use lexer;
+use parser;
+
+fn main() -> i64 !{IoWrite, FsRead, alloc} {
+    let argc: i64 = argv_len();
+    if argc < 2 {
+        print("usage: selfparse FILE...");
+        return 2;
+    }
+    let mut bad: Bool = false;
+    let mut i: i64 = 1;
+    while i < argc {
+        match argv_get(i) {
+            .Ok(path) => {
+                let text: str = read_file(path);
+                let lx: Lexed = lex_text(text);
+                print(path);
+                print(lx.err);
+                print(tok_count(lx));
+                let p: Parser = parse_lexed(lx);
+                print(p.err);
+                print(ast_count(p));
+                if lx.err != 0 || p.err != 0 {
+                    bad = true;
+                }
+            },
+            .Err(_) => { bad = true; },
+        }
+        i = i + 1;
+    }
+    if bad {
+        return 1;
+    }
+    return 0;
+}

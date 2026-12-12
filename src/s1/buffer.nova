@@ -242,8 +242,10 @@ pub fn buf_patch_u32_le(b: Buffer, pos: i64, v: i64) -> Buffer {
 }
 
 // Little-endian reads at byte offset `pos`. Callers must bounds-check
-// first (buf_get yields -1 outside the buffer). buf_u64_le is only
-// sound for values < 2^63 (all ELF fields read here are small).
+// first (buf_get yields -1 outside the buffer). buf_u64_le accumulates
+// in u64 and returns -1 for values >= 2^63 instead of trapping on
+// checked i64 overflow (all ELF fields read here are small; the -1
+// sentinel covers lexer int magnitudes above i64::MAX).
 pub fn buf_u16_le(b: Buffer, pos: i64) -> i64 {
     return buf_get(b, pos) + buf_get(b, pos + 1) * 256;
 }
@@ -261,15 +263,18 @@ pub fn buf_u32_le(b: Buffer, pos: i64) -> i64 {
 }
 
 pub fn buf_u64_le(b: Buffer, pos: i64) -> i64 {
-    let mut v: i64 = 0;
-    let mut mult: i64 = 1;
+    let mut v: u64 = 0;
+    let mut mult: u64 = 1;
     let mut i: i64 = 0;
     while i < 8 {
-        v = v + buf_get(b, pos + i) * mult;
+        v = v + u64(buf_get(b, pos + i)) * mult;
         if i < 7 {
             mult = mult * 256;
         }
         i = i + 1;
     }
-    return v;
+    if v > 9223372036854775807 {
+        return 0 - 1;
+    }
+    return i64(v);
 }
