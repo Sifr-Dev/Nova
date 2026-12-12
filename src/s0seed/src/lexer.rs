@@ -5,22 +5,39 @@
 //! `2^63` case is only meaningful after unary `-` or in a `u64`
 //! position, and values in `(i64::MAX, u64::MAX]` lex as `u64`
 //! magnitudes that only `u64`-typed positions accept; range checks
-//! happen at the parser/typing sites). String
-//! literals support `\n \r \t \\ \" \0` and `\u{...}` escapes; there
-//! are no interpolation holes in this subset (a `{` in a string is a
-//! literal character). Byte-string literals (`b"..."`, GRAMMAR SS2.3)
-//! lex to the same `Str` token in this narrowed subset (documented
-//! conflation; there is no distinct `Bytes` value yet). Line (`//`)
-//! and non-nested block (`/* */`) comments are skipped. A leading
-//! BOM is stripped.
+//! happen at the parser/typing sites). String literals support
+//! `\n \r \t \\ \" \' \0 \xNN` and `\u{...}` escapes and TX-INTERP
+//! interpolation holes `{expr}` (`{{`/`}}` are literal braces; a lone
+//! `}` and an empty hole `{}` are errors — hole sources are recorded
+//! raw on the `StrInterp` token and sub-parsed by the parser). Char
+//! literals `'x'` lex to a `Char` token holding one Unicode scalar
+//! (escape or raw; `''`/multi-scalar are errors). Byte-string
+//! literals (`b"..."`, GRAMMAR SS2.3) lex to a `ByteStr` token with
+//! decoded bytes and never interpolate. Line (`//`) and non-nested
+//! block (`/* */`) comments are skipped. A leading BOM is stripped.
 
 use crate::{parse_error, CompileError, Result};
+
+/// One segment of an interpolated string literal: literal text
+/// (escapes already decoded, `{{`/`}}` collapsed) or a hole's raw
+/// source (sub-parsed as an expression by the parser, TX-INTERP).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StrPart {
+    Lit(String),
+    Hole(String),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
     Ident(String),
     Int(u64),
     Str(String),
+    /// String literal containing at least one `{expr}` hole.
+    StrInterp(Vec<StrPart>),
+    /// `b"..."` byte-string literal (decoded bytes, no holes).
+    ByteStr(Vec<u8>),
+    /// `'x'` char literal (one Unicode scalar).
+    Char(char),
     Fn,
     Let,
     Mut,
@@ -37,6 +54,9 @@ pub enum Kind {
     FalseLit,
     StructKw,
     EnumKw,
+    PubKw,
+    UseKw,
+    AsKw,
     MatchKw,
     WhenKw,
     FailKw,
@@ -89,6 +109,9 @@ impl Kind {
             Kind::Ident(s) => format!("identifier `{s}`"),
             Kind::Int(n) => format!("integer `{n}`"),
             Kind::Str(_) => "string literal".to_string(),
+            Kind::StrInterp(_) => "interpolated string literal".to_string(),
+            Kind::ByteStr(_) => "byte-string literal".to_string(),
+            Kind::Char(_) => "char literal".to_string(),
             Kind::Fn => "`fn`".to_string(),
             Kind::Let => "`let`".to_string(),
             Kind::Mut => "`mut`".to_string(),
@@ -105,6 +128,9 @@ impl Kind {
             Kind::FalseLit => "`false`".to_string(),
             Kind::StructKw => "`struct`".to_string(),
             Kind::EnumKw => "`enum`".to_string(),
+            Kind::PubKw => "`pub`".to_string(),
+            Kind::UseKw => "`use`".to_string(),
+            Kind::AsKw => "`as`".to_string(),
             Kind::MatchKw => "`match`".to_string(),
             Kind::WhenKw => "`when`".to_string(),
             Kind::FailKw => "`fail`".to_string(),
@@ -146,6 +172,13 @@ impl Kind {
 }
 
 const MAX_MAGNITUDE: u64 = u64::MAX;
+
+/// Result of decoding one escape sequence (see `decode_escape`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapeOut {
+    Ch(char),
+    Byte(u8),
+}
 
 struct Lexer {
     chars: Vec<char>,
@@ -238,6 +271,9 @@ impl Lexer {
             "false" => Kind::FalseLit,
             "struct" => Kind::StructKw,
             "enum" => Kind::EnumKw,
+            "pub" => Kind::PubKw,
+            "use" => Kind::UseKw,
+            "as" => Kind::AsKw,
             "match" => Kind::MatchKw,
             "when" => Kind::WhenKw,
             "fail" => Kind::FailKw,
@@ -312,67 +348,307 @@ impl Lexer {
         })
     }
 
-    fn lex_string(&mut self) -> Result<Token> {
-        let start = self.i;
-        self.i += 1; // opening quote
-        let mut out = String::new();
-        loop {
-            let c = match self.bump() {
-                Some(c) => c,
-                None => return Err(parse_error("unterminated string literal", start)),
-            };
-            match c {
-                '"' => break,
-                '\n' => return Err(parse_error("unterminated string literal", start)),
-                '\\' => {
-                    let e = self
+    /// Decode one escape at the current `\`. `\xNN` yields
+    /// `EscapeOut::Byte` (a raw byte for `b"..."`; string/char
+    /// contexts read it as the scalar U+00NN); every other escape
+    /// yields a scalar char.
+    fn decode_escape(&mut self, start: usize) -> Result<EscapeOut> {
+        self.i += 1; // backslash
+        let e = self
+            .bump()
+            .ok_or_else(|| parse_error("unterminated escape", start))?;
+        Ok(match e {
+            'n' => EscapeOut::Ch('\n'),
+            'r' => EscapeOut::Ch('\r'),
+            't' => EscapeOut::Ch('\t'),
+            '\\' => EscapeOut::Ch('\\'),
+            '"' => EscapeOut::Ch('"'),
+            '\'' => EscapeOut::Ch('\''),
+            '0' => EscapeOut::Ch('\0'),
+            'x' => {
+                let mut val: u32 = 0;
+                for _ in 0..2 {
+                    let h = self
                         .bump()
-                        .ok_or_else(|| parse_error("unterminated string literal", start))?;
-                    match e {
-                        'n' => out.push('\n'),
-                        'r' => out.push('\r'),
-                        't' => out.push('\t'),
-                        '\\' => out.push('\\'),
-                        '"' => out.push('"'),
-                        '0' => out.push('\0'),
-                        'u' => {
-                            if self.bump() != Some('{') {
-                                return Err(self.err("expected `{` after `\\u` in string escape"));
-                            }
-                            let mut val: u32 = 0;
-                            let mut digits = 0usize;
-                            loop {
-                                match self.bump() {
-                                    Some('}') => break,
-                                    Some(h) if digits < 6 => {
-                                        let d = h.to_digit(16).ok_or_else(|| {
-                                            self.err("invalid hex digit in `\\u{...}` escape")
-                                        })?;
-                                        val = val * 16 + d;
-                                        digits += 1;
-                                    }
-                                    _ => {
-                                        return Err(
-                                            self.err("unterminated/invalid `\\u{...}` escape")
-                                        )
-                                    }
-                                }
-                            }
-                            if digits == 0 {
-                                return Err(self.err("empty `\\u{}` escape"));
-                            }
-                            out.push(char::from_u32(val).ok_or_else(|| {
-                                self.err("`\\u{...}` escape is not a Unicode scalar value")
-                            })?);
+                        .ok_or_else(|| self.err("unterminated `\\xNN` escape"))?;
+                    let d = h
+                        .to_digit(16)
+                        .ok_or_else(|| self.err("invalid hex digit in `\\xNN` escape"))?;
+                    val = val * 16 + d;
+                }
+                EscapeOut::Byte(val as u8)
+            }
+            'u' => {
+                if self.bump() != Some('{') {
+                    return Err(self.err("expected `{` after `\\u` in string escape"));
+                }
+                let mut val: u32 = 0;
+                let mut digits = 0usize;
+                loop {
+                    match self.bump() {
+                        Some('}') => break,
+                        Some(h) if digits < 6 => {
+                            let d = h
+                                .to_digit(16)
+                                .ok_or_else(|| self.err("invalid hex digit in `\\u{...}` escape"))?;
+                            val = val * 16 + d;
+                            digits += 1;
                         }
-                        _ => return Err(self.err(format!("invalid string escape `\\{e}`"))),
+                        _ => return Err(self.err("unterminated/invalid `\\u{...}` escape")),
                     }
                 }
-                _ => out.push(c),
+                if digits == 0 {
+                    return Err(self.err("empty `\\u{}` escape"));
+                }
+                EscapeOut::Ch(char::from_u32(val).ok_or_else(|| {
+                    self.err("`\\u{...}` escape is not a Unicode scalar value")
+                })?)
+            }
+            _ => return Err(self.err(format!("invalid string escape `\\{e}`"))),
+        })
+    }
+
+    fn skip_escape_raw(&mut self) {
+        self.i += 1; // backslash
+        match self.bump() {
+            Some('u') if self.peek() == Some('{') => {
+                self.i += 1;
+                while let Some(c) = self.peek() {
+                    self.i += 1;
+                    if c == '}' {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Inside a hole, at a nested `"` opening quote: consume the
+    /// whole nested string (its holes included, recursively).
+    fn skip_string_raw(&mut self, start: usize) -> Result<()> {
+        self.i += 1; // opening quote
+        loop {
+            match self.peek() {
+                None | Some('\n') => {
+                    return Err(parse_error("unterminated string literal", start))
+                }
+                Some('"') => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                Some('\\') => self.skip_escape_raw(),
+                Some('{') if self.peek2() == Some('{') => self.i += 2,
+                Some('{') => {
+                    self.i += 1;
+                    self.scan_hole(start)?;
+                }
+                Some('}') if self.peek2() == Some('}') => self.i += 2,
+                Some(_) => self.i += 1,
             }
         }
+    }
+
+    /// Inside a hole, at a nested `'` opening quote.
+    fn skip_char_raw(&mut self, start: usize) -> Result<()> {
+        self.i += 1; // opening quote
+        loop {
+            match self.peek() {
+                None | Some('\n') => {
+                    return Err(parse_error("unterminated char literal", start))
+                }
+                Some('\\') => self.skip_escape_raw(),
+                Some('\'') => {
+                    self.i += 1;
+                    return Ok(());
+                }
+                Some(_) => self.i += 1,
+            }
+        }
+    }
+
+    /// At just past a hole's `{`: consume through the matching `}`
+    /// at brace depth 0 (nested strings/chars/comments respected)
+    /// and return the raw hole source between the braces.
+    fn scan_hole(&mut self, start: usize) -> Result<String> {
+        let hole_start = self.i;
+        let mut depth = 0usize;
+        loop {
+            match self.peek() {
+                None | Some('\n') => {
+                    return Err(parse_error("unterminated interpolation hole", start))
+                }
+                Some('"') => self.skip_string_raw(start)?,
+                Some('\'') => self.skip_char_raw(start)?,
+                Some('\\') => self.skip_escape_raw(),
+                Some('{') => {
+                    depth += 1;
+                    self.i += 1;
+                }
+                Some('}') => {
+                    if depth == 0 {
+                        let src: String = self.chars[hole_start..self.i].iter().collect();
+                        self.i += 1;
+                        return Ok(src);
+                    }
+                    depth -= 1;
+                    self.i += 1;
+                }
+                Some('/') if self.peek2() == Some('*') => {
+                    self.i += 2;
+                    let mut closed = false;
+                    while let Some(c) = self.peek() {
+                        if c == '*' && self.peek2() == Some('/') {
+                            self.i += 2;
+                            closed = true;
+                            break;
+                        }
+                        self.i += 1;
+                    }
+                    if !closed {
+                        return Err(parse_error("unterminated interpolation hole", start));
+                    }
+                }
+                Some('/') if self.peek2() == Some('/') => {
+                    while let Some(c) = self.peek() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.i += 1;
+                    }
+                }
+                Some(_) => self.i += 1,
+            }
+        }
+    }
+
+    fn lex_string(&mut self, byte: bool) -> Result<Token> {
+        let start = self.i;
+        self.i += 1; // opening quote
+        if byte {
+            // `b"..."`: decoded bytes, never interpolates (GRAMMAR
+            // SS2.3). Raw non-ASCII chars contribute their UTF-8
+            // bytes (lenient; spec text.md pins ASCII + `\xNN`).
+            let mut out: Vec<u8> = Vec::new();
+            loop {
+                match self.peek() {
+                    None | Some('\n') => {
+                        return Err(parse_error("unterminated byte-string literal", start))
+                    }
+                    Some('"') => {
+                        self.i += 1;
+                        break;
+                    }
+                    Some('\\') => match self.decode_escape(start)? {
+                        EscapeOut::Byte(b) => out.push(b),
+                        EscapeOut::Ch(c) => {
+                            let mut buf = [0u8; 4];
+                            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                        }
+                    },
+                    Some(c) => {
+                        self.i += 1;
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+            }
+            return Ok(Token {
+                kind: Kind::ByteStr(out),
+                pos: start,
+            });
+        }
+        let mut parts: Vec<StrPart> = Vec::new();
+        let mut cur = String::new();
+        let mut has_hole = false;
+        loop {
+            match self.peek() {
+                None | Some('\n') => {
+                    return Err(parse_error("unterminated string literal", start))
+                }
+                Some('"') => {
+                    self.i += 1;
+                    break;
+                }
+                Some('\\') => match self.decode_escape(start)? {
+                    EscapeOut::Byte(b) => cur.push(char::from_u32(b as u32).unwrap()),
+                    EscapeOut::Ch(c) => cur.push(c),
+                },
+                Some('{') if self.peek2() == Some('{') => {
+                    cur.push('{');
+                    self.i += 2;
+                }
+                Some('{') => {
+                    self.i += 1;
+                    has_hole = true;
+                    if !cur.is_empty() {
+                        parts.push(StrPart::Lit(std::mem::take(&mut cur)));
+                    }
+                    let src = self.scan_hole(start)?;
+                    if src.trim().is_empty() {
+                        return Err(parse_error(
+                            "empty interpolation hole {} is not allowed",
+                            start,
+                        ));
+                    }
+                    parts.push(StrPart::Hole(src));
+                }
+                Some('}') if self.peek2() == Some('}') => {
+                    cur.push('}');
+                    self.i += 2;
+                }
+                Some('}') => {
+                    return Err(parse_error(
+                        "unmatched `}` in string literal (use `}}` for a literal brace)",
+                        start,
+                    ))
+                }
+                Some(c) => {
+                    cur.push(c);
+                    self.i += 1;
+                }
+            }
+        }
+        if has_hole {
+            if !cur.is_empty() {
+                parts.push(StrPart::Lit(cur));
+            }
+            return Ok(Token {
+                kind: Kind::StrInterp(parts),
+                pos: start,
+            });
+        }
         Ok(Token {
-            kind: Kind::Str(out),
+            kind: Kind::Str(cur),
+            pos: start,
+        })
+    }
+
+    fn lex_char(&mut self) -> Result<Token> {
+        let start = self.i;
+        self.i += 1; // opening quote
+        match self.peek() {
+            None | Some('\n') => return Err(parse_error("unterminated char literal", start)),
+            Some('\'') => return Err(parse_error("empty char literal ''", start)),
+            _ => {}
+        }
+        let scalar = if self.peek() == Some('\\') {
+            match self.decode_escape(start)? {
+                EscapeOut::Byte(b) => char::from_u32(b as u32).unwrap(),
+                EscapeOut::Ch(c) => c,
+            }
+        } else {
+            self.bump().unwrap()
+        };
+        if self.peek() != Some('\'') {
+            return Err(parse_error(
+                "char literal must contain exactly one scalar",
+                start,
+            ));
+        }
+        self.i += 1;
+        Ok(Token {
+            kind: Kind::Char(scalar),
             pos: start,
         })
     }
@@ -536,11 +812,15 @@ pub fn lex(source: &str) -> Result<Vec<Token>> {
             }
             'b' if lx.peek2() == Some('"') => {
                 lx.i += 1; // `b` prefix; lex_string consumes the quote
-                tokens.push(lx.lex_string()?);
+                tokens.push(lx.lex_string(true)?);
                 continue;
             }
             '"' => {
-                tokens.push(lx.lex_string()?);
+                tokens.push(lx.lex_string(false)?);
+                continue;
+            }
+            '\'' => {
+                tokens.push(lx.lex_char()?);
                 continue;
             }
             c if c.is_ascii_digit() => {

@@ -11,7 +11,9 @@ frozen subset F0 (structs, enums, `match`, `Result`/`?`, strings,
 collections surface, effects, comptime, …). This crate implements
 the narrowed core below — `i64`/`Bool` functions plus **structs,
 enums/`match`, builtin `Result`/`Option` with `?`/`fail`, arrays,
-string values, integer widths `i8`–`u64`, `for` over arrays/ranges,
+string values with interpolation, `char`, distinct `Bytes`,
+multi-file modules with `pub`/`use`,
+integer widths `i8`–`u64`, `for` over arrays/ranges,
 `defer`, file write/read intrinsics, and a bump
 allocator** — chosen stepwise so each added feature is exercised
 end-to-end against oracle-pinned or spec-pinned expected output
@@ -25,16 +27,48 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
 
 ## Included (the whole language of this seed)
 
-- Declarations: `fn name(p: T, ...) [-> T] [!{atoms}] { body }`,
-  `struct Name { f: T, ... }` (named fields, at least one, no
-  generics), and `enum Name { .Ctor[(T, ...)], .Ctor { f: T, ... },
+- Declarations: `[pub] fn name(p: T, ...) [-> T] [!{atoms}] { body }`,
+  `[pub] struct Name { f: T, ... }` (named fields, at least one, no
+  generics), and `[pub] enum Name { .Ctor[(T, ...)], .Ctor { f: T, ... },
   .Unit }` (leading-dot variants: tuple payloads, struct payloads,
-  and unit variants; no generic user enums).
+  and unit variants; no generic user enums). `pub` is module-boundary
+  visibility only (no `pub(crate)` etc.).
+- Multi-file compilation (one translation unit): the CLI accepts
+  multiple `.nova` files as an explicit list, sorted bytewise before
+  use (listing order never affects the artifact; a duplicate input
+  path is a usage error), and `s0seed::compile_sources` /
+  `compile_files` do the same for library callers. Each file is a
+  module: its dotted name is its path relative to the common root
+  (the longest common directory prefix of all inputs, lexical — no
+  canonicalisation) without `.nova`, `/` → `.` (other
+  non-identifier characters → `_`), e.g. `src/main.nova` +
+  `src/util/math.nova` → modules `main` and `util.math`
+  (`s0seed::modules_for_paths`). All files merge into one namespace
+  (a duplicate `fn`/`struct`/`enum` or module name anywhere is a
+  compile error naming the item and modules) with forward
+  references — including cross-file mutual recursion — legal.
+  `use a.b;` / `use a.b::item;` / `use a.b as x;` /
+  `use a.b::item as y;` (dotted and `::` spellings are equivalent)
+  must resolve to a module or module+item in the unit;
+  `use a.b;` imports `a.b`'s `pub` items bare into the importing
+  file, an `as` alias binds a module (qualified `x::item`) or item
+  name, and `[pub] use` is accepted as a plain `use` (no re-export
+  facade in this seed). Qualified references `a.b::item(...)`,
+  `helper::Point { .. }` / `helper::Point` types, and dotted
+  call/type spellings (`helper.add_one(x)`) are supported.
+  Visibility is basic `pub` enforcement: a non-`pub` item may only
+  be referenced from its own module — a cross-module reference
+  (bare, qualified, in a type, an enum constructor, or via `use`)
+  is rejected with an SV205-style codegen error naming the item
+  (`codegen error: SV205: fn 'secret' is private to module
+  'helper' ...`). `pub` items are reachable cross-module bare or
+  qualified, with or without a `use` (narrowed merged-unit rule).
   Types `i8`/`i16`/`i32`/`i64`/`u8`/`u16`/`u32`/`u64` (no
   `i128`/`u128`/`isize`/`usize`), `Bool` (`bool` also accepted),
   `()`/unit (`Unit`
   also accepted as a type name; `()` literal expression),
   `str` (spelled `str` or `String` — one type in this subset),
+  `char` (one Unicode scalar), `Bytes` (distinct owned byte buffer),
   `Array[T]` / `Array[T, N]` (indexed square spelling per GRAMMAR
   §3.3 exception; `N` length is enforced for `let`-bound array
   literals), declared struct/enum names, and the builtin angle
@@ -66,10 +100,16 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   `-9223372036854775808` via unary minus), checked conversion
   calls `i8(x)`/`u16(x)`/`u64(x)`/... (runtime range trap 101),
   ranges `lo..hi`/`lo..=hi` (only as a `for` iterable),
-  `true`/`false`, string literals and `b"..."` byte-string literals
-  (both produce `str` values here; escapes `\n \r \t \\ \" \0
-  \u{...}`; **no interpolation holes** — `{` in a string is a
-  literal character, a documented divergence from GRAMMAR §2.3),
+  `true`/`false`, string literals with interpolation holes
+  (`"{expr}"`, TX-INTERP: holes evaluate left-to-right, formatted
+  with Display for integer widths/`Bool`/`str`/`char`; `{{`/`}}`
+  are literal braces; a lone `}`/`{}`/format specifier is a
+  compile error; a hole-free string stays a plain `str`),
+  `b"..."` byte-string literals (distinct `Bytes` values, never
+  interpolate; escapes as below plus `\xNN` raw bytes), and
+  `'x'` char literals (exactly one Unicode scalar; `''` and
+  multi-scalar literals are compile errors; escapes also include
+  `\'`),
   variables, calls to named functions, struct literals
   (`Point { x: 1, y: 2 }`, shorthand `Point { x }` supported, field
   set must match the declaration exactly), array literals
@@ -84,6 +124,12 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   `str == str` / `str != str` compare contents; other string
   operators are rejected. Indexing a `str` yields its byte value
   (i64 0..=255); strings are immutable (index assignment rejected).
+  `char` supports only comparisons (`== != < <= > >=` by scalar
+  value; arithmetic and mixing with `str`/`i64` are compile
+  errors). `Bytes` indexing yields `u8`, slicing yields `Bytes`
+  (any byte boundary), and `Bytes == Bytes`/`!=` compare contents
+  (ordering/concat/index-assignment rejected; `Bytes[N]` and
+  str/`Bytes` mixing are compile errors).
   Enum values: dotted constructors `.Ctor(args)`, `.Ctor { f: e }`,
   `.Ctor`, plus the bare builtin spellings `Ok(e)`/`Err(e)`/
   `Some(e)`/`None`. Postfix `e?` unwraps a `Result<T, E>` value
@@ -95,7 +141,7 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   `Result`-returning fn (compile error otherwise).
   `match scrut { pat [| pat]* [when guard] => result, ... }` as a
   statement or expression: scrutinee evaluated once; patterns are
-  `_`, bindings, `i64`/`Bool`/`str`/`()` literals, `.Ctor` /
+  `_`, bindings, `i64`/`Bool`/`str`/`char`/`()` literals, `.Ctor` /
   `.Ctor(pats)` / `.Ctor { field: pat, .. }` constructor patterns
   (nested allowed), struct patterns `Name { f: pat, .. }`, and
   `name @ pat`. Arm-level `|` alternatives only (nested `|` is
@@ -109,14 +155,16 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
 - `print(e);` as a statement only: any integer width (mathematical
   decimal + `\n` via a runtime itoa; `u64` prints unsigned),
   `Bool` (`true`/`false` + `\n`, oracle Display),
-  or a `str` value (bytes + `\n`). Printing an `Array`/struct is
-  a compile error.
+  a `str` value (bytes + `\n`), or a `char` value (the scalar
+  itself, unquoted/unescaped + `\n`). Printing a `Bytes` value is
+  a compile error (no Display, TX-DISP); printing an
+  `Array`/struct is a compile error.
 - Intrinsics (value expressions; these names are reserved and may
   not be defined as `fn`s):
 
   | Intrinsic | Signature | Semantics (narrowed) |
   |---|---|---|
-  | `len(x)` | `str`/`Array` → `i64` | Header length: byte count for `str` (TX-LEN), element count for `Array`. |
+  | `len(x)` | `str`/`Bytes`/`Array` → `i64` | Header length: byte count for `str`/`Bytes` (TX-LEN), element count for `Array`; `len(char)` is a compile error. |
   | `bump_alloc(n)` | `i64` → `i64` (pointer) | 8-aligned bump allocation of `n` bytes from the arena below; never freed; traps 101 if `n < 0` or the arena is exhausted. |
   | `read_file(path)` | `str` → `str` | `openat(O_RDONLY)` + read loop into a fresh bump buffer; content capped at 65536 bytes; traps 101 on open/read/close error or oversize. |
   | `write_file(path, data)` | `str, str` → `i64` | `openat(O_WRONLY|O_CREAT|O_TRUNC, 0644)` + write-all + close; returns bytes written; traps 101 on any IO error. |
@@ -155,6 +203,15 @@ into a 256 KiB bump arena `mmap`ed at process entry
 string literals, which point into read-only data:
 
 - `str`: `[+0]=byte_len, [+8..]=bytes, NUL after` (NUL not counted).
+  Interpolated strings build the same layout in the arena (the
+  seed's one `str` type stands in for spec `Str`/`String`).
+- `Bytes`: identical `[+0]=byte_len, [+8..]=bytes, NUL after`
+  layout, but a distinct type (no Display, no implicit conversion
+  to/from `str`); literal buffers live in read-only data like
+  string literals and are immutable here (no index assignment).
+- `char`: the scalar's codepoint value (`0..=0x10FFFF`) in the
+  single 8-byte slot; printing/interpolation UTF-8-encode it into
+  a fresh arena buffer at runtime.
 - `Array[T]`: `[+0]=elem_count, [+8+8*i]=element slot`.
 - `struct`: field `i` at `[+8*i]`, no header.
 - `enum`/`Result`/`Option`: `[+0]=tag (variant index in
@@ -181,16 +238,19 @@ Emitted programs use only BOOT-tier syscalls (BOOTSTRAP §8.1):
 ## Excluded (rejected fail-closed; future F0/F1 work)
 
 Everything in BOOTSTRAP §3.3 plus, within §3.1, everything not
-listed above, e.g.: `use`/`pub`/modules, multiple files,
+listed above, e.g.: inline `mod name {}` submodules, glob
+imports (`use a::*;`), `pub use` re-export facades,
 `type` aliases, `const` declarations, comptime,
 generic user structs/enums/fns (`enum E<T>`, `Wrap<i64>`
 user types), traits/impls, closures,
 `scope`/`spawn`/`select`/`chan`, references
 (`&T`), tuples beyond `()`, integer widths `i128`/`u128` and
-`isize`/`usize`, `char` literals, a distinct `Bytes` type, floats,
+`isize`/`usize`, floats,
 bitwise/shift
 operators, string ordering comparisons, string interpolation
-execution, method calls (`x.len()` — use `len(x)`), labelled
+format specifiers (`{expr:...}`), `Bytes[N]`/`[u8]` view types and
+`Bytes` mutation/conversions (`from_utf8`, `push`, index
+assignment), method calls (`x.len()` — use `len(x)`), labelled
 arguments, `mut` parameters, destructuring `let` patterns,
 enum/`Result`/`Option` equality or ordering, nested `|`
 alternatives inside patterns, pattern modes (`&`/`move`/`inout`),
@@ -212,15 +272,15 @@ instead of typed.
 | F0 area (§3.1) | Seed status |
 |---|---|
 | Lexical: comments, BOM, int literals, escapes | Implemented |
-| Char literals; distinct byte-string/`Bytes` | Rejected / conflated to `str` |
-| String interpolation execution | Rejected (literal `{` divergence, documented above) |
-| `pub`/`use`/multi-file, `type` alias, `const`, comptime | Rejected |
+| Char literals; distinct byte-string/`Bytes` | Implemented narrowed (`'x'` scalar literals incl. escapes/`'\n'`/`'\u{...}'`, codepoint slot, print/interp unquoted, comparisons by scalar, `char` patterns; `len(char)`/arithmetic/str-mixing rejected, `chars(...)` iteration still rejected. `b"..."` is a distinct `Bytes` (index→`u8`, `len`=bytes, slice→`Bytes`, `==`/`!=` by contents; plain `Bytes` only — no `Bytes[N]`/`[u8]` view, no Display, no mutation/conversions) |
+| String interpolation execution | Implemented narrowed (`{expr}` holes in `str` literals only, Display for integer widths/`Bool`/`str`/`char`, strictly left-to-right, `{{`/`}}` escapes; lone `}`/`{}`/format specifiers are compile errors, `Bytes`/aggregate/`Unit` holes rejected) |
+| `pub`/`use`/multi-file, `type` alias, `const`, comptime | `pub`/`use`/multi-file implemented narrowed (multiple `.nova` inputs = one sorted translation unit; module = file path relative to the common root, dotted; `use a.b;`/item/alias forms validated and imported; `pub` items reachable cross-module bare or qualified, non-`pub` cross-module references rejected SV205-style naming the item; forward refs and cross-file mutual recursion work; duplicate declarations/modules rejected); `type` alias, `const`, comptime still rejected |
 | Non-generic `fn` | Implemented (no `mut`/receiver params, no `comptime`) |
 | `struct` named fields | Implemented (no generics; aliasing records) |
 | `enum` leading-dot variants | Implemented narrowed (tuple/struct/unit payloads; no generic user enums; variant names unique at each use site; `Ok`/`Err`/`Some`/`None` reserved for builtins) |
-| Integer widths beyond `i64`; `char` | Widths `i8`–`u64` implemented narrowed (checked ops trap 101, checked conversions, canonical 8-byte slots; literal range errors are compile errors); `i128`/`u128`/`isize`/`usize`/`char` rejected |
+| Integer widths beyond `i64`; `char` | Widths `i8`–`u64` implemented narrowed (checked ops trap 101, checked conversions, canonical 8-byte slots; literal range errors are compile errors); `char` implemented narrowed (see above); `i128`/`u128`/`isize`/`usize` rejected |
 | `Bool`, `Unit`, tuples beyond `()` | Bool/Unit implemented; tuples rejected |
-| `str` borrowed view / owned `String`/`Bytes` | One narrowed `str` type (header buffer) |
+| `str` borrowed view / owned `String`/`Bytes` | One narrowed `str` type (header buffer; `Str`/`String` conflated as before) plus a distinct `Bytes` type (same layout, no Display/conversions) |
 | `&T`/`&mut T` references | Rejected |
 | `Result`/`Ok`/`Err`/`?`/`fail` | Implemented narrowed (identity `From` only; `fail`/`?` rejected outside `Result`-returning fns; builtin `Option`/`Some`/`None` likewise) |
 | `let` patterns beyond plain identifiers | Rejected for `let` (plain idents only); richer patterns exist inside `match` only |
@@ -229,9 +289,9 @@ instead of typed.
 | `for ... in`, `defer` | Implemented narrowed (`for` over arrays/ranges with explicit bounds, immutable loop var, `continue` steps; `defer` LIFO on structured exits only — traps do not unwind defers) |
 | `;` SV201/SV202/SV203 | SV201 implemented; empty-`;` forms rejected as parse errors |
 | Calls, field access, struct literals | Implemented |
-| Index/slice with checked bounds (trap 101) | Implemented (incl. str scalar-boundary check; `..=` rejected) |
-| List literals (u8 byte buffers) | Implemented for homogeneous slots; no distinct `Bytes` |
-| `match` (alternatives/guards/@/fail arms) | Implemented narrowed (`.Ctor`/literal/bind/`_`/`@`/struct patterns, arm-level `\|` only, `when` guards, `fail` arms; **static exhaustiveness required**, guarded arms do not count) |
+| Index/slice with checked bounds (trap 101) | Implemented (incl. str scalar-boundary check; `..=` rejected; `Bytes` index→`u8` and slices split at any byte) |
+| List literals (u8 byte buffers) | Implemented for homogeneous slots; distinct `Bytes` via `b"..."` (not a list literal) |
+| `match` (alternatives/guards/@/fail arms) | Implemented narrowed (`.Ctor`/literal incl. `char`/bind/`_`/`@`/struct patterns, arm-level `\|` only, `when` guards, `fail` arms; **static exhaustiveness required**, guarded arms do not count; interpolated-string and byte-string patterns rejected) |
 | Effects `!{...}` ⊆ declared | Parsed/validated, **not enforced** |
 | Checked numerics, literal range errors, default `i64` | Implemented per width (`i8`–`u64`; literal/mixed-width errors are compile errors, runtime overflow/div0 traps 101) |
 | Concurrency spellings rejected | Implemented (rejected as outside subset) |
@@ -246,9 +306,9 @@ instead of typed.
 | `src/asm.rs` | tiny x86-64 assembler (port of `tools/elf_emitter.Assembler`) |
 | `src/elf.rs` | strict-profile ELF wrap + BS-E10 self-check of own output |
 | `src/codegen.rs` | naive stack-machine codegen over `[rbp-slot]` locals + arena intrinsics |
-| `src/lib.rs` | `compile_source(&str) -> Result<Vec<u8>, CompileError>` |
-| `src/main.rs` | CLI `s0seed [INPUT.nova\|-] [-o OUTPUT]` (exit 0/2) |
-| `examples/*.nova` | oracle fixtures (`hello`, `fib`) + `structs`/`arrays`/`strings` + `enum_match`/`option_match`/`result` (mirrors of first10 02/09/01) + `for_defer_widths` |
+| `src/lib.rs` | `compile_source(&str)`, `compile_sources(&[SourceFile])`, `compile_files(&[(PathBuf, String)])`, `modules_for_paths(...) -> Result<Vec<u8>, CompileError>` (multi-file merge + module mapping) |
+| `src/main.rs` | CLI `s0seed [INPUT.nova ...\|-] [-o OUTPUT]` (inputs sorted; exit 0/2) |
+| `examples/*.nova` | oracle fixtures (`hello`, `fib`) + `structs`/`arrays`/`strings` + `enum_match`/`option_match`/`result` (mirrors of first10 02/09/01) + `for_defer_widths` + `multi/{main,helper}` (two-file `pub`/`use` example) |
 | `tests/e2e.rs` | ELF-header, run-vs-oracle/expected, trap-101, file-IO, rejection tests |
 
 ## Build, test, run
@@ -264,6 +324,7 @@ cargo run -- examples/enum_match.nova -o /tmp/enum_match # 12 75 (first10/02)
 cargo run -- examples/result.nova -o /tmp/result # 42 (first10/01)
 cargo run -- examples/option_match.nova -o /tmp/option_match # 42 -1 (first10/09)
 cargo run -- examples/for_defer_widths.nova -o /tmp/for_defer_widths # 10 200 55 2 1 3 999
+cargo run -- examples/multi/main.nova examples/multi/helper.nova -o /tmp/multi # 42 2 198 (multi-file; any listing order)
 python3 ../../tools/elf_check.py --strict /tmp/fib
 ```
 
@@ -274,7 +335,17 @@ programs (oracle-pinned via `examples/first10` 02/09/01 and their
 SPEC-0001 Numerics, GRAMMAR §4 and SEMANTICS SM-R3/SM-R4; traps
 pin exit 101, `main` `Err` pins exit 1), and the
 checked-arithmetic, bounds, bump-allocation and file-IO cases in
-`tests/e2e.rs` compile and run with matching stdout/exit codes. Differential testing over
+`tests/e2e.rs` compile and run with matching stdout/exit codes.
+Multi-file compilation is pinned there too (two-file `pub` helper
+program via library and CLI, private-rejection SV205 cases,
+duplicate-declaration rejection, module-path mapping, shuffled-argv
+determinism, ELF-strict on multi-file output).
+String interpolation, `char`, and distinct `Bytes` are pinned in
+`tests/e2e.rs`: interpolation/`char`-print cases against the O0
+oracle (first10/05 adapted only by replacing the outside-subset
+`push_str` method with `+`; oracle `char` is a 1-codepoint `str`,
+so `char`/`str` mixing is a deliberate spec-text divergence), and
+`Bytes` against GRAMMAR §2.3/text.md (the oracle has no `b"..."`). Differential testing over
 the F0 corpus (BS-G1), effect enforcement, and any fixpoint
 statement (BS-G3/G4) remain future work; this crate is still
 **not** frozen F0 (see the checklist above).

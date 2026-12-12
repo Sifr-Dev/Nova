@@ -4,8 +4,10 @@
 //! naming the missing feature):
 //!
 //! ```text
-//! program  := (fn_decl | struct_decl)*
-//! fn_decl  := "fn" ident "(" [param ("," param)*] ")"
+//! program  := (use_decl | fn_decl | struct_decl | enum_decl)*
+//! use_decl := ["pub"] "use" path ["as" ident] ";"
+//! path     := ident (("." | "::") ident)*
+//! fn_decl  := ["pub"] "fn" ident "(" [param ("," param)*] ")"
 //!             ["->" ty] ["!{" ident ("," ident)* "}"] block
 //! struct_decl := "struct" ident "{" field ("," field)* [","] "}"
 //! param    := ident ":" ty
@@ -45,6 +47,11 @@ pub enum Ty {
     /// `str` (also spelled `String` in this narrowed subset; both
     /// names denote the same header-prefixed byte-buffer value).
     Str,
+    /// `char`: one Unicode scalar (TX-CHAR), distinct from `str`.
+    Char,
+    /// `Bytes[N]`-less plain `Bytes`: owned byte buffer (TX-OWN),
+    /// same header layout as `str` but a distinct type.
+    Bytes,
     /// `Array[elem, N]` indexed spelling (GRAMMAR SS3.3 exception);
     /// `len == None` is `Array[elem]` with a runtime length.
     Array {
@@ -68,6 +75,8 @@ impl Ty {
             Ty::Bool => "Bool".to_string(),
             Ty::Unit => "()".to_string(),
             Ty::Str => "str".to_string(),
+            Ty::Char => "char".to_string(),
+            Ty::Bytes => "Bytes".to_string(),
             Ty::Array { elem, len } => match len {
                 Some(n) => format!("Array[{}, {n}]", elem.name()),
                 None => format!("Array[{}]", elem.name()),
@@ -83,6 +92,11 @@ impl Ty {
 pub struct StructDecl {
     pub name: String,
     pub fields: Vec<(String, Ty)>,
+    /// `pub` prefix: exported from the containing module.
+    pub is_pub: bool,
+    /// Dotted module this item was declared in (file-derived in a
+    /// multi-file compilation; `""` for a single root source).
+    pub module: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +116,26 @@ pub struct EnumVariant {
 pub struct EnumDecl {
     pub name: String,
     pub variants: Vec<EnumVariant>,
+    /// `pub` prefix: exported from the containing module.
+    pub is_pub: bool,
+    /// Dotted module this item was declared in (file-derived in a
+    /// multi-file compilation; `""` for a single root source).
+    pub module: String,
+}
+
+/// A `use a.b;` / `use a::b as x;` declaration (GRAMMAR SS3):
+/// `path` is the dotted/`::` module (or module+item) path in
+/// segments; `alias` is an optional `as` name. Resolution against
+/// the compilation unit's modules happens in codegen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UseDecl {
+    pub path: Vec<String>,
+    pub alias: Option<String>,
+    /// `[pub] use`: parsed; in this narrowed seed it behaves as a
+    /// plain `use` (no re-export facade beyond the item's own `pub`).
+    pub is_pub: bool,
+    /// Dotted module of the file containing this declaration.
+    pub module: String,
 }
 
 /// Payload/argument form of a constructor expression.
@@ -130,6 +164,7 @@ pub enum Pattern {
     Int(i64),
     Bool(bool),
     Str(String),
+    Char(char),
     Unit,
     Ctor { name: String, args: PatternCtorArgs },
     Struct {
@@ -162,6 +197,11 @@ pub struct FnDecl {
     pub name: String,
     pub params: Vec<Param>,
     pub ret: Option<Ty>,
+    /// `pub` prefix: exported from the containing module.
+    pub is_pub: bool,
+    /// Dotted module this item was declared in (file-derived in a
+    /// multi-file compilation; `""` for a single root source).
+    pub module: String,
     /// Effect atoms from a trailing `!{...}`, if present. Parsed here;
     /// membership in the F0 atom whitelist is checked in codegen and
     /// effects are otherwise not enforced (documented limitation).
@@ -241,6 +281,13 @@ pub enum Else {
     If(Box<Expr>),
 }
 
+/// One segment of an interpolated string (see `Expr::Interp`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum InterpPart {
+    Lit(String),
+    Hole(Box<Expr>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Int(i64),
@@ -266,9 +313,15 @@ pub enum Expr {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
     },
-    /// Plain string / byte-string literal (no interpolation holes in
-    /// this subset; `{` is a literal character).
+    /// Plain string literal (no interpolation holes).
     Str(String),
+    /// `'x'` char literal: one Unicode scalar (TX-CHAR).
+    Char(char),
+    /// `b"..."` byte-string literal: distinct `Bytes` value.
+    Bytes(Vec<u8>),
+    /// Interpolated string `"...{expr}..."` (TX-INTERP): parts in
+    /// source order; holes evaluate left-to-right with Display.
+    Interp(Vec<InterpPart>),
     Var(String),
     /// `base.field` (struct field access).
     Field {
@@ -321,15 +374,23 @@ pub struct Program {
     pub fns: Vec<FnDecl>,
     pub structs: Vec<StructDecl>,
     pub enums: Vec<EnumDecl>,
+    /// All `use` declarations merged from the compilation unit's
+    /// files (each tagged with its importing module).
+    pub uses: Vec<UseDecl>,
+    /// Every module in the compilation unit (set by the multi-file
+    /// driver in `lib.rs`; empty for a directly parsed program, in
+    /// which case modules are inferred from item owners). Keeps a
+    /// file with no items (e.g. comments only) a known module.
+    pub modules: Vec<String>,
 }
 
 /// Identifiers that are keywords/features outside this subset; using
 /// one as a value is rejected with a feature-naming error instead of
 /// being silently treated as a variable.
 const OUTSIDE_SUBSET_IDENTS: &[&str] = &[
-    "impl", "trait", "type", "use", "pub", "const",
+    "impl", "trait", "type", "const",
     "scope", "spawn", "select", "shield", "chan", "async", "await", "loop", "unsafe",
-    "extern", "dyn", "as", "where", "ref", "move",
+    "extern", "dyn", "where", "ref", "move",
 ];
 
 struct Parser {
@@ -349,6 +410,9 @@ impl Parser {
     fn peek_at(&self, n: usize) -> &Kind {
         let idx = (self.pos + n).min(self.toks.len() - 1);
         &self.toks[idx].kind
+    }
+    fn token_at(&self, idx: usize) -> &Kind {
+        &self.toks[idx.min(self.toks.len() - 1)].kind
     }
     fn offset(&self) -> usize {
         self.toks[self.pos.min(self.toks.len() - 1)].pos
@@ -389,23 +453,69 @@ impl Parser {
         let mut fns = Vec::new();
         let mut structs = Vec::new();
         let mut enums = Vec::new();
+        let mut uses = Vec::new();
         while self.peek() != &Kind::Eof {
-            if self.peek() == &Kind::StructKw {
-                structs.push(self.parse_struct()?);
-            } else if self.peek() == &Kind::EnumKw {
-                enums.push(self.parse_enum()?);
-            } else {
-                fns.push(self.parse_fn()?);
+            let is_pub = self.eat(&Kind::PubKw);
+            match self.peek().clone() {
+                Kind::UseKw => uses.push(self.parse_use(is_pub)?),
+                Kind::StructKw => structs.push(self.parse_struct(is_pub)?),
+                Kind::EnumKw => enums.push(self.parse_enum(is_pub)?),
+                Kind::Fn => fns.push(self.parse_fn(is_pub)?),
+                _ => {
+                    if is_pub {
+                        return Err(self.err(format!(
+                            "expected `use`, `fn`, `struct`, or `enum` after `pub`, found {}",
+                            self.peek().describe()
+                        )));
+                    }
+                    fns.push(self.parse_fn(false)?);
+                }
             }
         }
         Ok(Program {
             fns,
             structs,
             enums,
+            uses,
+            modules: Vec::new(),
         })
     }
 
-    fn parse_enum(&mut self) -> Result<EnumDecl> {
+    /// `use` path segments separated by `.` or `::` (both spell the
+    /// same dotted module path in this seed).
+    fn parse_module_path(&mut self) -> Result<Vec<String>> {
+        let mut segs = vec![self.ident()?];
+        loop {
+            if self.eat(&Kind::Dot) {
+                segs.push(self.ident()?);
+            } else if *self.peek() == Kind::Colon && self.peek_at(1) == &Kind::Colon {
+                self.pos += 2;
+                segs.push(self.ident()?);
+            } else {
+                break;
+            }
+        }
+        Ok(segs)
+    }
+
+    fn parse_use(&mut self, is_pub: bool) -> Result<UseDecl> {
+        self.expect(&Kind::UseKw, "`use`")?;
+        let path = self.parse_module_path()?;
+        let alias = if self.eat(&Kind::AsKw) {
+            Some(self.ident()?)
+        } else {
+            None
+        };
+        self.expect(&Kind::Semi, "`;` after `use` declaration")?;
+        Ok(UseDecl {
+            path,
+            alias,
+            is_pub,
+            module: String::new(),
+        })
+    }
+
+    fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl> {
         self.expect(&Kind::EnumKw, "`enum`")?;
         let name = self.ident()?;
         if self.peek() == &Kind::Lt {
@@ -481,10 +591,15 @@ impl Parser {
                 "enum `{name}` has no variants (empty enums are outside the S0 subset)"
             )));
         }
-        Ok(EnumDecl { name, variants })
+        Ok(EnumDecl {
+            name,
+            variants,
+            is_pub,
+            module: String::new(),
+        })
     }
 
-    fn parse_struct(&mut self) -> Result<StructDecl> {
+    fn parse_struct(&mut self, is_pub: bool) -> Result<StructDecl> {
         self.expect(&Kind::StructKw, "`struct`")?;
         let name = self.ident()?;
         self.expect(&Kind::LBrace, "`{` after struct name")?;
@@ -509,10 +624,15 @@ impl Parser {
                 "struct `{name}` has no fields (empty structs are outside the S0 subset)"
             )));
         }
-        Ok(StructDecl { name, fields })
+        Ok(StructDecl {
+            name,
+            fields,
+            is_pub,
+            module: String::new(),
+        })
     }
 
-    fn parse_fn(&mut self) -> Result<FnDecl> {
+    fn parse_fn(&mut self, is_pub: bool) -> Result<FnDecl> {
         if !self.eat(&Kind::Fn) {
             return Err(self.err(format!(
                 "outside the S0 subset: only `fn` declarations are supported, found {}",
@@ -563,6 +683,8 @@ impl Parser {
             name,
             params,
             ret,
+            is_pub,
+            module: String::new(),
             effects,
             body,
         })
@@ -614,6 +736,11 @@ impl Parser {
                 err: Box::new(err),
             });
         }
+        if name == "Bytes" && self.peek() == &Kind::LBracket {
+            return Err(self.err(
+                "outside the S0 subset: sized `Bytes[N]` is not supported (only the plain `Bytes` type; byte strings from `b\"...\"` are length-checked at runtime)",
+            ));
+        }
         if name == "Option" && self.peek() == &Kind::Lt {
             self.pos += 1;
             let elem = self.parse_ty()?;
@@ -627,14 +754,29 @@ impl Parser {
                 "outside the S0 subset: generic type `{name}<...>` is not supported (only Result<T, E> and Option<T> angle generics)"
             )));
         }
-        while self.peek() == &Kind::Colon && self.peek_at(1) == &Kind::Colon {
-            let seg = match self.peek_at(2).clone() {
-                Kind::Ident(s) => s,
-                _ => return Err(self.err("expected identifier after `::` in type")),
-            };
-            self.pos += 3;
-            name.push_str("::");
-            name.push_str(&seg);
+        // Qualified type path: `a::b::Point` and dotted `a.b.Point`
+        // both canonicalise to the `::` spelling.
+        loop {
+            if self.peek() == &Kind::Colon && self.peek_at(1) == &Kind::Colon {
+                let seg = match self.peek_at(2).clone() {
+                    Kind::Ident(s) => s,
+                    _ => return Err(self.err("expected identifier after `::` in type")),
+                };
+                self.pos += 3;
+                name.push_str("::");
+                name.push_str(&seg);
+            } else if self.peek() == &Kind::Dot {
+                match self.peek_at(1).clone() {
+                    Kind::Ident(s) => {
+                        self.pos += 2;
+                        name.push_str("::");
+                        name.push_str(&s);
+                    }
+                    _ => break,
+                }
+            } else {
+                break;
+            }
         }
         Ok(match name.as_str() {
             "i64" => Ty::I64,
@@ -648,6 +790,8 @@ impl Parser {
             "Bool" | "bool" => Ty::Bool,
             "Unit" => Ty::Unit,
             "str" | "String" => Ty::Str,
+            "char" => Ty::Char,
+            "Bytes" => Ty::Bytes,
             _ => Ty::Other(name),
         })
     }
@@ -1030,6 +1174,123 @@ impl Parser {
         }
     }
 
+    /// Sub-parse one interpolation hole's raw source as a single
+    /// expression (TX-INTERP); trailing tokens (e.g. a format spec
+    /// `{expr:...}`) are rejected.
+    fn parse_hole(&self, src: &str) -> Result<Expr> {
+        let wrap = |e: CompileError| parse_error(format!("bad interpolation hole {{{src}}}: {}", e.0), 0);
+        let toks = crate::lexer::lex(src).map_err(wrap)?;
+        let mut sub = Parser {
+            toks,
+            pos: 0,
+            struct_names: self.struct_names.clone(),
+        };
+        let expr = sub.parse_expr().map_err(wrap)?;
+        if sub.peek() != &Kind::Eof {
+            return Err(parse_error(
+                format!(
+                    "bad interpolation hole {{{src}}}: unexpected {} (format specifiers are not supported)",
+                    sub.peek().describe()
+                ),
+                0,
+            ));
+        }
+        Ok(expr)
+    }
+
+    fn parse_interpolated(&self, parts: &[crate::lexer::StrPart]) -> Result<Expr> {
+        let mut out: Vec<InterpPart> = Vec::new();
+        for part in parts {
+            match part {
+                crate::lexer::StrPart::Lit(s) => out.push(InterpPart::Lit(s.clone())),
+                crate::lexer::StrPart::Hole(src) => {
+                    out.push(InterpPart::Hole(Box::new(self.parse_hole(src)?)))
+                }
+            }
+        }
+        Ok(Expr::Interp(out))
+    }
+
+    /// Scan `ident (("." | "::") ident)*` starting at token index
+    /// `start` (which must hold the first segment) without moving
+    /// `pos`. Returns `(segments, index_after_last)`.
+    fn scan_path_segments(&self, start: usize) -> Option<(Vec<String>, usize)> {
+        let first = match self.token_at(start).clone() {
+            Kind::Ident(s) => s,
+            _ => return None,
+        };
+        let mut segs = vec![first];
+        let mut i = start + 1;
+        loop {
+            if *self.token_at(i) == Kind::Dot {
+                match self.token_at(i + 1).clone() {
+                    Kind::Ident(s) => {
+                        segs.push(s);
+                        i += 2;
+                    }
+                    _ => break,
+                }
+            } else if *self.token_at(i) == Kind::Colon
+                && *self.token_at(i + 1) == Kind::Colon
+            {
+                match self.token_at(i + 2).clone() {
+                    Kind::Ident(s) => {
+                        segs.push(s);
+                        i += 3;
+                    }
+                    _ => break,
+                }
+            } else {
+                break;
+            }
+        }
+        Some((segs, i))
+    }
+
+    /// Call arguments after the opening `(` has been consumed.
+    fn parse_call_args(&mut self) -> Result<Vec<Expr>> {
+        let mut args = Vec::new();
+        if self.peek() != &Kind::RParen {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.eat(&Kind::Comma) {
+                    break;
+                }
+                if self.peek() == &Kind::RParen {
+                    break;
+                }
+            }
+        }
+        self.expect(&Kind::RParen, "`)` after call arguments")?;
+        Ok(args)
+    }
+
+    /// Struct-literal fields after the opening `{` has been consumed.
+    fn parse_struct_lit_fields(
+        &mut self,
+    ) -> Result<Vec<(String, Expr)>> {
+        let mut fields = Vec::new();
+        if self.peek() != &Kind::RBrace {
+            loop {
+                let fname = self.ident()?;
+                let fexpr = if self.eat(&Kind::Colon) {
+                    self.parse_expr()?
+                } else {
+                    Expr::Var(fname.clone()) // shorthand
+                };
+                fields.push((fname, fexpr));
+                if !self.eat(&Kind::Comma) {
+                    break;
+                }
+                if self.peek() == &Kind::RBrace {
+                    break;
+                }
+            }
+        }
+        self.expect(&Kind::RBrace, "`}` after struct literal fields")?;
+        Ok(fields)
+    }
+
     fn parse_primary(&mut self) -> Result<Expr> {
         match self.peek().clone() {
             Kind::Int(mag) => {
@@ -1049,6 +1310,18 @@ impl Parser {
                 self.pos += 1;
                 Ok(Expr::Str(s))
             }
+            Kind::StrInterp(parts) => {
+                self.pos += 1;
+                self.parse_interpolated(&parts)
+            }
+            Kind::ByteStr(bytes) => {
+                self.pos += 1;
+                Ok(Expr::Bytes(bytes))
+            }
+            Kind::Char(c) => {
+                self.pos += 1;
+                Ok(Expr::Char(c))
+            }
             Kind::TrueLit => {
                 self.pos += 1;
                 Ok(Expr::Bool(true))
@@ -1064,43 +1337,36 @@ impl Parser {
                     )));
                 }
                 self.pos += 1;
-                if self.struct_names.contains(&name) && self.peek() == &Kind::LBrace {
-                    self.pos += 1; // `{`
-                    let mut fields = Vec::new();
-                    if self.peek() != &Kind::RBrace {
-                        loop {
-                            let fname = self.ident()?;
-                            let fexpr = if self.eat(&Kind::Colon) {
-                                self.parse_expr()?
-                            } else {
-                                Expr::Var(fname.clone()) // shorthand
-                            };
-                            fields.push((fname, fexpr));
-                            if !self.eat(&Kind::Comma) {
-                                break;
-                            }
-                            if self.peek() == &Kind::RBrace {
-                                break;
-                            }
+                // Qualified path `a.b::item(...)` / `a.b::Struct { .. }`:
+                // only committed when the path is followed by `(` (call)
+                // or by `{` after a known struct name (struct literal);
+                // otherwise rewind so plain field access (`p.x`) parses
+                // as before.
+                if let Some((segs, after)) = self.scan_path_segments(self.pos - 1) {
+                    if segs.len() > 1 {
+                        let joined = segs.join("::");
+                        let last = segs.last().unwrap().clone();
+                        if *self.token_at(after) == Kind::LBrace
+                            && self.struct_names.contains(&last)
+                        {
+                            self.pos = after + 1; // consume `{`
+                            let fields = self.parse_struct_lit_fields()?;
+                            return Ok(Expr::StructLit { name: joined, fields });
+                        }
+                        if *self.token_at(after) == Kind::LParen {
+                            self.pos = after + 1; // consume `(`
+                            let args = self.parse_call_args()?;
+                            return Ok(Expr::Call { name: joined, args });
                         }
                     }
-                    self.expect(&Kind::RBrace, "`}` after struct literal fields")?;
+                }
+                if self.struct_names.contains(&name) && self.peek() == &Kind::LBrace {
+                    self.pos += 1; // `{`
+                    let fields = self.parse_struct_lit_fields()?;
                     return Ok(Expr::StructLit { name, fields });
                 }
                 if self.eat(&Kind::LParen) {
-                    let mut args = Vec::new();
-                    if self.peek() != &Kind::RParen {
-                        loop {
-                            args.push(self.parse_expr()?);
-                            if !self.eat(&Kind::Comma) {
-                                break;
-                            }
-                            if self.peek() == &Kind::RParen {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(&Kind::RParen, "`)` after call arguments")?;
+                    let args = self.parse_call_args()?;
                     Ok(Expr::Call { name, args })
                 } else {
                     Ok(Expr::Var(name))
@@ -1369,6 +1635,16 @@ impl Parser {
                 self.pos += 1;
                 Ok(Pattern::Str(s))
             }
+            Kind::Char(c) => {
+                self.pos += 1;
+                Ok(Pattern::Char(c))
+            }
+            Kind::StrInterp(_) => Err(self.err(
+                "string interpolation is not allowed in a pattern in the S0 subset",
+            )),
+            Kind::ByteStr(_) => Err(self.err(
+                "byte-string literals are not allowed in a pattern in the S0 subset (no `Bytes` patterns)",
+            )),
             Kind::TrueLit => {
                 self.pos += 1;
                 Ok(Pattern::Bool(true))
@@ -1395,6 +1671,21 @@ impl Parser {
                 self.pos += 1;
                 if name == "_" {
                     return Ok(Pattern::Wildcard);
+                }
+                // Qualified `a.b::Struct { ... }` pattern.
+                if let Some((segs, after)) = self.scan_path_segments(self.pos - 1) {
+                    if segs.len() > 1
+                        && *self.token_at(after) == Kind::LBrace
+                        && self.struct_names.contains(segs.last().unwrap())
+                    {
+                        self.pos = after;
+                        let (fields, rest) = self.parse_struct_pattern_fields()?;
+                        return Ok(Pattern::Struct {
+                            name: segs.join("::"),
+                            fields,
+                            rest,
+                        });
+                    }
                 }
                 if self.struct_names.contains(&name) && self.peek() == &Kind::LBrace {
                     let (fields, rest) = self.parse_struct_pattern_fields()?;
@@ -1431,11 +1722,24 @@ impl Parser {
 }
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
-    let mut struct_names = Vec::new();
+    parse_with_known_struct_names(tokens, &[])
+}
+
+/// Like [`parse`], but additionally aware of struct names declared
+/// in *other* files of the same compilation unit, so a cross-file
+/// struct literal/pattern (`Point { .. }`, `helper::Point { .. }`)
+/// parses in the file that uses (not declares) the struct.
+pub fn parse_with_known_struct_names(
+    tokens: Vec<Token>,
+    extra_struct_names: &[String],
+) -> Result<Program> {
+    let mut struct_names: Vec<String> = extra_struct_names.to_vec();
     for w in tokens.windows(2) {
         if w[0].kind == Kind::StructKw {
             if let Kind::Ident(n) = &w[1].kind {
-                struct_names.push(n.clone());
+                if !struct_names.contains(n) {
+                    struct_names.push(n.clone());
+                }
             }
         }
     }
@@ -1483,6 +1787,36 @@ mod tests {
             }
             other => panic!("unexpected tail: {other:?}"),
         }
+    }
+
+    #[test]
+    fn pub_and_use_parse() {
+        let prog = parse_src(
+            "use helper; use util::math as m; pub use a.b::Thing as T; \
+             pub fn f(x: i64) -> i64 { return x; } \
+             pub struct P { x: i64 } pub enum E { .A } \
+             fn main() { print(helper::f(1)); print(a.b::f(2)); \
+                         let p: m::P = m::P { x: 1 }; print(p.x); }",
+        )
+        .unwrap();
+        assert_eq!(prog.uses.len(), 3);
+        assert_eq!(prog.uses[0].path, vec!["helper".to_string()]);
+        assert_eq!(prog.uses[1].path, vec!["util".to_string(), "math".to_string()]);
+        assert_eq!(prog.uses[1].alias.as_deref(), Some("m"));
+        assert!(prog.uses[2].is_pub);
+        assert!(prog.fns[0].is_pub);
+        assert!(prog.structs[0].is_pub);
+        assert!(prog.enums[0].is_pub);
+        // Qualified call names canonicalise to `::` spelling.
+        match &prog.fns[1].body.stmts[0] {
+            Stmt::ExprStmt(Expr::Call { args, .. }) => match &args[0] {
+                Expr::Call { name, .. } => assert_eq!(name, "helper::f"),
+                other => panic!("unexpected arg: {other:?}"),
+            },
+            other => panic!("unexpected stmt: {other:?}"),
+        }
+        assert!(parse_src("pub let x: i64 = 1; fn main() { }").is_err());
+        assert!(parse_src("use helper fn main() { }").is_err());
     }
 
     #[test]

@@ -1,8 +1,12 @@
-//! `s0seed` CLI: `s0seed INPUT.nova [-o OUTPUT]`
+//! `s0seed` CLI: `s0seed INPUT.nova... [-o OUTPUT]`
 //!
-//! Mirrors the Python `codegen` CLI conventions: input `-` (or
-//! omitted) reads stdin and then `-o` is required; without `-o` the
-//! output defaults to the input name minus its `.nova` suffix.
+//! Mirrors the Python `codegen` CLI conventions: input `-` (alone)
+//! reads stdin and then `-o` is required; without `-o` the output
+//! defaults to the first (sorted) input name minus its `.nova`
+//! suffix. Multiple `.nova` inputs form one translation unit and
+//! are sorted bytewise before use, so listing order never affects
+//! the artifact; each file's dotted module is its path relative to
+//! the common root of all inputs (see `s0seed::modules_for_paths`).
 //! Exit codes: 0 compiled (prints `ok: <output>`); 2 usage/IO,
 //! parse error, or outside-subset construct (message on stderr, no
 //! output published).
@@ -28,17 +32,24 @@ fn default_output_path(input: &Path) -> PathBuf {
 
 fn usage(msg: &str) -> u8 {
     eprintln!("s0seed: {msg}");
-    eprintln!("usage: s0seed [INPUT.nova | -] [-o OUTPUT]");
+    eprintln!("usage: s0seed [INPUT.nova ... | -] [-o OUTPUT]");
     2
 }
 
 fn run() -> u8 {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut input: Option<String> = None;
+    let mut inputs: Vec<String> = Vec::new();
     let mut output: Option<String> = None;
+    let mut only_inputs = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].clone();
+        if only_inputs {
+            inputs.push(arg);
+            i += 1;
+            continue;
+        }
+        match arg.as_str() {
             "-o" | "--output" => {
                 i += 1;
                 match args.get(i) {
@@ -50,52 +61,75 @@ fn run() -> u8 {
                 output = Some(s["--output=".len()..].to_string());
             }
             "-h" | "--help" => {
-                println!("usage: s0seed [INPUT.nova | -] [-o OUTPUT]");
+                println!("usage: s0seed [INPUT.nova ... | -] [-o OUTPUT]");
                 return 0;
             }
+            "--" => {
+                only_inputs = true;
+            }
             s => {
-                if input.is_some() {
-                    return usage("multiple input files given");
-                }
-                input = Some(s.to_string());
+                inputs.push(s.to_string());
             }
         }
         i += 1;
     }
-    let input = input.unwrap_or_else(|| "-".to_string());
+    if inputs.is_empty() {
+        inputs.push("-".to_string());
+    }
+    if inputs.iter().any(|s| s == "-") && inputs.len() > 1 {
+        return usage("`-` (stdin) cannot be combined with file inputs");
+    }
+    // Sorted explicit order: duplicates after sorting are a usage error.
+    let mut sorted = inputs.clone();
+    sorted.sort();
+    for w in sorted.windows(2) {
+        if w[0] == w[1] {
+            return usage(&format!("duplicate input file `{}`", w[0]));
+        }
+    }
+    let inputs = sorted;
 
-    let source = if input == "-" {
+    let bytes = if inputs.len() == 1 && inputs[0] == "-" {
         if output.is_none() {
             return usage("-o/--output is required when reading from stdin");
         }
         let mut buf = String::new();
         match std::io::stdin().read_to_string(&mut buf) {
-            Ok(_) => buf,
+            Ok(_) => {}
             Err(e) => {
                 eprintln!("error: cannot read stdin: {e}");
                 return 2;
             }
+        };
+        match s0seed::compile_source(&buf) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
         }
     } else {
-        match std::fs::read_to_string(&input) {
-            Ok(s) => s,
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        for input in &inputs {
+            match std::fs::read_to_string(input) {
+                Ok(s) => files.push((PathBuf::from(input), s)),
+                Err(e) => {
+                    eprintln!("error: cannot read {input}: {e}");
+                    return 2;
+                }
+            }
+        }
+        match s0seed::compile_files(&files) {
+            Ok(b) => b,
             Err(e) => {
-                eprintln!("error: cannot read {input}: {e}");
+                eprintln!("{e}");
                 return 2;
             }
         }
     };
-
-    let bytes = match s0seed::compile_source(&source) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
-    };
     let out: PathBuf = match &output {
         Some(o) => PathBuf::from(o),
-        None => default_output_path(Path::new(&input)),
+        None => default_output_path(Path::new(&inputs[0])),
     };
     if let Err(e) = std::fs::write(&out, &bytes) {
         eprintln!("error: cannot write {}: {e}", out.display());

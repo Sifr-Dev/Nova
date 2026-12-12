@@ -1,0 +1,11 @@
+pub fn add_one(x: i64) -> i64 {
+    return x + 1;
+}
+
+fn secret() -> i64 {
+    return 99;
+}
+
+pub fn twice_secret() -> i64 {
+    return secret() * 2;
+}

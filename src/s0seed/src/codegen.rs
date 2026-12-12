@@ -53,10 +53,11 @@
 
 use crate::asm::*;
 use crate::parser::{
-    BinOp, Block, CtorArgs, DeferBody, Else, Expr, FnDecl, MatchArm, Pattern, PatternCtorArgs,
-    Program, Stmt, Ty, UnaryOp, VariantPayload,
+    BinOp, Block, CtorArgs, DeferBody, Else, Expr, FnDecl, InterpPart, MatchArm, Pattern,
+    PatternCtorArgs, Program, Stmt, Ty, UnaryOp, VariantPayload,
 };
 use crate::{codegen_error, Result};
+use std::collections::{BTreeMap, BTreeSet};
 
 const ENTRY_LABEL: &str = "__s0_entry";
 const TRAP_LABEL: &str = "__s0_trap";
@@ -117,6 +118,12 @@ enum TyKind {
     Bool,
     Unit,
     Str,
+    /// `char`: one Unicode scalar stored as its codepoint value in
+    /// the 8-byte slot (TX-CHAR). Distinct from `str`/`i64`.
+    Char,
+    /// `Bytes`: header-prefixed byte buffer, same layout as `Str`
+    /// but a distinct type with no Display (TX-OWN/TX-DISP).
+    Bytes,
     Array(Box<TyKind>),
     Struct(String),
     Enum(String),
@@ -297,8 +304,15 @@ impl EnumInfo {
 
 const RESERVED_TYPE_NAMES: &[&str] = &[
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "Bool", "bool",
-    "Unit", "str", "String", "Array", "Result", "Option",
+    "Unit", "str", "String", "char", "Bytes", "Array", "Result", "Option",
 ];
+
+/// Bare item name of a possibly qualified reference
+/// (`a.b::Point` -> `Point`); the merged translation unit has one
+/// namespace, so bare names are unambiguous after module checks.
+fn bare_item_name(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
 
 fn resolve_ty(
     ty: &Ty,
@@ -315,6 +329,8 @@ fn resolve_ty(
         Ty::Bool => Ok(TyKind::Bool),
         Ty::Unit => Ok(TyKind::Unit),
         Ty::Str => Ok(TyKind::Str),
+        Ty::Char => Ok(TyKind::Char),
+        Ty::Bytes => Ok(TyKind::Bytes),
         Ty::Array { elem, .. } => Ok(TyKind::Array(Box::new(resolve_ty(
             elem,
             struct_names,
@@ -332,10 +348,13 @@ fn resolve_ty(
             what,
         )?))),
         Ty::Other(name) => {
-            if struct_names.iter().any(|n| n == name) {
-                Ok(TyKind::Struct(name.clone()))
-            } else if enum_names.iter().any(|n| n == name) {
-                Ok(TyKind::Enum(name.clone()))
+            // Qualified `a.b::Point` types normalise to their bare
+            // item name here (visibility was checked earlier).
+            let bare = bare_item_name(name);
+            if struct_names.iter().any(|n| n == bare) {
+                Ok(TyKind::Struct(bare.to_string()))
+            } else if enum_names.iter().any(|n| n == bare) {
+                Ok(TyKind::Enum(bare.to_string()))
             } else if name == "Result" || name == "Option" {
                 Err(codegen_error(format!(
                     "outside the S0 subset: {what} has bare type `{name}` (use `{}`)",
@@ -347,7 +366,7 @@ fn resolve_ty(
                 )))
             } else {
                 Err(codegen_error(format!(
-                    "outside the S0 subset: {what} has type `{name}` (only i8/i16/i32/i64/u8/u16/u32/u64/Bool/()/str/Array[...]/declared structs/enums/Result<..>/Option<..> supported)"
+                    "outside the S0 subset: {what} has type `{name}` (only i8/i16/i32/i64/u8/u16/u32/u64/Bool/()/str/char/Bytes/Array[...]/declared structs/enums/Result<..>/Option<..> supported)"
                 )))
             }
         }
@@ -362,9 +381,16 @@ fn build_enum_registry(
     let mut out: EnumRegistry = Vec::new();
     for e in &prog.enums {
         if out.iter().any(|(n, _)| n == &e.name) {
+            let first = prog
+                .enums
+                .iter()
+                .find(|x| x.name == e.name && !std::ptr::eq(x, &e))
+                .map(|x| module_display(&x.module));
             return Err(codegen_error(format!(
-                "duplicate enum `{}` declaration",
-                e.name
+                "duplicate enum `{}` declaration in modules `{}` and `{}`",
+                e.name,
+                first.as_deref().unwrap_or("<unknown>"),
+                module_display(&e.module)
             )));
         }
         if struct_names.iter().any(|n| n == &e.name) {
@@ -457,9 +483,16 @@ fn build_registry(prog: &Program, enum_names: &[String]) -> Result<StructRegistr
     let mut out: StructRegistry = Vec::new();
     for s in &prog.structs {
         if out.iter().any(|(n, _)| n == &s.name) {
+            let first = prog
+                .structs
+                .iter()
+                .find(|x| x.name == s.name && !std::ptr::eq(x, &s))
+                .map(|x| module_display(&x.module));
             return Err(codegen_error(format!(
-                "duplicate struct `{}` declaration",
-                s.name
+                "duplicate struct `{}` declaration in modules `{}` and `{}`",
+                s.name,
+                first.as_deref().unwrap_or("<unknown>"),
+                module_display(&s.module)
             )));
         }
         if enum_names.iter().any(|n| n == &s.name) {
@@ -732,6 +765,14 @@ fn validate_defer_expr(expr: &Expr, loop_depth: usize) -> Result<()> {
             validate_defer_expr(lo, loop_depth)?;
             validate_defer_expr(hi, loop_depth)
         }
+        Expr::Interp(parts) => {
+            for part in parts {
+                if let InterpPart::Hole(e) = part {
+                    validate_defer_expr(e, loop_depth)?;
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -796,6 +837,13 @@ fn count_lets_expr(expr: &Expr) -> usize {
             fields.iter().map(|(_, e)| count_lets_expr(e)).sum()
         }
         Expr::Unit => 0,
+        Expr::Interp(parts) => parts
+            .iter()
+            .map(|p| match p {
+                InterpPart::Lit(_) => 0,
+                InterpPart::Hole(e) => count_lets_expr(e),
+            })
+            .sum(),
         Expr::Range { lo, hi, .. } => count_lets_expr(lo) + count_lets_expr(hi),
         Expr::Fail(e) | Expr::Try(e) => count_lets_expr(e),
         Expr::Ctor { args, .. } => match args {
@@ -824,7 +872,8 @@ fn count_lets_expr(expr: &Expr) -> usize {
 
 fn count_pattern_binds(pat: &Pattern) -> usize {
     match pat {
-        Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) | Pattern::Str(_) | Pattern::Unit => 0,
+        Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) | Pattern::Str(_)
+        | Pattern::Char(_) | Pattern::Unit => 0,
         Pattern::Bind(_) => 1,
         Pattern::At { sub, .. } => 1 + count_pattern_binds(sub),
         Pattern::Ctor { args, .. } => match args {
@@ -862,6 +911,693 @@ fn ctor_form_fits(v: &VariantInfo, form: &CtorArgs) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------
+// Multi-file module resolution + basic `pub` visibility (narrowed).
+//
+// One translation unit, one bare namespace: every file's items are
+// merged, so a bare name resolves to the single declaration of that
+// name. Modules only gate *reach*: an item declared without `pub`
+// in another module may not be referenced (bare, qualified, in a
+// type, or via `use`) — violations are SV205-style codegen errors
+// naming the item. `pub` items are reachable cross-module bare or
+// qualified (`helper::x`, `a.b::x`, dotted source spellings are
+// canonicalised to `::` by the parser). `use a.b;` must resolve to
+// a module (or module+item) in the unit and imports that module's
+// `pub` items bare into the importing file; `use a.b as x;` binds
+// `x` as a module alias for qualified paths; `use a.b::item as y;`
+// binds the (pub, cross-module) item as `y`. Normalisation rewrites
+// qualified/aliased references to bare item names in a cloned
+// program before the ordinary validation/codegen path.
+
+fn module_display(module: &str) -> String {
+    if module.is_empty() {
+        "<root>".to_string()
+    } else {
+        module.to_string()
+    }
+}
+
+fn sv205_error(msg: String) -> crate::CompileError {
+    codegen_error(format!("SV205: {msg}"))
+}
+
+#[derive(Debug, Clone)]
+struct ItemInfo {
+    kind: &'static str,
+    module: String,
+    is_pub: bool,
+}
+
+struct ModuleIndex {
+    modules: BTreeSet<String>,
+    fns: Vec<(String, ItemInfo)>,
+    structs: Vec<(String, ItemInfo)>,
+    enums: Vec<(String, ItemInfo)>,
+    /// (variant, enum name, enum module, enum is_pub)
+    enum_variants: Vec<(String, String, String, bool)>,
+}
+
+impl ModuleIndex {
+    fn find(&self, kind: &str, bare: &str) -> Option<ItemInfo> {
+        let found = match kind {
+            "fn" => self.fns.iter().find(|(n, _)| n == bare),
+            "struct" => self.structs.iter().find(|(n, _)| n == bare),
+            "enum" => self.enums.iter().find(|(n, _)| n == bare),
+            // "type": struct or enum (one namespace, but be permissive here;
+            // later validation reports the real collision).
+            _ => self
+                .structs
+                .iter()
+                .find(|(n, _)| n == bare)
+                .or_else(|| self.enums.iter().find(|(n, _)| n == bare)),
+        };
+        found.map(|(_, info)| info.clone())
+    }
+
+    fn find_in_module(&self, module: &str, bare: &str) -> Option<ItemInfo> {
+        self.fns
+            .iter()
+            .chain(self.structs.iter())
+            .chain(self.enums.iter())
+            .find(|(n, info)| n == bare && info.module == module)
+            .map(|(_, info)| info.clone())
+    }
+
+    fn items_in_module(&self, module: &str) -> Vec<(String, ItemInfo)> {
+        self.fns
+            .iter()
+            .chain(self.structs.iter())
+            .chain(self.enums.iter())
+            .filter(|(_, info)| info.module == module)
+            .cloned()
+            .collect()
+    }
+}
+
+fn build_module_index(prog: &Program) -> ModuleIndex {
+    let mut modules = BTreeSet::new();
+    let mut fns = Vec::new();
+    let mut structs = Vec::new();
+    let mut enums = Vec::new();
+    let mut enum_variants = Vec::new();
+    for f in &prog.fns {
+        modules.insert(f.module.clone());
+        fns.push((
+            f.name.clone(),
+            ItemInfo {
+                kind: "fn",
+                module: f.module.clone(),
+                is_pub: f.is_pub,
+            },
+        ));
+    }
+    for s in &prog.structs {
+        modules.insert(s.module.clone());
+        structs.push((
+            s.name.clone(),
+            ItemInfo {
+                kind: "struct",
+                module: s.module.clone(),
+                is_pub: s.is_pub,
+            },
+        ));
+    }
+    for e in &prog.enums {
+        modules.insert(e.module.clone());
+        enums.push((
+            e.name.clone(),
+            ItemInfo {
+                kind: "enum",
+                module: e.module.clone(),
+                is_pub: e.is_pub,
+            },
+        ));
+        for v in &e.variants {
+            enum_variants.push((v.name.clone(), e.name.clone(), e.module.clone(), e.is_pub));
+        }
+    }
+    for u in &prog.uses {
+        modules.insert(u.module.clone());
+    }
+    for m in &prog.modules {
+        modules.insert(m.clone());
+    }
+    ModuleIndex {
+        modules,
+        fns,
+        structs,
+        enums,
+        enum_variants,
+    }
+}
+
+type ModuleAliases = BTreeMap<String, BTreeMap<String, String>>;
+type ItemAliases = BTreeMap<String, BTreeMap<String, (String, String)>>;
+
+enum UseTarget {
+    Module(String),
+    Item(String, String),
+}
+
+fn classify_use_path(
+    segs: &[String],
+    index: &ModuleIndex,
+    importer: &str,
+    original: &str,
+) -> Result<UseTarget> {
+    let dotted = segs.join(".");
+    for k in (1..=segs.len()).rev() {
+        let cand = segs[..k].join(".");
+        if !index.modules.contains(&cand) {
+            continue;
+        }
+        if k == segs.len() {
+            return Ok(UseTarget::Module(cand));
+        }
+        if k + 1 == segs.len() {
+            let item = &segs[k];
+            if index.find_in_module(&cand, item).is_some() {
+                return Ok(UseTarget::Item(cand, item.clone()));
+            }
+            return Err(sv205_error(format!(
+                "`use {original}` in module `{}` names unknown item `{item}` in module `{cand}`",
+                module_display(importer)
+            )));
+        }
+        return Err(sv205_error(format!(
+            "`use {original}` in module `{}` names unknown item `{}` in module `{cand}`",
+            module_display(importer),
+            segs[k..].join(".")
+        )));
+    }
+    let known: Vec<&str> = index.modules.iter().map(|m| m.as_str()).collect();
+    Err(sv205_error(format!(
+        "`use {dotted}` in module `{}` does not match any module in this compilation unit (known modules: {})",
+        module_display(importer),
+        if known.is_empty() {
+            "<none>".to_string()
+        } else {
+            known.join(", ")
+        }
+    )))
+}
+
+fn resolve_uses(
+    prog: &Program,
+    index: &ModuleIndex,
+) -> Result<(ModuleAliases, ItemAliases)> {
+    let mut module_aliases: ModuleAliases = BTreeMap::new();
+    let mut item_aliases: ItemAliases = BTreeMap::new();
+
+    fn record_item_alias(
+        item_aliases: &mut ItemAliases,
+        importer: &str,
+        local: &str,
+        target: (String, String),
+    ) -> Result<()> {
+        let map = item_aliases.entry(importer.to_string()).or_default();
+        if let Some(existing) = map.get(local) {
+            if *existing != target {
+                return Err(codegen_error(format!(
+                    "duplicate import `{local}` in module `{}` (from modules `{}` and `{}`)",
+                    module_display(importer),
+                    module_display(&existing.0),
+                    module_display(&target.0)
+                )));
+            }
+            return Ok(());
+        }
+        map.insert(local.to_string(), target);
+        Ok(())
+    }
+
+    let record_module = |u: &crate::parser::UseDecl,
+                             target: &str,
+                             module_aliases: &mut ModuleAliases,
+                             item_aliases: &mut ItemAliases|
+     -> Result<()> {
+        let importer = u.module.clone();
+        let local = u.alias.clone().unwrap_or_else(|| {
+            if target.is_empty() {
+                String::new()
+            } else {
+                target.rsplit('.').next().unwrap_or(target).to_string()
+            }
+        });
+        {
+            let map = module_aliases.entry(importer.clone()).or_default();
+            if let Some(existing) = map.get(&local) {
+                if existing != target {
+                    return Err(codegen_error(format!(
+                        "duplicate import `{local}` in module `{}` (modules `{}` and `{}`)",
+                        module_display(&importer),
+                        module_display(existing),
+                        module_display(target)
+                    )));
+                }
+            } else {
+                map.insert(local, target.to_string());
+            }
+        }
+        // `use a.b;` (no alias) also imports the module's pub items
+        // bare into the importing file.
+        if u.alias.is_none() {
+            for (bare, info) in index.items_in_module(target) {
+                if info.module != importer && !info.is_pub {
+                    continue;
+                }
+                record_item_alias(
+                    item_aliases,
+                    &importer,
+                    &bare.clone(),
+                    (target.to_string(), bare),
+                )?;
+            }
+        }
+        Ok(())
+    };
+
+    let record_item = |u: &crate::parser::UseDecl,
+                           target_module: &str,
+                           item: &str,
+                           index: &ModuleIndex,
+                           item_aliases: &mut ItemAliases|
+     -> Result<()> {
+        let importer = &u.module;
+        let info = index
+            .find_in_module(target_module, item)
+            .expect("classified item exists");
+        if info.module != *importer && !info.is_pub {
+            return Err(sv205_error(format!(
+                "{} `{item}` is private to module `{}` (declare it `pub {} {item}`) but is imported by module `{}` (`use {}`)",
+                info.kind,
+                module_display(&info.module),
+                info.kind,
+                module_display(importer),
+                u.path.join(".")
+            )));
+        }
+        let local = u.alias.clone().unwrap_or_else(|| item.to_string());
+        record_item_alias(
+            item_aliases,
+            importer,
+            &local,
+            (target_module.to_string(), item.to_string()),
+        )
+    };
+
+    let mut deferred: Vec<(&crate::parser::UseDecl, Option<crate::CompileError>)> = Vec::new();
+    for u in &prog.uses {
+        let original = u.path.join(".");
+        match classify_use_path(&u.path, index, &u.module, &original) {
+            Ok(UseTarget::Module(target)) => {
+                record_module(u, &target, &mut module_aliases, &mut item_aliases)?;
+            }
+            Ok(UseTarget::Item(_, _)) => deferred.push((u, None)),
+            Err(e) => deferred.push((u, Some(e))),
+        }
+    }
+    for (u, first_err) in deferred {
+        // Expand a leading module-alias segment, if any.
+        let expanded: Vec<String> =
+            match module_aliases.get(&u.module).and_then(|m| m.get(&u.path[0])) {
+                Some(target) if !target.is_empty() => {
+                    let mut v: Vec<String> = target.split('.').map(|s| s.to_string()).collect();
+                    v.extend(u.path[1..].iter().cloned());
+                    v
+                }
+                _ => u.path.clone(),
+            };
+        let original = u.path.join(".");
+        match classify_use_path(&expanded, index, &u.module, &original) {
+            Ok(UseTarget::Module(target)) => {
+                record_module(u, &target, &mut module_aliases, &mut item_aliases)?;
+            }
+            Ok(UseTarget::Item(target_module, item)) => {
+                record_item(u, &target_module, &item, index, &mut item_aliases)?;
+            }
+            Err(e) => return Err(first_err.unwrap_or(e)),
+        }
+    }
+    // An imported local name must not collide with a declaration in
+    // the importing module.
+    for (importer, locals) in &item_aliases {
+        for (local, (target_module, _)) in locals {
+            if target_module == importer {
+                continue;
+            }
+            let collides = index
+                .items_in_module(importer)
+                .iter()
+                .any(|(n, _)| n == local);
+            if collides {
+                return Err(codegen_error(format!(
+                    "duplicate import `{local}` in module `{}` collides with a local declaration of `{local}`",
+                    module_display(importer)
+                )));
+            }
+        }
+    }
+    Ok((module_aliases, item_aliases))
+}
+
+struct NormCtx<'a> {
+    index: &'a ModuleIndex,
+    module_aliases: &'a ModuleAliases,
+    item_aliases: &'a ItemAliases,
+}
+
+impl<'a> NormCtx<'a> {
+    fn expand_prefix(&self, segs: &[&str], importer: &str) -> String {
+        if segs.is_empty() {
+            return String::new();
+        }
+        if let Some(map) = self.module_aliases.get(importer) {
+            if let Some(target) = map.get(segs[0]) {
+                let mut parts: Vec<String> = Vec::new();
+                if !target.is_empty() {
+                    parts.extend(target.split('.').map(|s| s.to_string()));
+                }
+                parts.extend(segs[1..].iter().map(|s| s.to_string()));
+                return parts.join(".");
+            }
+        }
+        segs.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(".")
+    }
+
+    fn check_pub(&self, importer: &str, info: &ItemInfo, item: &str, raw: &str) -> Result<()> {
+        if info.module != importer && !info.is_pub {
+            return Err(sv205_error(format!(
+                "{} `{item}` is private to module `{}` (declare it `pub {} {item} ...`) but is referenced from module `{}` as `{raw}`",
+                info.kind,
+                module_display(&info.module),
+                info.kind,
+                module_display(importer)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate a reference and return its bare item name.
+    fn check_ref(&self, importer: &str, raw: &str, kind: &str) -> Result<String> {
+        if raw.contains("::") {
+            let segs: Vec<&str> = raw.split("::").collect();
+            let item = *segs.last().unwrap();
+            let claimed = self.expand_prefix(&segs[..segs.len() - 1], importer);
+            if let Some(info) = self.index.find(kind, item) {
+                if info.module != claimed {
+                    return Err(sv205_error(format!(
+                        "{} `{item}` is declared in module `{}` , not `{claimed}`, but is referenced from module `{}` as `{raw}`",
+                        info.kind,
+                        module_display(&info.module),
+                        module_display(importer)
+                    )));
+                }
+                self.check_pub(importer, &info, item, raw)?;
+            }
+            return Ok(item.to_string());
+        }
+        if let Some((_, bare)) = self
+            .item_aliases
+            .get(importer)
+            .and_then(|m| m.get(raw))
+        {
+            return Ok(bare.clone());
+        }
+        if let Some(info) = self.index.find(kind, raw) {
+            self.check_pub(importer, &info, raw, raw)?;
+        }
+        Ok(raw.to_string())
+    }
+
+    fn check_ctor(&self, importer: &str, variant: &str) -> Result<()> {
+        let mut first_private: Option<&(String, String, String, bool)> = None;
+        for cand in self.index.enum_variants.iter().filter(|v| v.0 == variant) {
+            if cand.2 == importer || cand.3 {
+                return Ok(());
+            }
+            if first_private.is_none() {
+                first_private = Some(cand);
+            }
+        }
+        if let Some((_, ename, emodule, _)) = first_private {
+            return Err(sv205_error(format!(
+                "enum `{ename}` variant `.{variant}` is private to module `{}` (declare it `pub enum {ename} ...`) but is referenced from module `{}`",
+                module_display(emodule),
+                module_display(importer)
+            )));
+        }
+        Ok(())
+    }
+
+    fn norm_ty(&self, ty: &mut Ty, importer: &str) -> Result<()> {
+        match ty {
+            Ty::Array { elem, .. } => self.norm_ty(elem, importer),
+            Ty::Result { ok, err } => {
+                self.norm_ty(ok, importer)?;
+                self.norm_ty(err, importer)
+            }
+            Ty::Option { elem } => self.norm_ty(elem, importer),
+            Ty::Other(name) => {
+                let checked = self.check_ref(importer, name, "type")?;
+                *name = checked;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn norm_block(&self, block: &mut Block, importer: &str) -> Result<()> {
+        for stmt in &mut block.stmts {
+            self.norm_stmt(stmt, importer)?;
+        }
+        if let Some(tail) = &mut block.tail {
+            self.norm_expr(tail, importer)?;
+        }
+        Ok(())
+    }
+
+    fn norm_stmt(&self, stmt: &mut Stmt, importer: &str) -> Result<()> {
+        match stmt {
+            Stmt::Let { ty, value, .. } => {
+                if let Some(t) = ty {
+                    self.norm_ty(t, importer)?;
+                }
+                self.norm_expr(value, importer)
+            }
+            Stmt::Assign { place, value, .. } => {
+                self.norm_expr(place, importer)?;
+                self.norm_expr(value, importer)
+            }
+            Stmt::Return(Some(e)) => self.norm_expr(e, importer),
+            Stmt::Return(None) | Stmt::Break | Stmt::Continue => Ok(()),
+            Stmt::While { cond, body } => {
+                self.norm_expr(cond, importer)?;
+                self.norm_block(body, importer)
+            }
+            Stmt::For { iterable, body, .. } => {
+                self.norm_expr(iterable, importer)?;
+                self.norm_block(body, importer)
+            }
+            Stmt::Defer(DeferBody::Expr(e)) => self.norm_expr(e, importer),
+            Stmt::Defer(DeferBody::Block(b)) => self.norm_block(b, importer),
+            Stmt::ExprStmt(e) => self.norm_expr(e, importer),
+        }
+    }
+
+    fn norm_pattern(&self, pat: &mut Pattern, importer: &str) -> Result<()> {
+        match pat {
+            Pattern::Ctor { name, args } => {
+                self.check_ctor(importer, name)?;
+                match args {
+                    PatternCtorArgs::Unit => Ok(()),
+                    PatternCtorArgs::Tuple(subs) => {
+                        for s in subs.iter_mut() {
+                            self.norm_pattern(s, importer)?;
+                        }
+                        Ok(())
+                    }
+                    PatternCtorArgs::Struct { fields, .. } => {
+                        for (_, s) in fields.iter_mut() {
+                            self.norm_pattern(s, importer)?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            Pattern::Struct { name, fields, .. } => {
+                let checked = self.check_ref(importer, name, "struct")?;
+                *name = checked;
+                for (_, s) in fields.iter_mut() {
+                    self.norm_pattern(s, importer)?;
+                }
+                Ok(())
+            }
+            Pattern::At { sub, .. } => self.norm_pattern(sub, importer),
+            Pattern::Or(alts) => {
+                for a in alts.iter_mut() {
+                    self.norm_pattern(a, importer)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn norm_expr(&self, expr: &mut Expr, importer: &str) -> Result<()> {
+        match expr {
+            Expr::Call { name, args } => {
+                if !BUILTIN_NAMES.contains(&name.as_str()) {
+                    let checked = self.check_ref(importer, name, "fn")?;
+                    *name = checked;
+                }
+                for a in args.iter_mut() {
+                    self.norm_expr(a, importer)?;
+                }
+                Ok(())
+            }
+            Expr::StructLit { name, fields } => {
+                let checked = self.check_ref(importer, name, "struct")?;
+                *name = checked;
+                for (_, e) in fields.iter_mut() {
+                    self.norm_expr(e, importer)?;
+                }
+                Ok(())
+            }
+            Expr::Ctor { name, args } => {
+                self.check_ctor(importer, name)?;
+                match args {
+                    CtorArgs::Unit => Ok(()),
+                    CtorArgs::Tuple(a) => {
+                        for e in a.iter_mut() {
+                            self.norm_expr(e, importer)?;
+                        }
+                        Ok(())
+                    }
+                    CtorArgs::Struct(fields) => {
+                        for (_, e) in fields.iter_mut() {
+                            self.norm_expr(e, importer)?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            Expr::Interp(parts) => {
+                for p in parts.iter_mut() {
+                    if let InterpPart::Hole(e) = p {
+                        self.norm_expr(e, importer)?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Match { scrutinee, arms } => {
+                self.norm_expr(scrutinee, importer)?;
+                for arm in arms.iter_mut() {
+                    for alt in &mut arm.alternatives {
+                        self.norm_pattern(alt, importer)?;
+                    }
+                    if let Some(g) = &mut arm.guard {
+                        self.norm_expr(g, importer)?;
+                    }
+                    self.norm_expr(&mut arm.result, importer)?;
+                }
+                Ok(())
+            }
+            Expr::Binary { left, right, .. } => {
+                self.norm_expr(left, importer)?;
+                self.norm_expr(right, importer)
+            }
+            Expr::Unary { expr, .. } => self.norm_expr(expr, importer),
+            Expr::Field { base, .. } => self.norm_expr(base, importer),
+            Expr::Index { base, index } => {
+                self.norm_expr(base, importer)?;
+                self.norm_expr(index, importer)
+            }
+            Expr::Slice { base, lo, hi } => {
+                self.norm_expr(base, importer)?;
+                if let Some(e) = lo {
+                    self.norm_expr(e, importer)?;
+                }
+                if let Some(e) = hi {
+                    self.norm_expr(e, importer)?;
+                }
+                Ok(())
+            }
+            Expr::ArrayLit(elems) => {
+                for e in elems.iter_mut() {
+                    self.norm_expr(e, importer)?;
+                }
+                Ok(())
+            }
+            Expr::If { cond, then, els } => {
+                self.norm_expr(cond, importer)?;
+                self.norm_block(then, importer)?;
+                match els {
+                    Some(Else::Block(b)) => self.norm_block(b, importer),
+                    Some(Else::If(e)) => self.norm_expr(e, importer),
+                    None => Ok(()),
+                }
+            }
+            Expr::Block(b) => self.norm_block(b, importer),
+            Expr::Fail(e) | Expr::Try(e) => self.norm_expr(e, importer),
+            Expr::Range { lo, hi, .. } => {
+                self.norm_expr(lo, importer)?;
+                self.norm_expr(hi, importer)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Validate `use` declarations and cross-module visibility, then
+/// return a cloned program with qualified/aliased references
+/// rewritten to bare item names.
+fn normalize_program(prog: &Program) -> Result<Program> {
+    let index = build_module_index(prog);
+    let (module_aliases, item_aliases) = resolve_uses(prog, &index)?;
+    let ctx = NormCtx {
+        index: &index,
+        module_aliases: &module_aliases,
+        item_aliases: &item_aliases,
+    };
+    let mut out = prog.clone();
+    for f in &mut out.fns {
+        let importer = f.module.clone();
+        if let Some(ret) = &mut f.ret {
+            ctx.norm_ty(ret, &importer)?;
+        }
+        for p in &mut f.params {
+            ctx.norm_ty(&mut p.ty, &importer)?;
+        }
+        ctx.norm_block(&mut f.body, &importer)?;
+    }
+    for s in &mut out.structs {
+        let importer = s.module.clone();
+        for (_, ty) in &mut s.fields {
+            ctx.norm_ty(ty, &importer)?;
+        }
+    }
+    for e in &mut out.enums {
+        let importer = e.module.clone();
+        for v in &mut e.variants {
+            match &mut v.payload {
+                VariantPayload::Unit => {}
+                VariantPayload::Tuple(tys) => {
+                    for t in tys.iter_mut() {
+                        ctx.norm_ty(t, &importer)?;
+                    }
+                }
+                VariantPayload::Struct(fields) => {
+                    for (_, t) in fields.iter_mut() {
+                        ctx.norm_ty(t, &importer)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn validate_program(prog: &Program) -> Result<()> {
     let enum_names: Vec<String> = prog.enums.iter().map(|e| e.name.clone()).collect();
     let registry = build_registry(prog, &enum_names)?;
@@ -872,16 +1608,18 @@ fn validate_program(prog: &Program) -> Result<()> {
             "outside the S0 subset: program has no fn main()",
         ));
     }
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: Vec<(&str, &str)> = Vec::new();
     let mut has_main = false;
     for f in &prog.fns {
-        if seen.contains(&f.name.as_str()) {
+        if let Some((_, first_module)) = seen.iter().find(|(n, _)| *n == f.name.as_str()) {
             return Err(codegen_error(format!(
-                "duplicate fn `{}`() definition",
-                f.name
+                "duplicate fn `{}`() definition in modules `{}` and `{}`",
+                f.name,
+                module_display(first_module),
+                module_display(&f.module)
             )));
         }
-        seen.push(&f.name);
+        seen.push((&f.name, &f.module));
         if f.name == "main" {
             has_main = true;
         }
@@ -991,7 +1729,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn find_fn(&self, name: &str) -> Option<&'a FnDecl> {
-        self.prog.fns.iter().find(|f| f.name == name)
+        let bare = bare_item_name(name);
+        self.prog.fns.iter().find(|f| f.name == bare)
     }
 
     fn field_offset(&self, struct_name: &str, field: &str) -> Result<(i32, TyKind)> {
@@ -1211,7 +1950,7 @@ impl<'a> Compiler<'a> {
     ) -> Result<()> {
         match pat {
             Pattern::Wildcard | Pattern::Int(_) | Pattern::Bool(_) | Pattern::Str(_)
-            | Pattern::Unit => {
+            | Pattern::Char(_) | Pattern::Unit => {
                 match pat {
                     Pattern::Int(v) if *ty != TyKind::I64 && !literal_fits_value(*v as i128, ty) => {
                         return Err(codegen_error(format!(
@@ -1228,6 +1967,12 @@ impl<'a> Compiler<'a> {
                     Pattern::Str(_) if *ty != TyKind::Str => {
                         return Err(codegen_error(format!(
                             "string pattern against non-str type `{}` in match",
+                            vty_name(ty)
+                        )))
+                    }
+                    Pattern::Char(_) if *ty != TyKind::Char => {
+                        return Err(codegen_error(format!(
+                            "char pattern against non-char type `{}` in match",
                             vty_name(ty)
                         )))
                     }
@@ -1341,7 +2086,7 @@ impl<'a> Compiler<'a> {
                         )))
                     }
                 };
-                if &sname != name {
+                if sname != bare_item_name(name) {
                     return Err(codegen_error(format!(
                         "struct pattern `{name}` against value of struct type `{sname}` in match"
                     )));
@@ -1387,7 +2132,7 @@ impl<'a> Compiler<'a> {
             Pattern::At { sub, .. } => self.pattern_is_total(ty, sub),
             Pattern::Or(alts) => alts.iter().any(|a| self.pattern_is_total(ty, a)),
             Pattern::Unit => *ty == TyKind::Unit,
-            Pattern::Int(_) | Pattern::Bool(_) | Pattern::Str(_) => false,
+            Pattern::Int(_) | Pattern::Bool(_) | Pattern::Str(_) | Pattern::Char(_) => false,
             Pattern::Ctor { name, args } => {
                 let info = match self.enum_info_for_type(ty) {
                     Ok(i) => i,
@@ -1428,7 +2173,7 @@ impl<'a> Compiler<'a> {
                 let declared = match self
                     .structs
                     .iter()
-                    .find(|(n, _)| n == name)
+                    .find(|(n, _)| n == bare_item_name(name))
                     .map(|(_, f)| f.clone())
                 {
                     Some(d) => d,
@@ -2561,6 +3306,24 @@ impl<'a> Compiler<'a> {
                         ctx.name
                     )));
                 }
+                if matches!(info.ty, TyKind::Char | TyKind::Bytes) {
+                    if op.is_some() {
+                        return Err(codegen_error(format!(
+                            "compound assignment on `{}` value `{name}` is not supported in the S0 subset (char/Bytes have no arithmetic/concat here)",
+                            vty_name(&info.ty)
+                        )));
+                    }
+                    if let Ok(t) = self.infer(ctx, value) {
+                        if t != info.ty && !self.expr_is_never(value) {
+                            return Err(codegen_error(format!(
+                                "assignment value has type `{}` but `{name}` has type `{}` in fn `{}`() (char/Bytes are distinct types; no implicit conversion)",
+                                vty_name(&t),
+                                vty_name(&info.ty),
+                                ctx.name
+                            )));
+                        }
+                    }
+                }
                 self.check_int_value(ctx, &info.ty, value, "assignment value")?;
                 match op {
                     None => {
@@ -2601,6 +3364,24 @@ impl<'a> Compiler<'a> {
                     }
                 };
                 let (off, fty) = self.field_offset(&sname, name)?;
+                if matches!(fty, TyKind::Char | TyKind::Bytes) {
+                    if op.is_some() {
+                        return Err(codegen_error(format!(
+                            "compound assignment on `{}` field `.{name}` is not supported in the S0 subset",
+                            vty_name(&fty)
+                        )));
+                    }
+                    if let Ok(t) = self.infer(ctx, value) {
+                        if t != fty && !self.expr_is_never(value) {
+                            return Err(codegen_error(format!(
+                                "field assignment value has type `{}` but field `.{name}` has type `{}` in fn `{}`() (char/Bytes are distinct types)",
+                                vty_name(&t),
+                                vty_name(&fty),
+                                ctx.name
+                            )));
+                        }
+                    }
+                }
                 self.check_int_value(ctx, &fty, value, "field assignment value")?;
                 match op {
                     None => {
@@ -2648,6 +3429,11 @@ impl<'a> Compiler<'a> {
                     TyKind::Str => {
                         return Err(codegen_error(
                             "cannot assign to a string index in the S0 subset (str values are immutable; build a new string)",
+                        ))
+                    }
+                    TyKind::Bytes => {
+                        return Err(codegen_error(
+                            "cannot assign to a Bytes index in the S0 subset (Bytes mutation is outside this seed; build a new Bytes value)",
                         ))
                     }
                     other => {
@@ -2750,6 +3536,23 @@ impl<'a> Compiler<'a> {
                 self.asm.lea_r64_label(RAX, &label);
                 Ok(())
             }
+            Expr::Char(c) => {
+                // One scalar: codepoint in the 8-byte slot (TX-CHAR).
+                self.asm.mov_r64_imm(RAX, *c as i64);
+                Ok(())
+            }
+            Expr::Bytes(bytes) => {
+                // Same [len][bytes][NUL] layout as a str literal,
+                // but a distinct Bytes value (TX-OWN).
+                let mut payload = (bytes.len() as u64).to_le_bytes().to_vec();
+                payload.extend_from_slice(bytes);
+                payload.push(0);
+                let label = self.new_label("__s0_data");
+                self.asm.data_label(&label, &payload);
+                self.asm.lea_r64_label(RAX, &label);
+                Ok(())
+            }
+            Expr::Interp(parts) => self.gen_interp(ctx, parts),
             Expr::Unit => {
                 self.asm.mov_r64_imm(RAX, 0);
                 Ok(())
@@ -2847,6 +3650,14 @@ impl<'a> Compiler<'a> {
                 op: UnaryOp::Not,
                 expr,
             } => {
+                // Rejects `!` on str/char/Bytes/aggregates.
+                let ot = self.infer(ctx, expr)?;
+                if matches!(ot, TyKind::Str | TyKind::Char | TyKind::Bytes | TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)) {
+                    return Err(codegen_error(format!(
+                        "unary `!` requires an i64/Bool operand in the S0 subset, got `{}`",
+                        vty_name(&ot)
+                    )));
+                }
                 self.gen_expr(ctx, expr)?;
                 let l_false = self.new_label("__s0_L");
                 let l_end = self.new_label("__s0_L");
@@ -2885,11 +3696,13 @@ impl<'a> Compiler<'a> {
     fn gen_index(&mut self, ctx: &mut FnCtx, base: &Expr, index: &Expr) -> Result<()> {
         let bty = self.infer(ctx, base)?;
         let is_str = match &bty {
-            TyKind::Str => true,
+            // str (legacy byte value) and Bytes (u8) share the
+            // packed-byte load; only the inferred result type differs.
+            TyKind::Str | TyKind::Bytes => true,
             TyKind::Array(_) => false,
             other => {
                 return Err(codegen_error(format!(
-                    "indexing non-indexable type `{}` in the S0 subset (expected str/Array)",
+                    "indexing non-indexable type `{}` in the S0 subset (expected str/Bytes/Array)",
                     vty_name(other)
                 )))
             }
@@ -2924,12 +3737,15 @@ impl<'a> Compiler<'a> {
         hi: Option<&Expr>,
     ) -> Result<()> {
         let bty = self.infer(ctx, base)?;
-        let is_str = match &bty {
-            TyKind::Str => true,
-            TyKind::Array(_) => false,
+        // str slices check scalar boundaries; Bytes slices may
+        // split anywhere (TX-SLICE). The copy machinery is shared.
+        let (is_str, check_boundary) = match &bty {
+            TyKind::Str => (true, true),
+            TyKind::Bytes => (true, false),
+            TyKind::Array(_) => (false, false),
             other => {
                 return Err(codegen_error(format!(
-                    "slicing non-sliceable type `{}` in the S0 subset (expected str/Array)",
+                    "slicing non-sliceable type `{}` in the S0 subset (expected str/Bytes/Array)",
                     vty_name(other)
                 )))
             }
@@ -2964,7 +3780,7 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(CC_A, TRAP_LABEL); // lo > hi
         self.asm.mov_r64_r64(R8, RCX);
         self.asm.sub_r64_r64(R8, RDX); // total (preserved by alloc)
-        if is_str {
+        if check_boundary {
             // Scalar-boundary check for lo and hi (skip pos == len):
             // byte at pos must not be a UTF-8 continuation (10xxxxxx).
             for pos_off in [8i32, 0i32] {
@@ -3067,7 +3883,7 @@ impl<'a> Compiler<'a> {
         let declared = self
             .structs
             .iter()
-            .find(|(n, _)| n == name)
+            .find(|(n, _)| n == bare_item_name(name))
             .map(|(_, f)| f.clone())
             .ok_or_else(|| {
                 codegen_error(format!("unknown struct `{name}` in the S0 subset"))
@@ -3380,6 +4196,13 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_E, fail);
                 Ok(())
             }
+            Pattern::Char(c) => {
+                self.load_pat_src(src, RAX);
+                self.asm.mov_r64_imm(R10, *c as i64);
+                self.asm.cmp_r64_r64(RAX, R10);
+                self.asm.jcc(CC_NE, fail);
+                Ok(())
+            }
             Pattern::Or(_) => Err(codegen_error(
                 "nested pattern alternatives (`|` inside a pattern) are outside the S0 subset (arm-level `|` only)",
             )),
@@ -3424,7 +4247,7 @@ impl<'a> Compiler<'a> {
                 let declared = self
                     .structs
                     .iter()
-                    .find(|(n, _)| n == name)
+                    .find(|(n, _)| n == bare_item_name(name))
                     .map(|(_, f)| f.clone())
                     .ok_or_else(|| codegen_error(format!("unknown struct `{name}`")))?;
                 for (idx, (fname, fty)) in declared.iter().enumerate() {
@@ -3465,6 +4288,37 @@ impl<'a> Compiler<'a> {
         // String / aggregate handling when types are inferable.
         let lt = self.infer(ctx, left).ok();
         let rt = self.infer(ctx, right).ok();
+        if lt == Some(TyKind::Char) || rt == Some(TyKind::Char) {
+            // char comparisons are by scalar value (TX-CHAR); any
+            // other char operation (arithmetic, mixing with
+            // str/i64) is rejected — char is a distinct type.
+            if lt != Some(TyKind::Char) || rt != Some(TyKind::Char) {
+                return Err(codegen_error(
+                    "char operation with non-char operand in the S0 subset (char is distinct from str/i64; compare char with char only)",
+                ));
+            }
+            if !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                return Err(codegen_error(
+                    "arithmetic on char values is outside the S0 subset (char supports only `== != < <= > >=` by scalar value)",
+                ));
+            }
+            // Fall through: scalar codepoints compare correctly in
+            // the generic i64 path (all values are < 2^21).
+        }
+        if lt == Some(TyKind::Bytes) || rt == Some(TyKind::Bytes) {
+            if lt != Some(TyKind::Bytes) || rt != Some(TyKind::Bytes) {
+                return Err(codegen_error(
+                    "Bytes operation with non-Bytes operand in the S0 subset (Bytes is distinct from str; `Bytes == Bytes` by contents only)",
+                ));
+            }
+            return match op {
+                BinOp::Eq => self.gen_str_eq(ctx, left, right, true),
+                BinOp::Ne => self.gen_str_eq(ctx, left, right, false),
+                _ => Err(codegen_error(
+                    "Bytes operator outside the S0 subset (only `==`/`!=` on Bytes; no ordering/concat)",
+                )),
+            };
+        }
         if lt == Some(TyKind::Str) || rt == Some(TyKind::Str) {
             if lt != Some(TyKind::Str) || rt != Some(TyKind::Str) {
                 return Err(codegen_error(
@@ -3654,6 +4508,246 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// Evaluate `expr` and format it with Display into a fresh
+    /// arena str value in RAX (TX-DISP): integer widths (decimal),
+    /// `Bool` (`true`/`false`), `str` (verbatim), `char` (scalar,
+    /// unquoted). Any other type — notably `Bytes` — is a compile
+    /// error (no Display, no Debug fallback).
+    fn gen_format_display(&mut self, ctx: &mut FnCtx, expr: &Expr) -> Result<()> {
+        let ty = self.infer(ctx, expr)?;
+        if !matches!(
+            ty,
+            TyKind::I64 | TyKind::Int { .. } | TyKind::Bool | TyKind::Str | TyKind::Char
+        ) {
+            return Err(codegen_error(format!(
+                "interpolation hole has type `{}` which has no Display in the S0 subset (only integer widths, Bool, str and char holes are supported; Bytes/aggregates/Unit have no Display)",
+                vty_name(&ty)
+            )));
+        }
+        self.gen_expr(ctx, expr)?;
+        match ty {
+            TyKind::Bool => {
+                // RAX holds 0/1 -> static "true"/"false" str values.
+                let l_true = self.new_label("__s0_L");
+                let l_end = self.new_label("__s0_L");
+                self.asm.test_r64_r64(RAX, RAX);
+                self.asm.jcc(CC_NE, &l_true);
+                let mut payload = (5u64).to_le_bytes().to_vec();
+                payload.extend_from_slice(b"false");
+                payload.push(0);
+                let lf = self.new_label("__s0_data");
+                self.asm.data_label(&lf, &payload);
+                self.asm.lea_r64_label(RAX, &lf);
+                self.asm.jmp(&l_end);
+                self.asm.label(&l_true);
+                let mut payload = (4u64).to_le_bytes().to_vec();
+                payload.extend_from_slice(b"true");
+                payload.push(0);
+                let lt = self.new_label("__s0_data");
+                self.asm.data_label(&lt, &payload);
+                self.asm.lea_r64_label(RAX, &lt);
+                self.asm.label(&l_end);
+            }
+            TyKind::Char => self.gen_format_char_str(),
+            TyKind::Str => {}
+            _ => {
+                let unsigned = matches!(ty, TyKind::Int { signed: false, .. });
+                self.gen_format_int_str(unsigned);
+            }
+        }
+        Ok(())
+    }
+
+    /// UTF-8-encode the scalar in RAX into a fresh arena str value
+    /// `[len][bytes][NUL]` in RAX (Display of a `char`). Clobbers
+    /// RAX/R8-R15 except RBX/R12 (bump cursor/end).
+    fn gen_format_char_str(&mut self) {
+        self.asm.mov_r64_r64(R14, RAX); // scalar
+        self.asm.mov_r64_imm(RAX, 16);
+        self.gen_bump_alloc_inplace();
+        self.asm.mov_r64_r64(R13, RAX); // buf
+        self.asm.mov_r64_r64(R15, R13);
+        self.asm.add_r64_imm(R15, 8); // cursor
+        let l_one = self.new_label("__s0_L");
+        let l_two = self.new_label("__s0_L");
+        let l_three = self.new_label("__s0_L");
+        let l_four = self.new_label("__s0_L");
+        let l_done = self.new_label("__s0_L");
+        self.asm.cmp_r64_imm(R14, 0x80);
+        self.asm.jcc(CC_B, &l_one);
+        self.asm.cmp_r64_imm(R14, 0x800);
+        self.asm.jcc(CC_B, &l_two);
+        self.asm.cmp_r64_imm(R14, 0x10000);
+        self.asm.jcc(CC_B, &l_three);
+        self.asm.jmp(&l_four);
+        self.asm.label(&l_one);
+        self.asm.store_byte_r64(R15, R14);
+        self.asm.inc_r64(R15);
+        self.asm.mov_r64_imm(R8, 1);
+        self.asm.jmp(&l_done);
+        self.asm.label(&l_two);
+        self.asm.mov_r64_r64(R9, R14);
+        self.asm.sar_r64_imm(R9, 6);
+        self.asm.add_r64_imm(R9, 0xC0);
+        self.asm.store_byte_r64(R15, R9);
+        self.asm.inc_r64(R15);
+        self.asm.mov_r64_r64(R9, R14);
+        self.asm.and_r64_imm(R9, 0x3F);
+        self.asm.add_r64_imm(R9, 0x80);
+        self.asm.store_byte_r64(R15, R9);
+        self.asm.inc_r64(R15);
+        self.asm.mov_r64_imm(R8, 2);
+        self.asm.jmp(&l_done);
+        self.asm.label(&l_three);
+        self.asm.mov_r64_r64(R9, R14);
+        self.asm.sar_r64_imm(R9, 12);
+        self.asm.add_r64_imm(R9, 0xE0);
+        self.asm.store_byte_r64(R15, R9);
+        self.asm.inc_r64(R15);
+        self.asm.mov_r64_r64(R9, R14);
+        self.asm.sar_r64_imm(R9, 6);
+        self.asm.and_r64_imm(R9, 0x3F);
+        self.asm.add_r64_imm(R9, 0x80);
+        self.asm.store_byte_r64(R15, R9);
+        self.asm.inc_r64(R15);
+        self.asm.mov_r64_r64(R9, R14);
+        self.asm.and_r64_imm(R9, 0x3F);
+        self.asm.add_r64_imm(R9, 0x80);
+        self.asm.store_byte_r64(R15, R9);
+        self.asm.inc_r64(R15);
+        self.asm.mov_r64_imm(R8, 3);
+        self.asm.jmp(&l_done);
+        self.asm.label(&l_four);
+        self.asm.mov_r64_r64(R9, R14);
+        self.asm.sar_r64_imm(R9, 18);
+        self.asm.add_r64_imm(R9, 0xF0);
+        self.asm.store_byte_r64(R15, R9);
+        self.asm.inc_r64(R15);
+        self.asm.mov_r64_r64(R9, R14);
+        self.asm.sar_r64_imm(R9, 12);
+        self.asm.and_r64_imm(R9, 0x3F);
+        self.asm.add_r64_imm(R9, 0x80);
+        self.asm.store_byte_r64(R15, R9);
+        self.asm.inc_r64(R15);
+        self.asm.mov_r64_r64(R9, R14);
+        self.asm.sar_r64_imm(R9, 6);
+        self.asm.and_r64_imm(R9, 0x3F);
+        self.asm.add_r64_imm(R9, 0x80);
+        self.asm.store_byte_r64(R15, R9);
+        self.asm.inc_r64(R15);
+        self.asm.mov_r64_r64(R9, R14);
+        self.asm.and_r64_imm(R9, 0x3F);
+        self.asm.add_r64_imm(R9, 0x80);
+        self.asm.store_byte_r64(R15, R9);
+        self.asm.inc_r64(R15);
+        self.asm.mov_r64_imm(R8, 4);
+        self.asm.label(&l_done);
+        self.asm.mov_r64_store(R13, 0, R8);
+        self.asm.store_byte_imm(R15, 0);
+        self.asm.mov_r64_r64(RAX, R13);
+    }
+
+    /// Decimal-format the integer in RAX into a fresh arena str
+    /// value `[len][bytes][NUL]` in RAX (Display of an integer
+    /// hole). Mirrors `gen_print_int`'s unsigned-division loop
+    /// (so `i64::MIN` works) but writes into the arena buffer
+    /// instead of the frame scratch. Clobbers RAX/RCX/RDX/R8-R11/
+    /// R13-R15 except RBX/R12.
+    fn gen_format_int_str(&mut self, unsigned: bool) {
+        self.asm.mov_r64_r64(R14, RAX); // value
+        self.asm.mov_r64_imm(RAX, 40);
+        self.gen_bump_alloc_inplace();
+        self.asm.mov_r64_r64(R13, RAX); // buf
+        self.asm.mov_r64_r64(R15, R13);
+        self.asm.add_r64_imm(R15, 32); // end of text area (buf+8+24)
+        self.asm.store_byte_imm(R15, 0); // NUL
+        self.asm.mov_r64_imm(R8, 0); // neg flag
+        let l_pos = self.new_label("__s0_L");
+        let l_loop = self.new_label("__s0_L");
+        let l_done = self.new_label("__s0_L");
+        if unsigned {
+            self.asm.mov_r64_r64(RAX, R14);
+            self.asm.jmp(&l_loop);
+        } else {
+            self.asm.test_r64_r64(R14, R14);
+            self.asm.jcc(CC_NS, &l_pos);
+            self.asm.mov_r64_imm(R8, 1);
+            self.asm.mov_r64_r64(RAX, R14);
+            self.asm.neg_r64(RAX);
+            self.asm.jmp(&l_loop);
+            self.asm.label(&l_pos);
+            self.asm.mov_r64_r64(RAX, R14);
+        }
+        self.asm.label(&l_loop);
+        self.asm.xor_r64_r64(RDX, RDX);
+        self.asm.mov_r64_imm(RCX, 10);
+        self.asm.div_r64(RCX);
+        self.asm.add_r64_imm(RDX, 48); // '0'
+        self.asm.dec_r64(R15);
+        self.asm.store_byte_r64(R15, RDX);
+        self.asm.test_r64_r64(RAX, RAX);
+        self.asm.jcc(CC_NE, &l_loop);
+        self.asm.test_r64_r64(R8, R8);
+        self.asm.jcc(CC_E, &l_done);
+        self.asm.dec_r64(R15);
+        self.asm.store_byte_imm(R15, b'-');
+        self.asm.label(&l_done);
+        // Digits were built backwards ending at R15 (right-aligned
+        // in the text area); a str value's bytes must start at
+        // buf+8, so copy [R15, buf+32) down to buf+8.
+        self.asm.mov_r64_r64(R9, R13);
+        self.asm.add_r64_imm(R9, 32);
+        self.asm.sub_r64_r64(R9, R15); // len
+        self.asm.mov_r64_r64(R14, R9); // len (value no longer needed)
+        self.asm.mov_r64_r64(R10, R13);
+        self.asm.add_r64_imm(R10, 8); // dst = buf+8
+        self.asm.mov_r64_r64(R11, R15); // src = text start
+        self.asm.mov_r64_r64(RCX, R14); // remaining
+        let l_copy = self.new_label("__s0_L");
+        let l_cdone = self.new_label("__s0_L");
+        self.asm.label(&l_copy);
+        self.asm.test_r64_r64(RCX, RCX);
+        self.asm.jcc(CC_E, &l_cdone);
+        self.asm.movzx_r64_load_byte(RAX, R11, 0);
+        self.asm.store_byte_r64(R10, RAX);
+        self.asm.inc_r64(R11);
+        self.asm.inc_r64(R10);
+        self.asm.dec_r64(RCX);
+        self.asm.jmp(&l_copy);
+        self.asm.label(&l_cdone);
+        self.asm.store_byte_imm(R10, 0);
+        self.asm.mov_r64_store(R13, 0, R14);
+        self.asm.mov_r64_r64(RAX, R13);
+    }
+
+    /// Interpolated string (TX-INTERP): holes evaluate strictly
+    /// left-to-right, each formatted with Display, literal segments
+    /// concatenated in source order. The accumulator lives on the
+    /// stack (survives calls made while evaluating later holes):
+    /// stack holds exactly the accumulator between segments.
+    fn gen_interp(&mut self, ctx: &mut FnCtx, parts: &[InterpPart]) -> Result<()> {
+        let mut acc = false;
+        for part in parts {
+            match part {
+                InterpPart::Lit(s) if s.is_empty() => continue,
+                InterpPart::Lit(s) => self.gen_expr(ctx, &Expr::Str(s.clone()))?,
+                InterpPart::Hole(e) => self.gen_format_display(ctx, e)?,
+            }
+            if acc {
+                self.asm.push_r64(RAX); // right segment
+                self.emit_str_concat_on_stack();
+            }
+            self.asm.push_r64(RAX); // accumulator (or first segment)
+            acc = true;
+        }
+        if acc {
+            self.asm.pop_r64(RAX);
+        } else {
+            self.gen_expr(ctx, &Expr::Str(String::new()))?;
+        }
+        Ok(())
+    }
+
     /// `left + right` on str values: fresh bump buffer
     /// `[total][left bytes][right bytes][NUL]`. Stack during the
     /// sequence: [rsp]=right, [+8]=left.
@@ -3662,6 +4756,13 @@ impl<'a> Compiler<'a> {
         self.asm.push_r64(RAX);
         self.gen_expr(ctx, right)?;
         self.asm.push_r64(RAX);
+        self.emit_str_concat_on_stack();
+        Ok(())
+    }
+
+    /// Concat the two str values on the stack ([rsp]=right,
+    /// [+8]=left); result in RAX, both operands popped.
+    fn emit_str_concat_on_stack(&mut self) {
         self.asm.mov_r64_load(R10, RSP, 0); // right ptr
         self.asm.mov_r64_load(R10, R10, 0); // lenR = header
         self.asm.mov_r64_load(R11, RSP, 8); // left ptr
@@ -3697,7 +4798,6 @@ impl<'a> Compiler<'a> {
         self.asm.store_byte_imm(R13, 0);
         self.asm.add_r64_imm(RSP, 16);
         self.asm.mov_r64_r64(RAX, R14);
-        Ok(())
     }
 
     /// Content equality on str values; result 0/1 in RAX.
@@ -3771,9 +4871,9 @@ impl<'a> Compiler<'a> {
                     )));
                 }
                 let t = self.infer(ctx, &args[0])?;
-                if !matches!(t, TyKind::Str | TyKind::Array(_)) {
+                if !matches!(t, TyKind::Str | TyKind::Bytes | TyKind::Array(_)) {
                     return Err(codegen_error(format!(
-                        "len argument must be str/Array in the S0 subset, got `{}`",
+                        "len argument must be str/Bytes/Array in the S0 subset, got `{}`",
                         vty_name(&t)
                     )));
                 }
@@ -3930,7 +5030,7 @@ impl<'a> Compiler<'a> {
         for i in (0..args.len()).rev() {
             self.asm.pop_r64(ARG_REGS[i]);
         }
-        self.asm.call(name);
+        self.asm.call(bare_item_name(name));
         Ok(())
     }
 
@@ -4062,14 +5162,19 @@ impl<'a> Compiler<'a> {
             ));
         }
         let ty = self.infer(ctx, arg).unwrap_or(TyKind::I64);
+        if ty == TyKind::Bytes {
+            return Err(codegen_error(
+                "print argument has type `Bytes` in the S0 subset (Bytes has no Display; print `len(b)`/`b[i]` or encode the bytes explicitly first)",
+            ));
+        }
         if ty == TyKind::Unit {
             return Err(codegen_error(
-                "print argument has unit type in the S0 subset (expected i64/Bool/str)",
+                "print argument has unit type in the S0 subset (expected i64/Bool/str/char)",
             ));
         }
         if matches!(ty, TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)) {
             return Err(codegen_error(format!(
-                "print argument has aggregate type `{}` in the S0 subset (expected i64/Bool/str; print a field/element/len instead)",
+                "print argument has aggregate type `{}` in the S0 subset (expected i64/Bool/str/char; print a field/element/len instead)",
                 vty_name(&ty)
             )));
         }
@@ -4077,6 +5182,12 @@ impl<'a> Compiler<'a> {
         match ty {
             TyKind::Bool => self.gen_print_bool(),
             TyKind::Str => self.gen_print_str_in_rax(),
+            // char Display is the scalar itself, unquoted (TX-DISP):
+            // UTF-8-encode it, then print like a str (+ `\n`).
+            TyKind::Char => {
+                self.gen_format_char_str();
+                self.gen_print_str_in_rax();
+            }
             _ => {
                 let unsigned = matches!(ty, TyKind::Int { signed: false, .. });
                 self.gen_print_int(ctx, unsigned)
@@ -4170,6 +5281,27 @@ impl<'a> Compiler<'a> {
             ))),
             Expr::Bool(_) => Ok(TyKind::Bool),
             Expr::Str(_) => Ok(TyKind::Str),
+            Expr::Char(_) => Ok(TyKind::Char),
+            Expr::Bytes(_) => Ok(TyKind::Bytes),
+            Expr::Interp(parts) => {
+                // Result is a str value; every hole must have a
+                // Display type (integer widths/Bool/str/char).
+                for part in parts {
+                    if let InterpPart::Hole(e) = part {
+                        let ht = self.infer(ctx, e)?;
+                        if !matches!(
+                            ht,
+                            TyKind::I64 | TyKind::Int { .. } | TyKind::Bool | TyKind::Str | TyKind::Char
+                        ) {
+                            return Err(codegen_error(format!(
+                                "interpolation hole has type `{}` which has no Display in the S0 subset (only integer widths, Bool, str and char holes are supported)",
+                                vty_name(&ht)
+                            )));
+                        }
+                    }
+                }
+                Ok(TyKind::Str)
+            }
             Expr::Var(name) => match lookup(ctx, name) {
                 Ok(info) => Ok(info.ty.clone()),
                 Err(e) => {
@@ -4196,14 +5328,20 @@ impl<'a> Compiler<'a> {
             }
             Expr::Index { base, .. } => match self.infer(ctx, base)? {
                 TyKind::Array(e) => Ok(*e),
+                // Legacy seed rule: str indexing yields the byte as i64.
                 TyKind::Str => Ok(TyKind::I64),
+                // Bytes indexing yields u8 (TX-SLICE).
+                TyKind::Bytes => Ok(TyKind::Int {
+                    signed: false,
+                    width: 8,
+                }),
                 other => Err(codegen_error(format!(
                     "indexing non-indexable type `{}`",
                     vty_name(&other)
                 ))),
             },
             Expr::Slice { base, .. } => match self.infer(ctx, base)? {
-                t @ (TyKind::Str | TyKind::Array(_)) => Ok(t),
+                t @ (TyKind::Str | TyKind::Bytes | TyKind::Array(_)) => Ok(t),
                 other => Err(codegen_error(format!(
                     "slicing non-sliceable type `{}`",
                     vty_name(&other)
@@ -4218,8 +5356,9 @@ impl<'a> Compiler<'a> {
                 Ok(TyKind::Array(Box::new(self.array_elem_ty(ctx, elems)?)))
             }
             Expr::StructLit { name, .. } => {
-                if self.structs.iter().any(|(n, _)| n == name) {
-                    Ok(TyKind::Struct(name.clone()))
+                let bare = bare_item_name(name);
+                if self.structs.iter().any(|(n, _)| n == bare) {
+                    Ok(TyKind::Struct(bare.to_string()))
                 } else {
                     Err(codegen_error(format!("unknown struct `{name}`")))
                 }
@@ -4251,7 +5390,7 @@ impl<'a> Compiler<'a> {
                     }
                     UnaryOp::Not => {
                         let t = self.infer(ctx, expr)?;
-                        if matches!(t, TyKind::Str | TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)) {
+                        if matches!(t, TyKind::Str | TyKind::Char | TyKind::Bytes | TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)) {
                             return Err(codegen_error(format!(
                                 "unary `!` requires an i64/Bool operand in the S0 subset, got `{}`",
                                 vty_name(&t)
@@ -4264,6 +5403,34 @@ impl<'a> Compiler<'a> {
             Expr::Binary { op, left, right } => {
                 let lt = self.infer(ctx, left).ok();
                 let rt = self.infer(ctx, right).ok();
+                if lt == Some(TyKind::Char) || rt == Some(TyKind::Char) {
+                    if lt != Some(TyKind::Char) || rt != Some(TyKind::Char) {
+                        return Err(codegen_error(
+                            "char operation with non-char operand in the S0 subset (char is distinct from str/i64)",
+                        ));
+                    }
+                    return match op {
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            Ok(TyKind::Bool)
+                        }
+                        _ => Err(codegen_error(
+                            "arithmetic on char values is outside the S0 subset (char supports only comparisons)",
+                        )),
+                    };
+                }
+                if lt == Some(TyKind::Bytes) || rt == Some(TyKind::Bytes) {
+                    if lt != Some(TyKind::Bytes) || rt != Some(TyKind::Bytes) {
+                        return Err(codegen_error(
+                            "Bytes operation with non-Bytes operand in the S0 subset (Bytes is distinct from str)",
+                        ));
+                    }
+                    return match op {
+                        BinOp::Eq | BinOp::Ne => Ok(TyKind::Bool),
+                        _ => Err(codegen_error(
+                            "Bytes operator outside the S0 subset (only `==`/`!=` on Bytes)",
+                        )),
+                    };
+                }
                 if lt == Some(TyKind::Str) || rt == Some(TyKind::Str) {
                     if lt != Some(TyKind::Str) || rt != Some(TyKind::Str) {
                         return Err(codegen_error(
@@ -4323,9 +5490,9 @@ impl<'a> Compiler<'a> {
                         )));
                     }
                     match self.infer(ctx, &args[0])? {
-                        TyKind::Str | TyKind::Array(_) => Ok(TyKind::I64),
+                        TyKind::Str | TyKind::Bytes | TyKind::Array(_) => Ok(TyKind::I64),
                         other => Err(codegen_error(format!(
-                            "len argument must be str/Array, got `{}`",
+                            "len argument must be str/Bytes/Array, got `{}`",
                             vty_name(&other)
                         ))),
                     }
@@ -4692,6 +5859,8 @@ fn vty_name(t: &TyKind) -> String {
         TyKind::Bool => "Bool".to_string(),
         TyKind::Unit => "()".to_string(),
         TyKind::Str => "str".to_string(),
+        TyKind::Char => "char".to_string(),
+        TyKind::Bytes => "Bytes".to_string(),
         TyKind::Array(e) => format!("Array[{}]", vty_name(e)),
         TyKind::Struct(n) => n.clone(),
         TyKind::Enum(n) => n.clone(),
@@ -4701,6 +5870,11 @@ fn vty_name(t: &TyKind) -> String {
 }
 
 pub fn compile_program(prog: &Program) -> Result<Vec<u8>> {
+    // Module/`use` resolution + `pub` visibility first (SV205 on
+    // private cross-module references), then ordinary validation
+    // and codegen over the normalised (bare-name) program.
+    let normalized = normalize_program(prog)?;
+    let prog = &normalized;
     validate_program(prog)?;
     let enum_names: Vec<String> = prog.enums.iter().map(|e| e.name.clone()).collect();
     let registry = build_registry(prog, &enum_names)?;

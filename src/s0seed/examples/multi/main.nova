@@ -1,0 +1,7 @@
+use helper;
+
+fn main() {
+    print(add_one(41));
+    print(helper::add_one(1));
+    print(twice_secret());
+}

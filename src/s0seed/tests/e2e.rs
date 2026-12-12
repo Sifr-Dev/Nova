@@ -335,12 +335,198 @@ fn strings_match_oracle_and_expected() {
         b"",
         101,
     );
-    // Byte-string literal lexes to a str value in this subset.
+    // Byte-string literals are a distinct `Bytes` value (see
+    // `bytes_match_expected`): `len` counts bytes, indexing
+    // yields u8, and there is no Display (asserted there).
     assert_run(
-        "fn main() { let s: str = b\"raw\"; print(s); print(len(s)); }",
-        b"raw\n3\n",
+        "fn main() { let s: Bytes = b\"raw\"; print(len(s)); print(s[0]); }",
+        b"3\n114\n",
         0,
     );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn interpolation_matches_oracle() {
+    // Oracle-pinned (first10/05-string-interpolation -> "hello Nova!\n",
+    // verified against `python3 -m oracle`): the exact fixture uses
+    // `text.push_str("!")`, a method call outside this seed, so the
+    // mirror here concatenates the same suffix with `+` instead.
+    assert_run(
+        "fn main() -> Result<Unit, str> !{alloc, IoWrite} { \
+         let name = \"Nova\"; let text: String = \"hello {name}\"; \
+         print(text + \"!\"); Ok(()) }",
+        b"hello Nova!\n",
+        0,
+    );
+    // Display holes: i64 exprs, Bool, str, char, unsigned widths.
+    assert_run(
+        "fn main() { let n: i64 = 3; let b: Bool = true; let s = \"hi\"; \
+         let c: char = 'z'; let u: u8 = 200; \
+         print(\"{n + 4}|{b}|{s}|{c}|{u}|{0 - 5}|{-7}\"); }",
+        b"7|true|hi|z|200|-5|-7\n",
+        0,
+    );
+    // Holes evaluate strictly left-to-right (oracle TX-INTERP):
+    // trace(1) prints before trace(2), both before the result.
+    assert_run(
+        "fn trace(x: i64) -> i64 { print(x); return x; } \
+         fn main() { print(\"{trace(1)}-{trace(2)}\"); }",
+        b"1\n2\n1-2\n",
+        0,
+    );
+    // `{{`/`}}` are literal braces; a hole-free string stays plain.
+    assert_run(
+        "fn main() { print(\"{{}}\"); print(\"{{x}}\"); let x: i64 = 9; print(\"{{{x}}}\"); }",
+        b"{}\n{x}\n{9}\n",
+        0,
+    );
+    // Nested interpolation (a string with its own hole inside a
+    // hole) and char literals inside holes.
+    assert_run(
+        "fn main() { let x = \"a\"; print(\"outer {\"inner {x}\"} {'!'} {'}'}\"); }",
+        b"outer inner a ! }\n",
+        0,
+    );
+    // Extreme values format through the same unsigned-division
+    // path as `print` (oracle-pinned): `i64::MIN` and `u64::MAX`.
+    assert_run(
+        "fn main() { print(\"{-9223372036854775808}\"); \
+         print(\"{u64(18446744073709551615)}\"); }",
+        b"-9223372036854775808\n18446744073709551615\n",
+        0,
+    );
+    // Holes over field access, calls, and block-less expressions
+    // with braces in nested string literals only.
+    assert_run(
+        "struct P { x: i64 } fn dbl(n: i64) -> i64 { return n * 2; } \
+         fn main() { let p: P = P { x: 21 }; print(\"x={p.x} d={dbl(p.x)}\"); }",
+        b"x=21 d=42\n",
+        0,
+    );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn chars_match_oracle_and_expected() {
+    // Oracle-pinned core (verified via `python3 -m oracle`): char
+    // literals print unquoted, char comparisons by scalar, and
+    // chars interpolate with Display. (The oracle represents char
+    // as a 1-codepoint str, so `char == str` holds there; this
+    // seed's TX-CHAR distinct type rejects that mix — see the
+    // rejection test — a documented divergence.)
+    assert_run("fn main() { print('x'); }", b"x\n", 0);
+    assert_run(
+        "fn main() { let c: char = 'a'; print(c); print(c == 'a'); \
+         print(c != 'b'); print(c < 'b'); print(c <= 'a'); print(c > 'A'); print(c >= 'b'); }",
+        b"a\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\n",
+        0,
+    );
+    // Multi-byte scalars print their UTF-8 bytes; escapes decode.
+    assert_run(
+        "fn main() { print('é'); print('😀'); print('\\u{41}'); print('\\x42'); }",
+        "é\n😀\nA\nB\n".as_bytes(),
+        0,
+    );
+    // `'\n'` prints a newline (then print's own newline): oracle-pinned.
+    assert_run(
+        "fn main() { print('\\n'); print(\"end\"); }",
+        b"\n\nend\n",
+        0,
+    );
+    // char in interpolation, params/returns, arrays, struct fields,
+    // and match patterns.
+    assert_run(
+        "struct S { c: char } fn shout(c: char) -> char { return c; } \
+         fn main() { let s: S = S { c: 'q' }; let a: Array[char] = ['a', 'b']; \
+         print(shout(s.c)); print(a[1]); print(\"c={a[0]}\"); \
+         match s.c { 'q' => print(1), _ => print(0) } \
+         match a[0] { 'a' | 'b' => print(2), _ => print(3) } }",
+        b"q\nb\nc=a\n1\n2\n",
+        0,
+    );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn bytes_match_expected() {
+    // No oracle coverage (the O0 oracle has no `b"..."` spelling);
+    // pinned from GRAMMAR SS2.3 + text.md TX-OWN/TX-SLICE/TX-DISP:
+    // `b"..."` is a distinct Bytes, `len` counts bytes, indexing
+    // yields u8, slicing yields Bytes, equality is by contents,
+    // and Bytes has no Display (print/holes rejected below).
+    assert_run(
+        "fn main() { let b: Bytes = b\"hi\"; print(len(b)); print(b[0]); \
+         print(b[1]); print(b[0] == u8(104)); print(b == b\"hi\"); print(b != b\"ho\"); }",
+        b"2\n104\n105\ntrue\ntrue\ntrue\n",
+        0,
+    );
+    // `\xNN` escapes are raw bytes; raw multi-byte chars contribute
+    // their UTF-8 bytes (documented lenient extension).
+    assert_run(
+        "fn main() { let b: Bytes = b\"\\x41\\xff\"; print(len(b)); print(b[0]); print(b[1]); \
+         let u: Bytes = b\"é\"; print(len(u)); }",
+        b"2\n65\n255\n2\n",
+        0,
+    );
+    // Bytes slicing copies bytes (no scalar-boundary check).
+    assert_run(
+        "fn main() { let b: Bytes = b\"hello\"; let s: Bytes = b[1..3]; \
+         print(len(s)); print(s[0]); print(s[1]); print(b[..2][1]); }",
+        b"2\n101\n108\n101\n",
+        0,
+    );
+    // A u8 index result does width-checked u8 arithmetic.
+    assert_run(
+        "fn main() { let b: Bytes = b\"A\"; print(b[0] + 1); print(i64(b[0])); }",
+        b"66\n65\n",
+        0,
+    );
+    assert_run("fn main() { let b: Bytes = b\"\\xff\"; print(b[0] + 1); }", b"", 101);
+    // Checked indexing: OOB traps 101.
+    assert_run("fn main() { let b: Bytes = b\"hi\"; print(b[2]); }", b"", 101);
+    assert_run("fn main() { let b: Bytes = b\"hi\"; print(b[0 - 1]); }", b"", 101);
+}
+
+#[test]
+fn interpolation_char_bytes_reject_outside_subset() {
+    let cases: &[&str] = &[
+        // Interpolation holes need Display (TX-DISP/TX-INTERP).
+        "fn main() { let a: Array[i64] = [1]; print(\"{a}\"); }", // Array hole
+        "fn main() { print(\"{()}\"); }", // Unit hole
+        "fn main() { let b: Bytes = b\"x\"; print(\"{b}\"); }", // Bytes hole
+        "struct P { x: i64 } fn main() { let p: P = P { x: 1 }; print(\"{p}\"); }", // struct hole
+        "fn main() { print(\"{}\"); }", // empty hole
+        "fn main() { print(\"a}b\"); }", // lone `}`
+        "fn main() { print(\"{1\"); }", // unterminated hole
+        "fn main() { let n: i64 = 1; print(\"{n:05}\"); }", // format specifier
+        "fn main() { let n: i64 = 1; print(\"{n + }\"); }", // bad hole expr
+        // char is distinct from str/i64 (no oracle conflation here).
+        "fn main() { print('a' == \"a\"); }", // char vs str
+        "fn main() { print('a' == 97); }", // char vs i64
+        "fn main() { print('a' + 1); }", // char arithmetic
+        "fn main() { let c: char = 97; print(c); }", // int assigned to char
+        "fn main() { let s: str = 'a'; print(s); }", // char assigned to str
+        "fn main() { print(len('a')); }", // len(char) (TX-CHAR)
+        "fn main() { let mut c: char = 'a'; c += 'b'; }", // compound char assign
+        "fn main() { print(!'a'); }", // `!` on char
+        "fn main() { print(''); }", // empty char literal
+        "fn main() { print('ab'); }", // multi-scalar char literal
+        "fn main() { let c: char = 'a'; match c { 'a' => print(1) } }", // non-exhaustive char match
+        "fn main() { match 'a' { \"a\" => print(1), _ => print(0) } }", // str pattern on char
+        // Bytes is distinct from str and has no Display (TX-DISP).
+        "fn main() { print(b\"hi\"); }", // print Bytes
+        "fn main() { let s: str = b\"hi\"; print(s); }", // Bytes assigned to str
+        "fn main() { let b: Bytes = \"hi\"; print(len(b)); }", // str assigned to Bytes
+        "fn main() { print(b\"a\" == \"a\"); }", // Bytes vs str compare
+        "fn main() { print(b\"a\" < b\"b\"); }", // Bytes ordering
+        "fn main() { let mut b: Bytes = b\"hi\"; b[0] = 65; }", // Bytes index assign
+        "fn main() { let b: Bytes[2] = b\"hi\"; print(len(b)); }", // sized Bytes[N]
+        "fn main() { let x = match b\"a\" { \"a\" => 1, _ => 0 }; print(x); }", // str pattern on Bytes
+    ];
+    for src in cases {
+        assert!(compile_source(src).is_err(), "must reject: {src}");
+    }
 }
 
 #[cfg(all(unix, target_arch = "x86_64"))]
@@ -936,4 +1122,326 @@ fn rejects_outside_subset() {
     for src in cases {
         assert!(compile_source(src).is_err(), "must reject: {src}");
     }
+}
+
+// ---------------------------------------------------------------------
+// Multi-file compilation (one translation unit): `compile_sources`
+// / the CLI merge sorted files, `pub` exports across modules, and
+// private cross-module references are SV205 codegen errors.
+
+fn source_file(module: &str, source: &str) -> s0seed::SourceFile {
+    s0seed::SourceFile::new(module, source)
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+fn run_sources(files: &[s0seed::SourceFile]) -> (Vec<u8>, i32) {
+    use std::os::unix::fs::PermissionsExt;
+    static N: AtomicUsize = AtomicUsize::new(5000);
+    let bytes = s0seed::compile_sources(files).unwrap();
+    s0seed::elf::validate_strict(&bytes).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "s0seed-e2e-multi-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    std::fs::write(&exe, &bytes).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut last_err = None;
+    let mut out_opt = None;
+    for _ in 0..100 {
+        match std::process::Command::new(&exe).output() {
+            Ok(o) => {
+                out_opt = Some(o);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(26) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("run compiled program: {e}"),
+        }
+    }
+    let out = out_opt.unwrap_or_else(|| panic!("run compiled program: {last_err:?}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    (out.stdout, out.status.code().unwrap_or(-1))
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn multi_file_two_file_program_pub_helper() {
+    // Helper in another file: `pub fn` called bare (after
+    // `use helper;`), qualified (`helper::add_one`), and a `pub`
+    // struct used bare and qualified across files. The helper's
+    // own private fn is used inside the helper (forward reference
+    // within the file), and listing order is reversed on purpose:
+    // the unit is sorted by module before merging.
+    let helper = source_file(
+        "helper",
+        "pub struct Point { x: i64, y: i64 } \
+         pub fn sum_point(p: Point) -> i64 { return p.x + p.y; } \
+         pub fn add_one(x: i64) -> i64 { return x + 1; } \
+         pub fn twice_secret() -> i64 { return secret() * 2; } \
+         fn secret() -> i64 { return 99; }",
+    );
+    let main = source_file(
+        "main",
+        "use helper; \
+         fn main() { \
+             print(add_one(41)); \
+             print(helper::add_one(1)); \
+             print(helper.add_one(2)); \
+             print(twice_secret()); \
+             let p: Point = Point { x: 3, y: 4 }; \
+             print(sum_point(p)); \
+             let q: helper::Point = helper::Point { x: 10, y: 5 }; \
+             print(sum_point(q)); \
+         }",
+    );
+    let (out, code) = run_sources(&[main, helper]);
+    assert_eq!(out, b"42\n2\n3\n198\n7\n15\n");
+    assert_eq!(code, 0);
+    // Single-file sources still accept (and ignore the module of)
+    // `pub` declarations in the same file.
+    assert_run(
+        "pub fn one() -> i64 { return 1; } fn main() { print(one()); }",
+        b"1\n",
+        0,
+    );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn multi_file_forward_refs_and_nested_module() {
+    // Forward references across files: `main` < `util.math` in
+    // sorted order, so the callee's file is merged *after* the
+    // caller; mutual recursion spans the two files.
+    let math = source_file(
+        "util.math",
+        "pub fn triple(x: i64) -> i64 { return x * 3; } \
+         pub fn is_odd(n: i64) -> Bool { if n == 0 { return false; } return is_even(n - 1); }",
+    );
+    let main = source_file(
+        "main",
+        "use util.math; \
+         pub fn is_even(n: i64) -> Bool { if n == 0 { return true; } return is_odd(n - 1); } \
+         fn main() { \
+             print(triple(14)); \
+             print(util::math::triple(2)); \
+             print(math::triple(3)); \
+             print(is_even(10)); \
+             print(is_odd(7)); \
+         }",
+    );
+    let (out, code) = run_sources(&[main, math]);
+    assert_eq!(out, b"42\n6\n9\ntrue\ntrue\n");
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn multi_file_private_rejected_sv205() {
+    let helper = "pub fn add_one(x: i64) -> i64 { return x + 1; } \
+                  fn secret() -> i64 { return 99; } \
+                  struct Hidden { x: i64 } \
+                  enum Priv { .A(i64), .B }";
+    let cases: &[(&str, &str)] = &[
+        // (main source, item the SV205 error must name)
+        ("fn main() { print(secret()); }", "secret"),
+        ("fn main() { print(helper::secret()); }", "secret"),
+        ("use helper::secret; fn main() { print(1); }", "secret"),
+        (
+            "fn main() { let h: Hidden = Hidden { x: 1 }; print(h.x); }",
+            "Hidden",
+        ),
+        (
+            "fn main() { let h: helper::Hidden = helper::Hidden { x: 1 }; print(h.x); }",
+            "Hidden",
+        ),
+        ("fn main() { let v = .A(1); print(1); }", "Priv"),
+    ];
+    for (main_src, item) in cases {
+        let err = s0seed::compile_sources(&[
+            source_file("helper", helper),
+            source_file("main", main_src),
+        ])
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SV205") && msg.contains(item),
+            "private case {main_src:?} must be an SV205 error naming {item}: {msg}"
+        );
+        assert!(msg.starts_with("codegen error:"), "must be codegen error: {msg}");
+    }
+    // Unknown `use` targets are rejected too (module and item).
+    for (main_src, needle) in [
+        ("use nosuch; fn main() { print(1); }", "nosuch"),
+        ("use helper::nosuch; fn main() { print(1); }", "nosuch"),
+        ("use helper::secret::deep; fn main() { print(1); }", "secret"),
+    ] {
+        let err = s0seed::compile_sources(&[
+            source_file("helper", helper),
+            source_file("main", main_src),
+        ])
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("SV205") && msg.contains(needle),
+            "bad-use case {main_src:?} must name {needle}: {msg}"
+        );
+    }
+    // A single-file `use` of a module that is not in the unit fails.
+    assert!(compile_source("use helper; fn main() { print(1); }").is_err());
+}
+
+#[test]
+fn multi_file_duplicate_decl_rejected() {
+    // Duplicate fn across files.
+    let err = s0seed::compile_sources(&[
+        source_file("helper", "pub fn dup(x: i64) -> i64 { return x; }"),
+        source_file(
+            "main",
+            "fn dup(x: i64) -> i64 { return x + 1; } fn main() { print(dup(1)); }",
+        ),
+    ])
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("duplicate fn `dup`") && msg.contains("helper") && msg.contains("main"),
+        "duplicate fn must be named with modules: {msg}"
+    );
+    // Duplicate struct across files.
+    let err = s0seed::compile_sources(&[
+        source_file("helper", "pub struct P { x: i64 }"),
+        source_file(
+            "main",
+            "struct P { y: i64 } fn main() { let p: P = P { y: 1 }; print(p.y); }",
+        ),
+    ])
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate struct `P`"),
+        "duplicate struct must be named: {err}"
+    );
+    // Duplicate enum across files.
+    let err = s0seed::compile_sources(&[
+        source_file("helper", "pub enum E { .A }"),
+        source_file("main", "enum E { .B } fn main() { print(1); }"),
+    ])
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate enum `E`"),
+        "duplicate enum must be named: {err}"
+    );
+    // Duplicate module names in the file list are rejected.
+    let err = s0seed::compile_sources(&[
+        source_file("same", "fn main() { print(1); }"),
+        source_file("same", "fn other() { print(2); }"),
+    ])
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate module `same`"),
+        "duplicate module must be named: {err}"
+    );
+}
+
+#[test]
+fn module_path_mapping_src_layout() {
+    let paths: Vec<PathBuf> = [
+        "src/main.nova",
+        "src/util/math.nova",
+        "src/helper.nova",
+        "src/my-util.nova",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    assert_eq!(
+        s0seed::modules_for_paths(&paths).unwrap(),
+        vec![
+            "main".to_string(),
+            "util.math".to_string(),
+            "helper".to_string(),
+            "my_util".to_string()
+        ]
+    );
+    // Absolute paths share the same relative mapping.
+    let abs: Vec<PathBuf> = ["/tmp/proj/src/main.nova", "/tmp/proj/src/a/b.nova"]
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    assert_eq!(
+        s0seed::modules_for_paths(&abs).unwrap(),
+        vec!["main".to_string(), "a.b".to_string()]
+    );
+    // A single file's module is its stem.
+    assert_eq!(
+        s0seed::modules_for_paths(&[PathBuf::from("hello.nova")]).unwrap(),
+        vec!["hello".to_string()]
+    );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn multi_file_cli_sorted_inputs() {
+    use std::os::unix::fs::PermissionsExt;
+    static N: AtomicUsize = AtomicUsize::new(7000);
+    let dir = std::env::temp_dir().join(format!(
+        "s0seed-e2e-cli-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("helper.nova"),
+        "pub fn add_one(x: i64) -> i64 { return x + 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("main.nova"),
+        "use helper;\nfn main() { print(add_one(41)); print(helper::add_one(0)); }\n",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_s0seed");
+    let prog1 = dir.join("prog1");
+    let prog2 = dir.join("prog2");
+    // Reverse-sorted argv order first, then sorted: the CLI sorts
+    // the explicit file list, so both listings compile (to
+    // byte-identical artifacts).
+    for (prog, first, second) in [
+        (&prog1, src.join("main.nova"), src.join("helper.nova")),
+        (&prog2, src.join("helper.nova"), src.join("main.nova")),
+    ] {
+        let out = std::process::Command::new(bin)
+            .arg(&first)
+            .arg(&second)
+            .arg("-o")
+            .arg(prog)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "CLI multi-file compile failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let bytes1 = std::fs::read(&prog1).unwrap();
+    let bytes2 = std::fs::read(&prog2).unwrap();
+    assert_eq!(bytes1, bytes2, "shuffled argv must not change the artifact");
+    s0seed::elf::validate_strict(&bytes1).unwrap();
+    std::fs::set_permissions(&prog1, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = std::process::Command::new(&prog1).output().unwrap();
+    assert_eq!(out.stdout, b"42\n1\n");
+    assert_eq!(out.status.code(), Some(0));
+    // A duplicate input path is a usage error (exit 2).
+    let out = std::process::Command::new(bin)
+        .arg(src.join("main.nova"))
+        .arg(src.join("main.nova"))
+        .arg("-o")
+        .arg(dir.join("prog3"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&dir);
 }
