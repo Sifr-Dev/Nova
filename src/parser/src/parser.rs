@@ -348,7 +348,7 @@ impl Parser {
             } else {
                 None
             };
-            let effects = self.parse_effects()?;
+            let (effects, _has_effect_set) = self.parse_effects()?;
             let end = effects
                 .last()
                 .map(|t| t.span.end)
@@ -410,9 +410,12 @@ impl Parser {
         Ok(out)
     }
 
-    fn parse_effects(&mut self) -> Result<Vec<Token>> {
+    /// Returns `(atoms, set_was_written)`: `!{}` yields `(vec![], true)`,
+    /// no `!{...}` yields `(vec![], false)` -- the distinction the checker
+    /// needs (undeclared vs declared-empty effect sets).
+    fn parse_effects(&mut self) -> Result<(Vec<Token>, bool)> {
         if !self.at(TokenKind::Bang) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         self.bump();
         self.expect_kind(TokenKind::LBrace, "`{` after `!` in effect set")?;
@@ -440,7 +443,7 @@ impl Parser {
             }
         }
         self.expect_kind(TokenKind::RBrace, "`}` to close effect set")?;
-        Ok(out)
+        Ok((out, true))
     }
 
     fn parse_fn(&mut self, visibility: Option<Token>) -> Result<FnDecl> {
@@ -469,6 +472,7 @@ impl Parser {
             params: head.params,
             ret: head.ret,
             effects: head.effects,
+            has_effect_set: head.has_effect_set,
             where_bounds: head.where_bounds,
             body,
         })
@@ -500,7 +504,7 @@ impl Parser {
         } else {
             None
         };
-        let effects = self.parse_effects()?;
+        let (effects, has_effect_set) = self.parse_effects()?;
         let where_bounds = self.parse_where()?;
         let end = where_bounds
             .last()
@@ -519,6 +523,7 @@ impl Parser {
             params,
             ret,
             effects,
+            has_effect_set,
             where_bounds,
         })
     }
@@ -1119,7 +1124,7 @@ impl Parser {
                 } else {
                     None
                 };
-                let effects = self.parse_effects()?;
+                let (effects, _has_effect_set) = self.parse_effects()?;
                 let end = effects
                     .last()
                     .map(|t| t.span.end)

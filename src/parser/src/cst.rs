@@ -690,6 +690,9 @@ pub struct FnDecl {
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub effects: Vec<Token>,
+    /// True when a `!{...}` set was written (even `!{}`); distinguishes
+    /// "no effect set" (effects unchecked downstream) from empty-declared.
+    pub has_effect_set: bool,
     pub where_bounds: Vec<WhereBound>,
     pub body: Block,
 }
@@ -707,6 +710,8 @@ pub struct FnHead {
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub effects: Vec<Token>,
+    /// See [`FnDecl::has_effect_set`].
+    pub has_effect_set: bool,
     pub where_bounds: Vec<WhereBound>,
 }
 

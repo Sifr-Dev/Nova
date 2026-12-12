@@ -22,6 +22,17 @@ Programmatic: `from checker import check_source, ParseError`;
 `check_source(src)` returns `list[Diagnostic]` (`[]` iff valid) and
 raises `ParseError` for inputs that never reach the checker.
 
+Optional Rust-CST path (roadmap step 1): `check_source_json(json_text)`
+(alongside `cst_json_to_ast`) converts lossless CST JSON from
+`nova-parser --json` (`src/parser/src/json_cst.rs`) into this checker's
+AST and checks it, for the subset listed in `cst_json.py` (fn/struct/
+enum/trait/impl decls, basic types, lets, exprs, blocks, patterns).
+Nodes outside that subset raise `UnsupportedCstNodeError` (a
+`ParseError` naming the CST kind) rather than being silently dropped.
+The direct Python parser above is unchanged and remains the default;
+`tests/test_frontend_json.py` differentially pins where the two paths
+agree and the known gaps (`alloc[...]`, `*r` dereference).
+
 ## Subset
 
 - Declarations: `fn name([mut] p: T, ...) [-> T] [!{atoms}] { block }`
@@ -241,6 +252,7 @@ Parse-level (raised, not returned): `SV201` missing `;`, `SV202` empty
 | `lexer.py` | tokens; `ParseError` with SV codes |
 | `ast_nodes.py` | typed AST (types/effects/borrows kept) |
 | `parser.py` | recursive descent; strict `;` (SV201/SV202/SV203) |
+| `cst_json.py` | Rust CST JSON (`nova-parser --json`) -> AST; `check_source_json` |
 | `checker.py` | types + effects + borrows + structs/enums/match + trait/impl coherence; `Diagnostic`, `Ty` |
 | `__main__.py` | CLI; exit 0 ok / 1 diagnostics / 2 parse error |
 | `tests/test_checker.py` | valid, borrow conflict, missing Suspend, shifts, SV201, CLI |

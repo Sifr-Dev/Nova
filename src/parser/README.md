@@ -104,7 +104,23 @@ dyn-eligibility and cast checking) is semantic and not parsed here.
 ```bash
 cargo test            # in this directory
 cargo run -- <file.nova>   # prints CST (Debug), exit 2 on parse error
+cargo run -- --json <file.nova>  # prints lossless CST JSON (see below)
 ```
+
+## CST JSON (`--json`)
+
+`nova-parser --json [<file>|-]` emits the full CST as JSON
+(`src/json_cst.rs`, format `nova-cst-json` version 1, no dependencies):
+a wrapper with `source`, the lossless `tokens` stream
+(`leading_trivia + text` reconstructs the source exactly) and a `root`
+`SourceFile` node. Every node carries `kind`, `span` (byte `start`/`end`),
+`children`, and variant-specific fields; token nodes carry `token_kind`,
+`text`, `line`/`col`, and `leading_trivia`. `FnDecl`/`FnHead` nodes also
+carry `has_effect_set` (true even for `!{}`, distinguishing it from no
+effect set written). The Python checker consumes this format via
+`checker.check_source_json` (`src/checker/cst_json.py`); see
+`tests/test_frontend_json.py` for the differential coverage and pinned
+gaps.
 
 ```rust
 let file = nova_parser::parse(source)?;
