@@ -1,4 +1,17 @@
-# S1 — self-hosted compiler (plan; Stage 1 + Stage 2 + Stage 3 checker + Stage 5a codegen skeleton fragments, no S1 binary yet)
+# S1 — self-hosted compiler (plan; Stage 1 + Stage 2 + Stage 3 checker + Stage 5a codegen skeleton fragments, B3 driver built, no S2 yet)
+
+**Status update 2026-12-12 (B3 driver):** `main.nova` is now a real
+compiler driver (argv via `argv_len`/`argv_get`, `-o OUTPUT`,
+sorted-deduped inputs, read → lex/parse/check/codegen → ELF file;
+exits 0/1/2, IO traps 101 under the seed — see its header for the
+exit map and the byte-encoding stopgap). Built by `build/bootstrap/s0`
+it produces a 321,012 B strict-clean S1 binary that compiles the fib
+snippet to a byte-identical 925 B ELF (runs `55`); it rejects its own
+sources (1,024 B skeleton lexer arena first), so S2/S3 still do not
+exist and no fixpoint is claimed — full evidence in
+`docs/BOOTSTRAP-STATUS.md` §0. Everything below predates the driver
+except where noted; "no S1 binary / no file-argv driver (B3)" claims
+are superseded by this note.
 
 **Status: plan + hello/Stage 1/Stage 2/Stage 3-checker/Stage 5a codegen skeleton fragments. There is no S1 compiler.**
 `main.nova` in this directory began as the full extent of S1 code: the
@@ -274,10 +287,11 @@ with `tests/` drivers gives modules `buffer`, `asm`, `elf`,
 `tests.<asm_test_main|lexparse_main|check_main|codegen_main>`.
 `s0seed` requires exactly one `fn main`, so a driver file is
 always part of the set (the library alone does not link);
-`main.nova` (hello) is a standalone single-file driver with no
-library dependencies and is not part of any library set, and
-the `tests/` drivers are never compiled together (duplicate
-`main`/`print_bytes`).
+`main.nova` is the B3 driver (since 2026-12-12; formerly the
+standalone hello file): it is compiled with the full seven-module
+library set as `src(S1)` (canonical fixpoint source list, §0 status
+note above), and the `tests/` drivers are never compiled together
+with it or each other (duplicate `main`/`print_bytes`).
 
 `pub` rule (mechanical, per module): an item is `pub` iff it is
 referenced from another module in a current build set above
@@ -313,7 +327,7 @@ s0seed buffer.nova asm.nova elf.nova tests/asm_test_main.nova -o /tmp/s1_test &&
 s0seed buffer.nova lexer.nova parser.nova tests/lexparse_main.nova -o /tmp/s1stage2 && /tmp/s1stage2   # 0 91 0 46
 s0seed buffer.nova lexer.nova parser.nova checker.nova tests/check_main.nova -o /tmp/s1stage3 && /tmp/s1stage3  # 0 103 101
 s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova tests/codegen_main.nova -o /tmp/s1stage5 && /tmp/s1stage5
-s0seed main.nova -o /tmp/s1hello && /tmp/s1hello  # hello
+s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova main.nova -o /tmp/s1 && /tmp/s1 -o /tmp/fibelf fib.nova   # B3 driver (2026-12-12): exits 0, /tmp/fibelf strict-clean, chmod +x to run
 ```
 
 The codegen recipe's driver set is the full seven-module library set.

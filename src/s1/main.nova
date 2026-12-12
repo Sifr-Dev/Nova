@@ -1,3 +1,321 @@
-fn main() !{IoWrite} {
-    print("hello");
+// B3 driver (Stage 2 exit candidate): the S1 compiler process.
+//
+// Contract: `s1 -o OUTPUT INPUT...` (also `-o` after inputs, and
+// `--` to stop flag parsing). Exit codes follow spec/BUILTIN-IO.md
+// SS7.1 as far as the s0seed runtime allows:
+//   0  success: ELF published to OUTPUT (see publish limits below)
+//   1  rejection: lexer/parser/checker/codegen/elf error, or the
+//      skeleton arena caps below; no output file is written
+//   2  usage: argv malformed (no `-o`, missing `-o` value, unknown
+//      `-x` flag / bare `-`, duplicate `-o`, zero inputs, argv_get
+//      Err, more than 64 inputs); detected before any file access
+//   4  IO failure: spec SS7.1 pins publish/read failure here, but
+//      the seed's read_file/write_file TRAP 101 on any IO error
+//      (src/s0seed/src/codegen.rs gen_read_file:5719 /
+//      gen_write_file:5784 at HEAD fc28277; no Result channel), so
+//      a missing input or unwritable output exits 101 under the
+//      seed, not 4. The one IO check the driver can make itself
+//      (short write) returns 4 but is unreachable under the seed
+//      because write_file traps first. Replacing read_file/
+//      write_file with the BUILTIN-IO fs_read_all/fs_write_file
+//      Result surface (spec SS3.1) restores exit 4 exactly.
+//   101 trap: seed intrinsic IO failure / arena exhaustion (above).
+//
+// Diagnostics go to stdout via print: the seed has no stderr
+// builtin (no eprint_str; src/s0seed/README.md intrinsics table),
+// so BUILTIN-IO BIO-OUT3 (compiler stdout empty, diagnostics on
+// stderr) cannot be honoured until that surface lands. Exactly
+// one diagnostic batch (first failing stage + numeric code and
+// byte position) is printed, then the driver returns.
+//
+// Driver ordering (BUILTIN-IO SS7.3): argv is parsed left-to-right
+// with argv_len/argv_get (BIO-ARGV1/2; argv_get Err is usage),
+// input paths are sorted bytewise and deduplicated (drv_cmp is a
+// manual byte compare because the seed has no str ordering), all
+// inputs are read (read_file, sorted order), sources are joined
+// with "\n" separators and compiled as ONE translation unit
+// (lex_text -> parse_lexed -> check_program -> cg_compile ->
+// elf_wrap_checked + elf_validate self-check), and only then is
+// the output written. Rejection therefore never touches OUTPUT.
+//
+// Inherited skeleton caps (rejections, exit 1, never silent
+// truncation): combined source > 1024 bytes (lexer arena_in,
+// lexer.nova) is rejected by the driver before lexing (lex_text
+// err 20 would say the same); the lexer/parser/checker/codegen
+// arenas further cap tokens/nodes/locals/code (see those files'
+// headers). In particular this driver CANNOT yet compile the S1
+// sources themselves: they exceed every cap and use struct/enum/
+// use declarations the skeleton parser rejects (parser err 1/12).
+// That is the Stage 3/5 gap, not a driver bug (see README).
+//
+// Publish limits: write_file opens O_WRONLY|O_CREAT|O_TRUNC with
+// mode 0644 (codegen.rs gen_write_file:5784-5795 HEAD) -- there is
+// no temp+rename and no executable bit in the seed runtime, so
+// BUILTIN-IO SS3.6 atomic publish is approximated by
+// write-after-successful-compile only (destination untouched on
+// rejection), and callers must chmod +x the artifact to run it
+// (tools/bootstrap_fixpoint.py does this itself, line 353-355).
+//
+// Byte encoding (the honest wart): an ELF is arbitrary bytes
+// 0..255, but the seed's write_file accepts only `str` data
+// (codegen.rs:5348-5366 HEAD rejects Array/Bytes: "write_file
+// arguments must be str"), and a seed `str` built by literals,
+// char interpolation or concat is always valid UTF-8 (str
+// escapes decode \xNN to scalar U+00NN, lexer.rs:574 HEAD, then
+// UTF-8-encode), so bytes 0xC0, 0xC1, 0xF5..0xFF can never occur
+// in one. The fib ELF (925 B) contains 0xC0, 0xC1, 0xF7, 0xF8,
+// 0xFD, 0xFE, 0xFF (measured), so no sanctioned seed str
+// construction can hold it. drv_write_elf therefore packs the
+// ELF bytes into Array[u64] slots (8 bytes per slot, LE) and
+// reinterprets the array header ([+0] = element count) via
+// drv_str_view, exploiting a seed infer unsoundness: an
+// if-expression's inferred type is its then-branch type and the
+// else-branch type is never compared (codegen.rs:6331-6342
+// HEAD), so `if flag { "x" } else { arr }` type-checks as `str`
+// while yielding the array pointer at runtime (flag is always
+// false). A frozen F0 checker MUST reject this; it is a
+// pre-freeze-seed stopgap isolated in drv_str_view/drv_write_elf
+// so the BUILTIN-IO fs_write_file(path, Bytes, executable)
+// surface can replace it in one place. Do not copy the trick
+// into target-program codegen.
+
+use buffer;
+use checker;
+use codegen;
+use elf;
+use lexer;
+use parser;
+
+struct ElfHdr { n: i64 }
+
+fn drv_usage() -> i64 {
+    print("usage: s1 -o OUTPUT INPUT...");
+    return 2;
+}
+
+// Bytewise str compare: -1, 0 or 1 (the seed has no str ordering).
+fn drv_cmp(a: str, b: str) -> i64 {
+    let na: i64 = len(a);
+    let nb: i64 = len(b);
+    let mut n: i64 = na;
+    if nb < n {
+        n = nb;
+    }
+    let mut i: i64 = 0;
+    while i < n {
+        if a[i] < b[i] {
+            return 0 - 1;
+        }
+        if a[i] > b[i] {
+            return 1;
+        }
+        i = i + 1;
+    }
+    if na < nb {
+        return 0 - 1;
+    }
+    if na > nb {
+        return 1;
+    }
+    return 0;
+}
+
+// Seed-unsoundness stopgap (see header): reinterpret an
+// Array[u64] allocation as a `str` whose header length is
+// nbytes, i.e. a byte view of the array's slot memory starting
+// at element 0. `a` must have capacity >= nbytes / 8 elements.
+fn drv_str_view(a: Array[u64], nbytes: i64) -> str {
+    let flag: Bool = len(a) > 2048;
+    let mut w: ElfHdr = if flag { ElfHdr { n: 0 } } else { a };
+    w.n = nbytes;
+    let s: str = if flag { "x" } else { w };
+    return s;
+}
+
+// Pack elf bytes into u64 slots and write them to `path` with
+// the seed write_file. Returns bytes written (traps 101 on any
+// IO error inside write_file; see header). Capacity: 128 slots
+// hold any ELF the skeleton can emit (elf buffer cap 1024 B).
+fn drv_write_elf(path: str, elf: Buffer) -> i64 {
+    let mut a: Array[u64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,];
+    let total: i64 = elf.len;
+    let mut i: i64 = 0;
+    while i < total {
+        let mut packed: u64 = 0;
+        let mut mult: u64 = 1;
+        let mut j: i64 = 0;
+        while j < 8 {
+            if i + j < total {
+                packed = packed + u64(buf_get(elf, i + j)) * mult;
+            }
+            if j < 7 {
+                mult = mult * 256;
+            }
+            j = j + 1;
+        }
+        a[i / 8] = packed;
+        i = i + 8;
+    }
+    let s: str = drv_str_view(a, total);
+    return write_file(path, s);
+}
+
+fn main() -> i64 !{IoWrite, FsRead, FsWrite, alloc} {
+    let argc: i64 = argv_len();
+    if argc < 2 {
+        return drv_usage();
+    }
+    let mut inputs: Array[str] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "",];
+    let mut chunks: Array[str] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+        "", "",];
+    let mut n_in: i64 = 0;
+    let mut out_path: str = "";
+    let mut have_out: Bool = false;
+    let mut want_out: Bool = false;
+    let mut only_inputs: Bool = false;
+    let mut bad: Bool = false;
+    let mut i: i64 = 1;
+    while i < argc {
+        match argv_get(i) {
+            .Ok(s) => {
+                if want_out {
+                    out_path = s;
+                    have_out = true;
+                    want_out = false;
+                } else if only_inputs == false && s == "-o" {
+                    if have_out {
+                        bad = true;
+                    } else {
+                        want_out = true;
+                    }
+                } else if only_inputs == false && s == "--" {
+                    only_inputs = true;
+                } else if only_inputs == false && len(s) > 0 && s[0] == 45 {
+                    bad = true;
+                } else if n_in >= 64 {
+                    bad = true;
+                } else {
+                    inputs[n_in] = s;
+                    n_in = n_in + 1;
+                }
+            },
+            .Err(_) => { bad = true; },
+        }
+        i = i + 1;
+    }
+    if bad || want_out || have_out == false || n_in == 0 {
+        return drv_usage();
+    }
+    // Sort input paths bytewise (bubble sort; n_in <= 64).
+    let mut a: i64 = 0;
+    while a < n_in {
+        let mut b: i64 = 0;
+        while b + 1 < n_in - a {
+            if drv_cmp(inputs[b], inputs[b + 1]) > 0 {
+                let tmp: str = inputs[b];
+                inputs[b] = inputs[b + 1];
+                inputs[b + 1] = tmp;
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    // Deduplicate adjacent paths after sorting.
+    let mut m: i64 = 0;
+    let mut k: i64 = 0;
+    while k < n_in {
+        if m == 0 || drv_cmp(inputs[k], inputs[m - 1]) != 0 {
+            inputs[m] = inputs[k];
+            m = m + 1;
+        }
+        k = k + 1;
+    }
+    n_in = m;
+    // Read inputs in sorted order (read_file traps 101 on IO
+    // error under the seed; see header exit-code note). The
+    // 1024-byte skeleton cap is checked after EACH read and
+    // rejects immediately: spec SS7.3 reads every input before
+    // checking, but each seed read_file bump-allocates a full
+    // READ_CAP+9 = 65545 bytes (codegen.rs gen_read_file HEAD),
+    // so reading more than three files exhausts the 256 KiB
+    // arena and traps 101 before any diagnostic. Stopping at
+    // the cap keeps oversize input a clean exit 1; the only
+    // observable deviation is that a missing file sorted AFTER
+    // the cap-crossing file is never read (its trap is masked
+    // by the earlier rejection).
+    let mut total: i64 = 0;
+    k = 0;
+    while k < n_in {
+        let chunk: str = read_file(inputs[k]);
+        chunks[k] = chunk;
+        total = total + len(chunk) + 1;
+        if total > 1024 {
+            print("s1: rejected: source exceeds skeleton lexer arena");
+            print(total);
+            return 1;
+        }
+        k = k + 1;
+    }
+    let mut src: str = "";
+    k = 0;
+    while k < n_in {
+        src = src + chunks[k];
+        src = src + "\n";
+        k = k + 1;
+    }
+    let lx: Lexed = lex_text(src);
+    if lx.err != 0 {
+        print("s1: rejected: lexer err");
+        print(lx.err);
+        print(lx.err_pos);
+        return 1;
+    }
+    let p: Parser = parse_lexed(lx);
+    if p.err != 0 {
+        print("s1: rejected: parser err");
+        print(p.err);
+        print(p.err_pos);
+        return 1;
+    }
+    let ck: Checked = check_program(p);
+    if ck.err != 0 {
+        print("s1: rejected: checker err");
+        print(ck.err);
+        print(ck.err_pos);
+        return 1;
+    }
+    let cg: Codegen = cg_compile(ck);
+    if cg.err != 0 {
+        print("s1: rejected: codegen err");
+        print(cg.err);
+        print(cg.err_pos);
+        return 1;
+    }
+    let elf: Buffer = elf_wrap_checked(cg.a.code, 0);
+    if elf.err != 0 {
+        print("s1: rejected: elf err");
+        print(elf.err);
+        return 1;
+    }
+    if elf_validate(elf) != 0 {
+        print("s1: rejected: elf self-check");
+        print(elf_validate(elf));
+        return 1;
+    }
+    let written: i64 = drv_write_elf(out_path, elf);
+    if written != elf.len {
+        print("s1: error: cannot publish output");
+        print(written);
+        return 4;
+    }
+    return 0;
 }

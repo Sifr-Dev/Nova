@@ -1,6 +1,13 @@
-# Bootstrap status — fixpoint audit (2026-12-12)
+# Bootstrap status — fixpoint audit (2026-12-12, updated for the B3 driver)
 
-**Verdict: NOT-READY** (canonical `tools/bootstrap_fixpoint.py` run, exit 2).
+**Verdict (latest run): FAIL, exit 1 — S1 is now built by S0, S2 is
+rejected by S1, S3 is not built. No fixpoint**
+(`SHA256(S1)==SHA256(S2)==SHA256(S3)` was NOT verified; S2/S3 do not
+exist). Detail in the update section directly below; the original
+audit that follows it (verdict then: NOT-READY, exit 2) is kept as
+history and is superseded by that section.
+
+**Original verdict: NOT-READY** (canonical `tools/bootstrap_fixpoint.py` run, exit 2).
 No S1/S2/S3 binary exists at the canonical locations, so no SHA-256
 fixpoint (`SHA256(S1)==SHA256(S2)==SHA256(S3)`) was or could be checked.
 Supplying sources moves the verdict only to **FAIL** (exit 1) for two
@@ -10,6 +17,119 @@ against the pre-freeze seed, not a BS-G3/BS-G4 result: there is still
 no frozen S0 (`src/s0seed` is the narrowed, pre-freeze crate,
 `src/s0seed/README.md:9-18`; Gate0 signing is blocker B1 in
 `src/s1/README.md` §5).
+
+## 0. Update 2026-12-12 — B3 driver implemented; S1 built, S2 rejected
+
+`src/s1/main.nova` (12,181 B, SHA-256
+`9bd7d9e276f08ce95428af543fe8d53a647224711b268017bc87f6c225668d85`)
+is now a real compiler driver (it replaces the 3-line hello stub):
+argv via `argv_len`/`argv_get`, `-o OUTPUT` plus input `.nova`
+paths in any order (`--` stops flag parsing), bytewise sort +
+dedup of inputs, read each input, reject if the combined source
+exceeds the skeleton lexer arena (1,024 B, checked per read —
+see below), then lex → parse → check → codegen →
+`elf_wrap_checked` + `elf_validate`, then write the ELF file.
+Build (from `src/s1/`, producer is the installed S0):
+
+```sh
+../../build/bootstrap/s0 buffer.nova lexer.nova parser.nova \
+  checker.nova codegen.nova asm.nova elf.nova main.nova -o s1
+```
+
+Canonical fixpoint run (all eight `src/s1/*.nova` as `src(S1)`):
+
+```sh
+python3 tools/bootstrap_fixpoint.py --s0 build/bootstrap/s0 \
+  --source src/s1/asm.nova --source src/s1/buffer.nova \
+  --source src/s1/checker.nova --source src/s1/codegen.nova \
+  --source src/s1/elf.nova --source src/s1/lexer.nova \
+  --source src/s1/main.nova --source src/s1/parser.nova
+# bootstrap-fixpoint: FAIL (mode=orchestrate), exit 1
+# stage S0: PRESENT  build/bootstrap/s0      sha256=88cd130b…d83592 (1,256,344 B)
+# stage S1: PRESENT  build/bootstrap/fixpoint/s1 sha256=c0f463f2…23f0 (321,012 B, built by S0, exit 0)
+# stage S2: NOT-READY  S1 exited 1 building S2
+# stage S3: NOT-BUILT  blocked by failed generation S2
+# failure: S1 exited 1 building S2
+```
+
+Manual S2-generation run (same command the tool executes) shows the
+driver diagnostic (on stdout — the seed has no stderr builtin, so
+the tool's stderr tail in its `failure:` line is empty):
+
+```text
+$ s1 -o s2 src/s1/*.nova (sorted)
+s1: rejected: source exceeds skeleton lexer arena
+15375
+exit 1
+```
+
+(15,375 = first sorted input `asm.nova` 15,374 B + 1 separator.)
+Iteration note: the first driver version read all inputs before
+the size check and trapped 101 building S2 — each seed `read_file`
+bump-allocates READ_CAP+9 = 65,545 B (HEAD `gen_read_file`,
+`src/s0seed/src/codegen.rs:5719`), so >3 reads exhaust the 256 KiB
+arena. The driver now cap-checks after each read (documented
+deviation from BUILTIN-IO §7.3 read-all-first: a missing file
+sorted after the cap-crossing file is masked by the rejection);
+the rerun above exits 1 cleanly.
+
+Stage/evidence table for this run:
+
+| Stage | Status | Evidence |
+|---|---|---|
+| S0 `build/bootstrap/s0` | PRESENT | 1,256,344 B, SHA-256 `88cd130b83efcb3914b57bcda71832826900b43902262a416655b7cd2db83592`. Host Rust PIE (fails `elf_check --strict` as a dynamic executable — expected; it is not a Nova-emitted ELF). Pre-freeze seed, not frozen S0 (B1). |
+| S1 `build/bootstrap/fixpoint/s1` | PRESENT | 321,012 B, SHA-256 `c0f463f23492c5223ec7540779fb3618c353a57d7498644ea39d5153d5b823f0`, `elf_check.py --strict` PASS. Built by S0 from the 8-file `src(S1)` (190,244 B total). |
+| S2 | NOT-READY | S1 exits 1 building it (rejection above). No file, no hash. |
+| S3 | NOT-BUILT | Blocked by failed generation S2. |
+
+Driver verification (S1 binary built by `build/bootstrap/s0`):
+
+| Case | Result |
+|---|---|
+| fib snippet (`fib`+`sign`+`main`, 285 B file) → ELF file | exit 0; file 925 B, SHA-256 `6ab5daa8df372d39d3cc7d4d6564d59a1ae2b84676f32e56d69c9edeb122869d` — byte-identical to the Stage-5a test-driver materialised ELF; `elf_check.py --strict` PASS; `chmod +x` then run prints `fib:` / `55` / `true` / `1` / `5`, exit 0 |
+| two-file TU (fib in `a_fib.nova`, main in `b_main.nova`), shuffled argv + duplicated input | exit 0, both artifacts SHA-256 `705a7ada…` (sort+dedup works); run prints `55` |
+| usage: no args / `-o` without value / no `-o` / duplicate `-o` / unknown `-z` / bare `-` | exit 2, one usage line, no file read or written (all six probed) |
+| rejection: undefined name (checker 101) / parse error (parser 2) / >1,024 B source (arena) | exit 1 with stage+code+position line; pre-existing output file byte-unchanged, absent output stays absent (probed) |
+| missing input file | **exit 101 trap, not spec exit 4** — seed `read_file` traps on any IO error with no `Result` channel (HEAD `gen_read_file`, `src/s0seed/src/codegen.rs:5719`); canonical BUILTIN-IO §7.1 exit 4 needs the `fs_read_all` surface (absent, `src/s0seed/README.md:271-275`) |
+| diagnostics channel | stdout via `print` — seed has no stderr builtin, so BIO-OUT3 (empty compiler stdout) cannot be honoured yet |
+| output mode | 0644 (`write_file` O_CREAT 0644, HEAD `gen_write_file` codegen.rs:5784-5795); no temp+rename/chmod intrinsic exists — `chmod +x` by the caller (the fixpoint tool does this itself) |
+
+Byte-encoding blocker + stopgap (documented in `src/s1/main.nova`
+header): the seed `write_file` accepts only `str` data (HEAD
+`src/s0seed/src/codegen.rs:5348-5366` rejects `Array`/`Bytes`), and
+a seed `str` is always valid UTF-8 (`\xNN` decodes to scalar
+U+00NN then UTF-8-encodes, HEAD `src/s0seed/src/lexer.rs:574`), so
+bytes 0xC0/0xC1/0xF5–0xFF are unreachable — the 925 B fib ELF
+contains 0xC0, 0xC1, 0xF7, 0xF8, 0xFD, 0xFE, 0xFF (measured). The
+driver packs ELF bytes into `Array[u64]` slots and reinterprets
+the array as `str` via an `if`-expression branch-type mismatch the
+seed infer never checks (HEAD `src/s0seed/src/codegen.rs:6331-6342`:
+result type = then-branch type, else-type uncompared). A frozen F0
+checker must reject this; it is isolated in
+`drv_str_view`/`drv_write_elf` (`src/s1/main.nova`) as a pre-freeze
+stopgap to be replaced by BUILTIN-IO `fs_write_file(Bytes)` or a
+slot-packing `write_file` writer in the seed. (The working tree's
+uncommitted seed change relaxing `write_file` to accept
+`Array[i64]` is not in `build/bootstrap/s0`, and its writer emits
+raw slot memory — header count bytes from element 0 — not packed
+bytes; probe-verified, not relied on.)
+
+Why S2 still cannot be built, in the order the driver/front-end
+will hit them: (1) skeleton caps — combined source 190,244 B vs
+1,024 B lexer arena (`src/s1/lexer.nova` `arena_in`), 128 tokens,
+85 nodes, 1,024 B code arena; (2) skeleton parser accepts only
+`fn` decls (`src/s1/parser.nova` `parse_program` err 1/12) — every
+S1 file begins with `use`/`struct`/`enum`; (3) skeleton
+checker/codegen reject struct/enum/`match`/`Result`/`for`/str
+values and >6 args (codegen errs 201–212) — the driver itself
+sticks out of the skeleton subset on all of these; (4) seed
+runtime limits above (64 KiB read cap, 65,545 B per-read arena
+charge, 0644/no-rename publish, no stderr). **No fixpoint claim:**
+S1 exists and is strict-clean; S2/S3 do not exist, so
+`SHA256(S1)==SHA256(S2)==SHA256(S3)` is unverified and currently
+false-by-absence. Next unblock is front-end widening (source-sized
+arenas, struct/enum/use parsing, checker/codegen completion per
+`src/s1/README.md` §6), not driver work.
 
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS
