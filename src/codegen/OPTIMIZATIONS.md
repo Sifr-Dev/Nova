@@ -1,7 +1,7 @@
-# Codegen optimisation levels (-O0 / -O1) and cost model
+# Codegen optimisation levels (-O0 / -O1 / -O2) and cost model
 
-This note documents the two optimisation levels of `src/codegen`
-(`compiler.py`), what -O1 does and deliberately does not do, the
+This note documents the optimisation levels of `src/codegen`
+(`compiler.py`), what -O1 and -O2 do and deliberately do not do, the
 cost model behind the choices, and the measured effect. Numbers
 come from `bench/compare_codegen.py` (regenerating
 `bench/CODEGEN-RESULTS.md`); see that file for methodology,
@@ -13,11 +13,13 @@ caveats, and raw samples.
 from codegen import compile_source
 elf_o0 = compile_source(src)                  # historical naive codegen
 elf_o1 = compile_source(src, opt_level=1)     # folding + peepholes
+elf_o2 = compile_source(src, opt_level=2)     # -O1 + loop register allocation
 ```
 
 ```sh
 python3 -m codegen prog.nova -o prog          # -O0 (default)
 python3 -m codegen prog.nova -O1 -o prog      # -O1
+python3 -m codegen prog.nova -O2 -o prog      # -O2
 ```
 
 `-O0` is the default and produces the historical naive emission
@@ -68,6 +70,52 @@ slots, results flow through RAX/RCX, no inlining, no loop
 transforms, no strength reduction (the loopsum loop is *not*
 turned into a closed form; it still executes per iteration).
 
+## What -O2 adds
+
+-O2 is -O1 plus one narrow, whole-function-gated register
+allocation (`regalloc.py: plan_loop_registers`, consumed in
+`_GeneralCompiler._gen_function`):
+
+* The planner walks one function and accepts only: scalar
+  (i64/Bool) parameters and scalar/Unit result; explicitly
+  i64/Bool-annotated scalar `let`s; assignments to variables;
+  `while` loops with `break`/`continue`; blocks; `return`;
+  expression statements; literals, variables, unary/binary scalar
+  expressions; and direct calls to functions whose resolved
+  signature is all-scalar/Unit (plus scalar `print(...)`
+  statements). Any other construct anywhere in the function --
+  `if`/`for`/`match`, blocks as values, composites, field/index
+  access, address-of, `scope`/`spawn`, unannotated lets,
+  non-scalar callees, string/char values -- rejects the *whole
+  function*, which is then emitted byte-identically to -O1
+  (pinned by `TestOptLevel2Run.test_o2_fallback_is_byte_identical_to_o1`).
+  Functions with no loop, or no loop-hot variable, also decline.
+* Accepted bindings get whole lexical intervals (never split);
+  a bounded linear scan assigns at most three of them to the
+  callee-saved registers RBX/R12/R13 (hot loop uses win ties;
+  losers keep stack slots for their whole interval). Every
+  binding still reserves its stack slot; an allocated binding's
+  slot is simply never read or written.
+* Allocating functions push/pop exactly the callee-saved
+  registers they use (prologue/single return label). No spill at
+  call sites is needed: callees preserve callee-saved registers,
+  and no other emitted path in this compiler touches RBX/R12/R13
+  (the runtime itoa/`print`, divqr and copy helpers use only
+  caller-saved registers) -- so register-resident values survive
+  calls, recursion and nested loops unchanged. Traps still jump
+  to the shared exit-101 block (no restore needed on process exit).
+* Reads/writes of resident bindings become register moves;
+  `x = x <op> rhs` additionally gets a direct form on the
+  register itself for `+`/`-`/`*`/comparisons with an imm32 or
+  simple RHS (overflow trap check preserved; `/`/`%` excluded).
+  Defence in depth: reaching place/composite lowering for a
+  resident binding raises an internal `CodegenError` instead of
+  silently reading its stale slot (unreachable for
+  planner-accepted functions).
+
+Still no inlining, no loop-invariant hoisting, no strength
+reduction, no allocation for straight-line-only functions.
+
 ## Cost model
 
 The MIR-side inline cost model lives in `src/mir/optimizer.py`
@@ -84,6 +132,8 @@ operation (excluding generation of the operands themselves):
 | -O1 simple RHS | 1 load into RCX | no spill; load happens after the left operand, so a left-side call cannot have changed the value (callees cannot mutate this frame's slots) |
 | -O1 folded | 0 (a single `mov` for the literal result) | the whole operation disappears |
 | -O1 identity (`x + 0` etc.) | 0 | operation disappears, `x` generated once |
+| -O2 resident read/write | `mov` reg<->RAX instead of load/store `[rbp-slot]` | slot still reserved, never touched |
+| -O2 direct `x = x + imm` | `add reg,imm` + `jo` (2 instrs) | no RAX/RCX round-trip, no store |
 
 For the loopsum inner loop (`s = s + i; i = i + 1;` plus the
 `i <= n` test), -O1 removes, per iteration: the `push`/`pop` pair
@@ -94,18 +144,16 @@ loads/stores of `s` and `i` in their stack slots remain.
 
 ## Rejected / deferred alternatives
 
-* **Register-resident loop variables** (e.g. keep `i`/`s` in a
-  register across the loop): rejected as too risky for this
-  codegen's shape. Caller-saved registers are clobbered by every
-  call and by the `print` itoa sequence; callee-saved registers
-  (RBX, R12-R15) would require save/restore in every prologue/
-  epilogue plus a whole-program guarantee that no emitted path
-  (including future extended-subset code) clobbers them, correct
-  handling of shadowed `let`s, recursion activations, and
-  break/continue edges. The expected win is also bounded: the
-  slots are L1-resident and the dominant remaining costs are the
-  per-operation trap checks and branches, not the loads. Left as
-  future work behind a register allocator, not a peephole.
+* **General register allocation**: the general form remains
+  rejected as too risky for this codegen's shape (caller-saved
+  registers are clobbered by calls and the `print` itoa; a general
+  allocator would need CFG liveness, splitting, and a
+  whole-program guarantee for future extended-subset paths). The
+  narrow loop-local subset described under "What -O2 adds" is the
+  part that shipped: callee-saved RBX/R12/R13 only, whole-function
+  whitelist, whole intervals, stack-slot fallback, differential
+  tests at all levels. The measured win is indeed bounded (see
+  below): slots are L1-resident and trap checks/branches remain.
 * **`setcc` for comparisons**: the assembler's `setcc_r64` zeroes
   its target with `xor` *before* `setcc`, which destroys the
   comparison flags it would read. The branch-pair sequence
@@ -136,33 +184,40 @@ bug. `||` now branches to a load-1 label on either truthy side
 ## Measured effect
 
 From the latest `bench/compare_codegen.py` run (n=25, interleaved
--O0/-O1/Rust, batched per-workload p50; see
+-O0/-O1/-O2/Rust, batched per-workload p50; see
 `bench/CODEGEN-RESULTS.md` for the full tables, single-shot rows,
 and raw samples):
 
-| workload (batched, per-workload p50) | Nova -O0 | Nova -O1 | Rust -O2 |
-|---|---:|---:|---:|
-| fib22 x200 | 0.1132 ms | 0.1125 ms | 0.0455 ms |
-| loopsum50k x1000 | 0.0598 ms | 0.0465 ms | 0.0068 ms |
+| workload (batched, per-workload p50) | Nova -O0 | Nova -O1 | Nova -O2 | Rust -O2 |
+|---|---:|---:|---:|---:|
+| fib22 x200 | 0.1139 ms | 0.1139 ms | 0.1108 ms | 0.0471 ms |
+| loopsum50k x1000 | 0.0600 ms | 0.0469 ms | 0.0356 ms | 0.0068 ms |
 
 Single-shot rows are startup-dominated and are not quoted here
 (see the results file). Binary sizes (same run): fib22 533 -> 500
-bytes (-O0 -> -O1), fib22_batch 668 -> 616, loopsum50k 473 -> 449,
-loopsum50k_batch 645 -> 605.
+-> 500 bytes (-O0 -> -O1 -> -O2; the single-shot fib program is
+planner-rejected, so -O2 == -O1 there), fib22_batch 668 -> 616 ->
+608, loopsum50k 473 -> 449 -> 434, loopsum50k_batch 645 -> 605 ->
+582.
 
-Interpretation of the two rows: loopsum gains ~1.29x (p50) from
-spill removal in its inner loop. fib22 gains nothing measurable
-(1.01x, within noise): its hot operations are calls with complex
-operands (`fib(n-1) + fib(n-2)`), where only the constant
-subtractions peephole and call/return overhead dominates.
+Interpretation of the two rows: loopsum gains ~1.28x (p50) from
+-O1 spill removal in its inner loop and a further ~1.32x from
+-O2 register residence (~1.68x over -O0). fib22 gains nothing
+measurable at either level (1.01x / 1.03x p50, within noise):
+its hot function is planner-rejected (`if` + recursion) and its
+hot operations are calls with complex operands
+(`fib(n-1) + fib(n-2)`), where call/return overhead dominates;
+only the batch loop's accumulator/counter are resident.
 
 Reading: -O1 is a small, constant-factor win on spill-heavy
 straight-line/loop code (it removes spill instructions and folds
-literal work) and does not change the complexity class of any
-workload. The remaining gap to Rust `-O2` is dominated by things
--O1 does not attempt: register allocation, the per-operation
-checked-overflow trap branches, and optimiser transformations
-up to closed-form strength reduction. No general "Nova is
+literal work); -O2 adds a further constant-factor win on
+planner-accepted loops only. Neither changes the complexity
+class of any workload. The remaining gap to Rust `-O2` is
+dominated by things neither attempts: the per-operation
+checked-overflow trap branches, inlining, and optimiser
+transformations up to closed-form strength reduction (the Rust
+loopsum row is a closed form, not a loop). No general "Nova is
 faster/slower than Rust" claim is made.
 
 ## Tests
@@ -181,3 +236,12 @@ faster/slower than Rust" claim is made.
   complex-left/simple-right calls, literal-`if` block effects,
   determinism, fallback-assembler byte equality at -O1, strict
   ELF profile, CLI `-O1`, and invalid-level rejection.
+* `TestOptLevel2Run` -- differential -O2 vs -O0/-O1 (stdout +
+  exit code): allocating caller/callee pairs, recursive
+  allocating functions, shadowing (inner and same-scope),
+  sequential-block register reuse, nested loops, >3-variable
+  register pressure (spilling), Bool bindings, break/continue,
+  mid-loop division-by-zero and direct-form overflow traps
+  (same stdout prefix and exit 101 at all levels), byte-identical
+  -O1 fallback for planner-rejected programs, determinism,
+  fallback-assembler byte equality and strict ELF at -O2, CLI `-O2`.

@@ -291,9 +291,10 @@ class TestTraitLimits(unittest.TestCase):
         """
         self.assertEqual(lines_of(src), ["10", "12"])
 
-    def test_dyn_cast_forms_are_parse_errors(self):
-        # Limit pin: `as dyn Trait` / `is` / `as?` casts (dynamic.md)
-        # are not expression forms in this subset.
+    def test_dyn_cast_forms_parse_and_dispatch(self):
+        # `as dyn Trait` upcasts (DY-DYN/DY-CAST) parse and evaluate:
+        # dispatch goes through the single trait to the concrete impl.
+        # Full cast semantics live in test_dynamic_closures_timers.py.
         src = """
         trait Shape { fn area(&self) -> i64; }
         struct Rect { w: i64, h: i64, }
@@ -304,8 +305,7 @@ class TestTraitLimits(unittest.TestCase):
             print(d.area());
         }
         """
-        with self.assertRaises(ParseError):
-            run_source(src)
+        self.assertEqual(lines_of(src), ["2"])
 
     def test_trait_fn_with_default_body_is_parse_error(self):
         src = "trait T { fn m(&self) -> i64 { return 1; } }"

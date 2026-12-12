@@ -40,7 +40,8 @@ RUN_OK = sys.platform.startswith("linux") \
     and platform.machine() in ("x86_64", "AMD64")
 __all__ = ["TestElfProfile", "TestExamples", "TestRunBinary",
            "TestSubsetRejection", "TestCli", "TestFibEndToEnd",
-           "TestGeneralSubset", "TestConstantFolding", "TestOptLevelRun"]
+           "TestGeneralSubset", "TestConstantFolding", "TestOptLevelRun",
+           "TestOptLevel2Run"]
 
 
 def _load_tool(name, filename):
@@ -809,6 +810,180 @@ class TestOptLevelRun(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             run = subprocess.run([str(out)], capture_output=True, timeout=10)
             self.assertEqual((run.stdout, run.returncode), (b"55\n", 7))
+
+
+class TestOptLevel2Run(unittest.TestCase):
+    """-O2 (loop-local callee-saved register allocation, regalloc.py)
+    vs -O0/-O1 differentially: identical stdout + exit code (traps
+    included) on planner-accepted programs, byte-identical to -O1 on
+    planner-rejected programs (stack-slot fallback)."""
+
+    def assert_same_at_all_levels(self, source, stdout, code=0):
+        for lvl in (0, 1, 2):
+            r = _run_opt(source, lvl)
+            self.assertEqual(r.stdout, stdout, f"O{lvl}: {r.stderr}")
+            self.assertEqual(r.returncode, code, f"O{lvl}")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o2_loops_and_calls(self):
+        self.assert_same_at_all_levels(
+            TestOptLevelRun.LOOPSUM_SRC, b"1250025000\n")
+        # Allocating caller + allocating callee (prologue/epilogue
+        # save/restore on both sides), values live across calls.
+        self.assert_same_at_all_levels(
+            "fn f(n: i64) -> i64 { let mut a: i64 = 0; let mut j: i64 = 0; "
+            "while (j < n) { a = a + j; j = j + 1; } return a; } "
+            "fn main() { let mut t: i64 = 0; let mut i: i64 = 0; "
+            "while (i < 5) { t = t + f(10); i = i + 1; } print(t); }",
+            b"225\n")
+        # Non-allocating recursive callee called from an allocating loop.
+        self.assert_same_at_all_levels(
+            "fn fib(n: i64) -> i64 { if n < 2 { return n; } "
+            "return fib(n - 1) + fib(n - 2); } "
+            "fn main() { let mut t: i64 = 0; let mut i: i64 = 0; "
+            "while (i < 4) { t = t + fib(10); i = i + 1; } print(t); }",
+            b"220\n")
+        # Allocating recursive function: each activation's registers
+        # must survive the recursive call.
+        self.assert_same_at_all_levels(
+            "fn rec(n: i64) -> i64 { let mut s: i64 = n; let mut i: i64 = 0; "
+            "while (0 < n) { i = i + 1; return rec(n - 1) + s; } "
+            "return s + 100; } fn main() { print(rec(5)); }", b"115\n")
+        # print inside the loop (runtime itoa clobbers caller-saved
+        # registers only) and complex-RHS assignment via the generic path.
+        self.assert_same_at_all_levels(
+            "fn main() { let mut s: i64 = 1; let mut i: i64 = 0; "
+            "while (i < 4) { print(s); s = s * 3; i = i + 1; } }",
+            b"1\n3\n9\n27\n")
+        self.assert_same_at_all_levels(
+            "fn f(n: i64) -> i64 { return n * 2; } "
+            "fn main() { let mut x: i64 = 3; let mut i: i64 = 0; "
+            "while (i < 3) { x = f(x) + x; i = i + 1; } print(x); }",
+            b"81\n")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o2_shadowing_pressure_and_nesting(self):
+        # Shadowed let: initializer sees the outer binding; the outer
+        # binding is unchanged after the inner scope.
+        self.assert_same_at_all_levels(
+            "fn main() { let mut x: i64 = 1; let mut s: i64 = 0; "
+            "let mut i: i64 = 0; while (i < 3) { let x: i64 = x + 10; "
+            "s = s + x; i = i + 1; } print(s); print(x); }", b"33\n1\n")
+        # Same-scope redefinition: the second let's initializer reads
+        # the first binding; each needs its own interval/register.
+        self.assert_same_at_all_levels(
+            "fn main() { let mut x: i64 = 1; let mut i: i64 = 0; "
+            "while (i < 2) { i = i + 1; } let x: i64 = x + 41; print(x); }",
+            b"42\n")
+        # Sequential inner blocks (register reuse after scope exit).
+        self.assert_same_at_all_levels(
+            "fn main() { let mut s: i64 = 0; let mut i: i64 = 0; "
+            "while (i < 2) { { let a: i64 = 5; s = s + a; } "
+            "{ let b: i64 = 7; s = s + b; } i = i + 1; } print(s); }",
+            b"24\n")
+        # Nested loops with a let in the outer body.
+        self.assert_same_at_all_levels(
+            "fn main() { let mut s: i64 = 0; let mut i: i64 = 0; "
+            "while (i < 3) { let mut j: i64 = 0; while (j < 3) "
+            "{ s = s + i * j; j = j + 1; } i = i + 1; } print(s); }",
+            b"9\n")
+        # Register pressure: five hot accumulators, three registers;
+        # the planner spills the rest to stack slots for their whole
+        # interval -- the result must still be exact.
+        self.assert_same_at_all_levels(
+            "fn main() { let mut a: i64 = 0; let mut b: i64 = 0; "
+            "let mut c: i64 = 0; let mut d: i64 = 0; let mut e: i64 = 0; "
+            "let mut i: i64 = 0; while (i < 4) { a = a + 1; b = b + 2; "
+            "c = c + 3; d = d + 4; e = e + 5; i = i + 1; } print(a); "
+            "print(b); print(c); print(d); print(e); }",
+            b"4\n8\n12\n16\n20\n")
+        # Bool binding register-resident across the loop.
+        self.assert_same_at_all_levels(
+            "fn main() { let mut b: Bool = true; let mut i: i64 = 0; "
+            "while (i < 3) { b = b && true; i = i + 1; } print(b); }",
+            b"true\n")
+        # Unconditional break/continue (an `if` guard would make the
+        # whole function planner-ineligible and fall back instead).
+        self.assert_same_at_all_levels(
+            "fn main() { let mut i: i64 = 0; let mut s: i64 = 0; "
+            "while (i < 10) { i = i + 1; s = s + i; break; } print(s); }",
+            b"1\n")
+        self.assert_same_at_all_levels(
+            "fn main() { let mut i: i64 = 0; let mut s: i64 = 0; "
+            "while (i < 4) { i = i + 1; s = s + i; continue; } print(s); }",
+            b"10\n")
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_o2_traps_match_other_levels(self):
+        # Division by zero mid-loop: same stdout prefix, same exit 101.
+        self.assert_same_at_all_levels(
+            "fn main() { let mut s: i64 = 10; let mut i: i64 = 0; "
+            "while (i < 5) { print(s); s = s / (i - 2); i = i + 1; } "
+            "print(s); }", b"10\n-5\n5\n", code=101)
+        # Overflow through the direct register form (`x = x + 1`
+        # as add-reg-imm) must still trap, not wrap.
+        self.assert_same_at_all_levels(
+            "fn main() { let mut x: i64 = 9223372036854775807; "
+            "let mut i: i64 = 0; while (i < 2) { print(x); x = x + 1; "
+            "i = i + 1; } print(x); }",
+            b"9223372036854775807\n", code=101)
+        # -INT64_MIN-shaped RHS trap via `-var` in the direct form.
+        self.assert_same_at_all_levels(
+            "fn main() { let mut x: i64 = -9223372036854775807 - 1; "
+            "let mut i: i64 = 0; while (i < 1) { x = 0 + -x; i = i + 1; } "
+            "print(x); }", b"", code=101)
+        # Non-trapping division/modulo through the generic path.
+        self.assert_same_at_all_levels(
+            "fn main() { let mut x: i64 = 100; let mut i: i64 = 0; "
+            "while (i < 3) { x = x / 3; i = i + 1; } print(x); }", b"3\n")
+
+    def test_o2_fallback_is_byte_identical_to_o1(self):
+        # Planner-rejected functions (if/recursion, unannotated lets,
+        # composites) must emit exactly the -O1 bytes at -O2.
+        for src in (
+            "fn fib(n: i64) -> i64 { if n < 2 { return n; } "
+            "return fib(n - 1) + fib(n - 2); } "
+            "fn main() { print(fib(10)); }",
+            "fn main() { let mut s = 0; let mut i = 0; "
+            "while (i < 3) { s = s + i; i = i + 1; } print(s); }",
+            "struct P { x: i64 } fn main() { let mut p: P = P { x: 1 }; "
+            "let mut i: i64 = 0; while (i < 3) { p.x = p.x + 1; "
+            "i = i + 1; } print(p.x); }",
+            # Straight-line only: no loop, planner declines.
+            "fn main() { let x: i64 = 41; print(x + 1); }",
+        ):
+            self.assertEqual(compile_source(src, opt_level=2),
+                             compile_source(src, opt_level=1), src)
+
+    def test_o2_smaller_deterministic_and_strict(self):
+        src = TestOptLevelRun.LOOPSUM_SRC
+        o2 = compile_source(src, opt_level=2)
+        self.assertLess(len(o2), len(compile_source(src, opt_level=1)))
+        self.assertEqual(o2, compile_source(src, opt_level=2))
+        prog = lower_source(src, opt_level=2)
+        self.assertEqual(prog.opt_level, 2)
+        via_fallback = _compiler._generate_general_elf(
+            prog.decls, use_tools=False, opt_level=2)
+        self.assertEqual(via_fallback, prog.to_bytes())
+        self.assertTrue(
+            elf_check.validate_bytes(via_fallback, strict=True).ok)
+
+    @unittest.skipUnless(RUN_OK, "needs a Linux x86-64 host to run the ELF")
+    def test_cli_o2(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d, "loop.nova")
+            src.write_text(TestOptLevelRun.LOOPSUM_SRC, encoding="utf-8")
+            out = Path(d, "loop")
+            env = {**os.environ, "PYTHONPATH": str(SRC_DIR)}
+            r = subprocess.run(
+                [sys.executable, "-m", "codegen", str(src), "-O2",
+                 "-o", str(out)],
+                capture_output=True, text=True, env=env, timeout=30,
+                cwd=ROOT)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run = subprocess.run([str(out)], capture_output=True, timeout=10)
+            self.assertEqual((run.stdout, run.returncode),
+                             (b"1250025000\n", 0))
 
 
 # Extended-subset tests (structs, enums + match, arrays + for) live in

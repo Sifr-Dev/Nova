@@ -69,26 +69,103 @@ class Parser:
                 decls.append(self.parse_trait_decl())
             elif self.at("impl"):
                 decls.append(self.parse_impl_decl())
+            elif self.at("type"):
+                # Top-level type alias `type Name = Target;` (DY-ID):
+                # recorded so alias identity resolves in type_id/casts.
+                self.pos += 1
+                aname = self.expect("IDENT").text
+                self._skip_generic_params()
+                self.expect("=")
+                target = self._capture_type_arg()
+                self.expect(";")
+                decls.append(A.TypeAliasDecl(aname, target))
+            elif self.at("IDENT") and self.peek().text == "comptime" \
+                    and self.peek(1).kind == "fn":
+                self.pos += 1  # `comptime` (contextual): DY-REFL context flag
+                decl = self.parse_fn()
+                decl.comptime = True
+                decls.append(decl)
             else:
                 decls.append(self.parse_fn())
         return decls
 
+    def _capture_generic_params(self):
+        """Consume an optional `<...>` or `[...]` generic-parameter list,
+        returning the binder names (the leading IDENT of each top-level
+        comma segment: `T` in `T`, `N` in `N: Nat`). Bounds are dropped.
+        Nested `<`/`[` push close expectations (`>>` splits like type args,
+        via _eat_gt), so `Succ(N)` parens inside bounds are inert."""
+        if not (self.at("<") or self.at("[")):
+            return []
+        stack = []
+        names = []
+        seg_start = True
+        while not self.at("EOF"):
+            t = self.peek()
+            if t.kind == "<":
+                stack.append(">")
+                self.pos += 1
+                seg_start = len(stack) == 1
+                continue
+            if t.kind == "[":
+                stack.append("]")
+                self.pos += 1
+                seg_start = len(stack) == 1
+                continue
+            if stack and stack[-1] == ">" and self._at_gt():
+                self._eat_gt()
+                stack.pop()
+                if not stack:
+                    return names
+                seg_start = False
+                continue
+            if t.kind == "]" and stack and stack[-1] == "]":
+                self.pos += 1
+                stack.pop()
+                if not stack:
+                    return names
+                seg_start = False
+                continue
+            if len(stack) == 1:
+                if t.kind == ",":
+                    seg_start = True
+                elif t.kind == "IDENT" and seg_start:
+                    names.append(t.text)
+                    seg_start = False
+                elif t.kind == ":":
+                    seg_start = False
+            self.pos += 1
+        self.error("unterminated generic parameter list")
+
     def _skip_generic_params(self):
-        """Consume an optional `<...>` generic-parameter list, dropped.
-        Nested `<`/`>` are depth-counted (`>>` splits like type args)."""
-        if not self.at("<"):
-            return
+        """Consume an optional `<...>`/`[...]` generic list, dropped
+        (see _capture_generic_params)."""
+        self._capture_generic_params()
+
+    def _skip_wcet_attr(self):
+        """Consume an optional `wcet[...]` tier attribute on a fn head
+        (timers TC-V surface: `wcet[Declared(budget: Duration::...)]`):
+        parsed and dropped (the oracle enforces no WCET tiers)."""
+        if not (self.at("IDENT") and self.peek().text == "wcet"
+                and self.peek(1).kind == "["):
+            return []
+        self.pos += 1  # 'wcet'
+        toks = []
         depth = 0
         while not self.at("EOF"):
-            if self.at("<"):
-                depth += 1; self.pos += 1
-            elif self._at_gt():
-                depth -= 1; self._eat_gt()
-                if depth == 0:
-                    return
-            else:
+            t = self.peek()
+            if t.kind in ("[", "("):
+                depth += 1
+            elif t.kind in ("]", ")"):
+                depth -= 1
                 self.pos += 1
-        self.error("unterminated generic parameter list")
+                toks.append(t.text)
+                if depth == 0:
+                    return toks
+                continue
+            toks.append(t.text)
+            self.pos += 1
+        self.error("unterminated wcet[...] attribute")
 
     def _skip_where(self, stops=("{",)):
         """Consume an optional `where ...` clause up to a stop token (the
@@ -243,7 +320,8 @@ class Parser:
         block, or (trait items) terminated by the caller's `;`."""
         self.expect("fn")
         name = self.expect("IDENT").text
-        self._skip_generic_params()
+        generic_params = self._capture_generic_params()
+        wcet = self._skip_wcet_attr()
         self.expect("(")
         params, muts = [], []
         has_receiver = False
@@ -271,7 +349,9 @@ class Parser:
                     if self.eat(":"): self.parse_type()
                 if not self.eat(","): break
         self.expect(")")
+        wcet = self._skip_wcet_attr() or wcet
         if self.eat("->"): self.parse_type()
+        wcet = self._skip_wcet_attr() or wcet
         # optional effect set: !{...} (parsed, ignored -- oracle has no effects)
         if self.eat("!"):
             self.expect("{")
@@ -281,7 +361,8 @@ class Parser:
             self.expect("}")
         self._skip_where(stops=("{",) if with_body else (";",))
         body = self.parse_block() if with_body else None
-        return A.FnDecl(name, params, body, muts, has_receiver)
+        return A.FnDecl(name, params, body, muts, has_receiver,
+                        generic_params, False, wcet)
 
     def parse_type(self):
         """Skip one type, returning its nominal head name (last path
@@ -334,6 +415,14 @@ class Parser:
             self.pos += 1
             if not self.at("IDENT"): self.error("expected identifier after '.'/'::' in type")
             head = self.expect("IDENT").text
+        if self.at("("):  # const application term `Succ(N)` / `Succ(3)` (IX-OPS)
+            self.pos += 1
+            if not self.at(")"):
+                while True:
+                    self._parse_type_arg()
+                    if not self.eat(","): break
+                    if self.at(")"): break
+            self.expect(")")
         while True:  # angle generics (canonical) and square spellings (legacy fixtures)
             if self.eat("<"):
                 if not self._at_gt():
@@ -459,8 +548,28 @@ class Parser:
     _LEVELS = [("||",), ("&&",), ("==", "!="), ("<", "<=", ">", ">="),
                ("<<", ">>"), ("+", "-"), ("*", "/", "%")]
 
+    def _cast_tail(self, expr):
+        """Cast suffixes (DY-CAST) wrapping one unary/postfix operand:
+        `e as T`, `e as? T`, `e as! T`, `e is T`. Applied at the binary
+        base so a cast binds looser than unary ops (`-1 as u8` converts
+        -1) but tighter than binary ops (`a + b as i64` converts b).
+        `as?`/`as!` lex as `as` + `?`/`!`."""
+        while True:
+            if self.at("as"):
+                self.pos += 1
+                op = "as"
+                if self.eat("?"): op = "as?"
+                elif self.eat("!"): op = "as!"
+                expr = A.Cast(expr, op, self._parse_cast_target())
+                continue
+            if self.at("IDENT") and self.peek().text == "is":
+                self.pos += 1
+                expr = A.Cast(expr, "is", self._parse_cast_target())
+                continue
+            return expr
+
     def _binary(self, level):
-        if level >= len(self._LEVELS): return self._unary()
+        if level >= len(self._LEVELS): return self._cast_tail(self._unary())
         left = self._binary(level + 1)
         while self.peek().kind in self._LEVELS[level]:
             op = self.peek().kind; self.pos += 1
@@ -563,9 +672,47 @@ class Parser:
             name = self.expect("IDENT").text
             while self.eat("::"):
                 name += "." + self.expect("IDENT").text
+            if self.at("("):  # const application `Succ(N)` in a type-arg list
+                self.pos += 1
+                nested = []
+                if not self.at(")"):
+                    while True:
+                        nested.append(self._capture_type_arg())
+                        if not self.eat(","): break
+                        if self.at(")"): break
+                self.expect(")")
+                return (name, nested)
             nested = self._capture_type_args() if self.at("<") or self.at("[") else []
             return (name, nested)
         self.error(f"expected a type argument, got {t.kind!r}")
+
+    def _parse_cast_target(self):
+        """One cast target type, kept as a capture descriptor (same shapes
+        as _capture_type_arg, plus `('dyn', trait)` and borrow wrappers):
+        `&[mut] T`, `&[mut] dyn Trait`, `dyn Trait`, or a plain type."""
+        if self.at("&"):
+            self.pos += 1
+            mut = self.eat("mut")
+            return ("&mut" if mut else "&", self._parse_cast_target())
+        if self.at("IDENT") and self.peek().text == "dyn":
+            self.pos += 1
+            return ("dyn", self._capture_type_arg())
+        return self._capture_type_arg()
+
+    def _parse_pipe_params(self):
+        """At '|': consume `|name, ...|` (labels/types tolerated, dropped),
+        return the parameter names."""
+        self.expect("|")
+        params = []
+        if not self.at("|"):
+            while True:
+                self.eat("mut")
+                params.append(self.expect("IDENT").text)
+                if self.eat(":"): self.parse_type()
+                if not self.eat(","): break
+                if self.at("|"): break
+        self.expect("|")
+        return params
 
     def _postfix_tail(self, expr):
         while True:
@@ -574,12 +721,36 @@ class Parser:
                 continue
             if self.at("{") and isinstance(expr, A.Call) \
                     and isinstance(expr.callee, A.Var) \
-                    and expr.callee.name in ("timeout", "retry", "every"):
-                # Trailing-block construct `timeout(d) { body }` (timers.md):
-                # parsed as a unit so the block is not a bare statement.
-                body = self.parse_block()
-                expr = A.TrailingCall(expr.callee.name, expr.args, body,
-                                      getattr(expr, "type_args", []))
+                    and (expr.callee.name in ("timeout", "retry", "every")
+                         or (expr.callee.name in ("par_map", "par_reduce")
+                             and self.peek(1).kind == "|")):
+                # par_* trailing form is the pipe-closure spelling only:
+                # a bare `{` after par_map(...) is a following block/match
+                # brace, never a trailing body.
+                # Trailing-block construct `timeout(d) { body }` (timers.md) /
+                # trailing pipe closure `par_map(...) { |x| ... }`
+                # (parallel.md section 1): parsed as a unit so the block
+                # is not a bare statement.
+                if self.peek(1).kind == "|":
+                    self.pos += 1  # '{'
+                    params = self._parse_pipe_params()
+                    if self.at("{"):
+                        body = self.parse_block()
+                    else:
+                        stmts = []
+                        while not self.at("}"):
+                            if self.at("EOF"):
+                                self.error("unterminated trailing closure")
+                            stmts.append(self.parse_stmt())
+                        self.expect("}")
+                        body = A.BlockStmt(stmts)
+                    expr = A.TrailingCall(expr.callee.name, expr.args,
+                                          A.Closure(params, body),
+                                          getattr(expr, "type_args", []))
+                else:
+                    body = self.parse_block()
+                    expr = A.TrailingCall(expr.callee.name, expr.args, body,
+                                          getattr(expr, "type_args", []))
                 continue
             # Generic call `name<T>(...)` / `name[T](...)` (Vec<i64>(...),
             # reshape_checked[Array[i64, 3]](...), legacy chan[T](...)):
@@ -821,6 +992,10 @@ class Parser:
         if self.eat("spawn"): return A.Spawn(self.parse_block())
         if self.eat("select"): return self._parse_select()
         if self.eat("match"): return self._parse_match()
+        if self.at("|"):  # pipe closure `|x, y| expr` / `|x| { ... }`
+            params = self._parse_pipe_params()
+            body = self.parse_block() if self.at("{") else self.parse_expr()
+            return A.Closure(params, body)
         t = self.peek()
         if t.kind == "INT":
             self.pos += 1

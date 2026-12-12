@@ -77,9 +77,17 @@ world already printed.
   (Result) and `Duration::ZERO`, `i64::MAX`/`i64::MIN`, declared-enum
   qualified ctors (`Backoff::Fixed(d)`, `Type.Variant`), user inherent
   impl associated fns (`UserId::mint(..)`), and `a::b::f(..)` module
-  paths to a user fn of the last segment.  `timeout(d) { }` /
-  `retry(...) { }` / `every(...) { }` trailing-block calls parse as a
-  unit but trap `type` (timers constructs are unsupported at run time).
+  paths to a user fn of the last segment.  Casts (DY-CAST): `e as T`
+  (upcast to `dyn Trait`, identity, or numeric conversion trapping
+  `overflow` out of range), `e as? T` -> `Option`, `e as! T` (traps
+  `cast-error`, 101, on mismatch), `e is T` (bool); `is`/`as?`/`as!`
+  require an erased source, plain `as` never downcasts, and
+  `unsafe_cast<...>(..)` traps `cast-error` (no unchecked cast in v1).
+  Pipe closures `|x, y| body` are callable values capturing their
+  defining env.  `timeout(d) { }` trailing calls parse but trap `type`;
+  `retry(budget:) { }` and `every(...) { |tick| }` run sequentially on
+  the host fake clock (TC-P policies, `Cell`/`now()`/`advance_fake_clock()`),
+  and `par_map`/`par_reduce` take trailing `{ |x| .. }` closures.
   `Duration` is a distinct checked-nanoseconds value: `as_millis()` /
   `as_nanos()` / `as_secs()` / `is_zero()`; `sleep(Duration)` takes
   millis as scheduler units.  Int literals: decimal, `0x 0o 0b`, `_`
@@ -179,11 +187,22 @@ world already printed.
   and still delivers its reply.  Scope exit stops its actors before the
   auto-join.  Method spellings `ref.post/send/ask/stop(..)` also work.
 - `par_map(on:, budget:, f)` / `par_reduce(on:, init:, budget:, combine)`
-  run *sequentially* in the caller (function-item form only; budgets are
-  validated `>= 1` before any element invocation, concurrency is not
-  simulated) but return the spec results: index-ordered `Ok` lists,
-  the canonical reduction tree of parallel.md §5 (not a fold), and
-  lowest-index `Err` on element/combine failure.
+  run *sequentially* in the caller (function-item, pipe-closure, and
+  trailing `{ |x| .. }` forms; budgets are validated `>= 1` before any
+  element invocation, concurrency is not simulated) but return the spec
+  results: index-ordered `Ok` lists, the canonical reduction tree of
+  parallel.md §5 (not a fold), and lowest-index `Err` on element/combine
+  failure. Nested `par_*` at budget 1 completes (sequential helping).
+- Dynamic erasure (dynamic.md DY-*): `x.erased()` (owned; `(&x).erased()`
+  borrowed) creates an `Erased` with no fields/methods beyond `type_id()`
+  and the checked casts; `x as dyn Trait` creates a single-trait `dyn`
+  value whose calls dispatch to the concrete impl through that trait's
+  method surface only. `type_id<T>()` / `e.type_id()` give nominal
+  `TypeId` identity (top-level `type A = B;` aliases resolve; distinct
+  generic instantiations differ). `reflect<T>()` yields static info
+  (`.name`) inside `comptime fn` bodies only and traps at run time.
+  `wcet[...]` fn attributes parse and drop. `cons(x, xs)` / `tail(xs)`
+  and `Succ(N)` type terms cover the indexed-successor surface.
 
 ## Semantics pinned
 
@@ -243,22 +262,23 @@ world already printed.
 ## Non-goals / TODO
 
 Compound assignment (`+=` ...), bitwise `| ^ &` as operators,
-closures/first-class fns (function items only as spawn_actor handler /
-par_* element args), floats, `if` as an expression value,
+floats, `if` as an expression value,
 static checking, effects enforcement, timers/deadline constructs at run
-time (`timeout`/`retry`/`every`/`Timer`/watchdog trap `type`;
-`sleep(n)`/`sleep(Duration)` host inherited — the `timeout(...){}`
-trailing-block surface parses only), handle escape/move checking
+time beyond the sequential host simulation (`timeout`/`Timer`/watchdog
+trap `type`; `retry`/`every` run on the host fake clock — see above;
+`sleep(n)`/`sleep(Duration)` host inherited), handle escape/move checking
 (spawn captures binding places; double-join / join-after-scope-exit /
 spawn-outside-scope trap). Decl-level non-goals: top-level `type`
 aliases, top-level `const`, `use`/`mod`, `let` destructuring patterns,
 and tuple field access (`.0`) are parse errors. Trait/impl limits:
 generics are nominal-head-only (impl/trait/method type args, bounds,
 and `where` clauses parse & drop — no monomorphisation, no bound or
-conformance checking, `Fn(..)` trait-refs unsupported); `dyn Trait`
-parses as a dropped type annotation and calls dispatch on the concrete
-value, but there is no erasure/vtable and the cast forms (`as dyn`,
-`is`, `as?`) are parse errors; associated types/consts are name-only
+conformance checking, `Fn(..)` trait-refs unsupported; generic *fn*
+instantiations bind type args only for `type_id<T>()`/`reflect<T>()`);
+`dyn Trait` values are host wrappers (no vtable — dispatch checks the
+single trait's surface then the concrete impl; a `dyn Trait` type
+*annotation* alone still does not convert, casts do); associated
+types/consts are name-only
 (no projection resolution, `Self::Item` is just a dropped type).
 Honest leniencies of the
 new subset: generic bounds/`where` clauses and value-pattern modes are
@@ -289,3 +309,4 @@ elaboration), and field writes through a temporary place
 | `tests/test_struct_enum_match.py` | unittest: struct/enum/match semantics, first10 01/02/06/07/08/09/10 files, Vec/reshape_checked |
 | `tests/test_first10_loops_text.py` | unittest: `for`/ranges, `chars`, interpolation, String `push_str`/`push` (first10 03/04/05 semantics) |
 | `tests/test_actors_paths_slices.py` | unittest: actor mailbox semantics (post/send/ask/stop, failure, scope-exit), `::` paths + Duration, slices/Bytes vs text goldens, sequential-canonical par_map/par_reduce, conformance actors-* fixture runs |
+| `tests/test_dynamic_closures_timers.py` | unittest: DY-* erasure/casts/TypeId/comptime reflect, pipe closures + trailing par/retry/every, numeric `as`, Succ/square generics, wcet[...], dynamic/TIMER/indexed/par conformance fixture runs |

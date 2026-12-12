@@ -36,7 +36,8 @@ class First10TextIndexedTest(unittest.TestCase):
     def test_requested_first10_programs_at_o0_and_o1(self):
         for name in ("03-loop-mutation", "04-text-len-chars",
                      "05-string-interpolation", "07-tensor-index",
-                     "08-reshape-checked"):
+                     "08-reshape-checked", "09-option-match",
+                     "10-scope-spawn-join"):
             source = (FIRST10 / f"{name}.nova").read_text(encoding="utf-8")
             expected = (FIRST10 / f"{name}.out").read_bytes()
             for opt_level in (0, 1):
@@ -144,12 +145,13 @@ class First10TextIndexedTest(unittest.TestCase):
 
 
 class First10TextIndexedValidationTest(unittest.TestCase):
-    def test_scope_spawn_stays_a_clear_unsupported_error(self):
+    def test_spawn_outside_scope_stays_a_clear_error(self):
+        # 10-scope-spawn-join is supported (see the loop above and
+        # test_option_scope.py); spawn outside a scope is not.
         with self.assertRaises(CodegenError) as caught:
-            compile_source((FIRST10 / "10-scope-spawn-join.nova").read_text(
-                encoding="utf-8"))
+            compile_source('fn main() { let h = spawn { 1 }; }')
         self.assertIn("Scope", str(caught.exception))
-        self.assertIn("unsupported", str(caught.exception))
+        self.assertIn("outside a scope", str(caught.exception))
 
     def test_fallback_matches_tools_for_text_and_reshape(self):
         from codegen import compiler

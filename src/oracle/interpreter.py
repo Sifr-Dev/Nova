@@ -90,6 +90,24 @@ follow TX-SLICE (Str byte boundaries, Bytes any byte); `par_map`/`par_reduce`
 run sequentially in the caller with the canonical-tree / lowest-index-error
 results of spec/parallel.md (budget validated, concurrency not simulated).
 
+Dynamic erasure (spec/dynamic.md DY-*): `.erased()` creates an owned
+`Erased` (borrowed via `(&x).erased()`); a plain-`as` upcast creates a
+single-trait `dyn Trait` value dispatching only that trait's methods to the
+concrete impl. Checked casts `e is T` / `e as? T` / `e as! T` require an
+erased source; `as!` mismatch traps `cast-error` (101) and there is no
+unchecked cast (`unsafe_cast<...>(..)` traps cast-error). Plain `as` is
+upcast/identity/numeric-conversion only (numeric targets trap `overflow`
+out of range). `type_id<T>()` / `value.type_id()` give nominal `TypeId`
+identity (aliases resolved, generic args distinct); `reflect<T>()` is
+static info (`.name` only) available inside `comptime fn` bodies and traps
+elsewhere. Pipe closures `|x| body` are values capturing their defining
+env (shared bindings); the trailing forms `par_map/par_reduce(...) { |x|
+.. }`, `retry(budget:) { .. }` and `every(...) { |tick| .. }` are supported
+(retry/every simulated sequentially on the host fake clock with `Cell` /
+`now()` / `advance_fake_clock()`, timers TC-P policies included);
+`timeout(...) {}` still traps `type`. `wcet[...]` fn attributes parse and
+drop; `cons`/`tail` and `Succ(N)` type terms parse for the indexed surface.
+
 Effect sets `!{...}` (incl. Suspend/ThreadSpawn) are parsed and dropped:
 the oracle enforces no effects.  Scheduler exceptions are converted at
 task/scope boundaries: child traps keep their Trap kind/exit 101, other
@@ -110,7 +128,8 @@ __all__ = ["Trap", "FakeWorld", "Interpreter", "run_source", "display",
            "RunResult", "ParseError", "HandleValue", "ChanValue",
            "StructValue", "EnumValue", "ArrayValue", "TensorValue",
            "TupleValue", "VecValue", "RangeValue", "BytesValue",
-           "DurationValue", "ActorRefValue"]
+           "DurationValue", "ActorRefValue", "TypeIdValue", "ErasedValue",
+           "DynValue", "CellValue", "ClosureValue", "RetryBudgetValue"]
 
 
 def _load_scheduler():
@@ -136,10 +155,12 @@ _Cancelled = _sched.Cancelled
 _DeadlineExceeded = _sched.DeadlineExceeded
 _DeadlockError = _sched.DeadlockError
 _TaskFailed = _sched.TaskFailed
+_TYPE_ARGS_KEY = "\x00type_args"  # hidden env-scope key: generic instantiation map
 _BUILTINS = {"print", "chan", "send", "recv", "sleep", "join",
              "len", "chars", "to_string", "Vec", "reshape", "reshape_checked",
              "Ok", "Err", "Some", "None", "from_utf8", "bytes_of",
-             "spawn_actor", "post", "ask", "stop", "par_map", "par_reduce"}
+             "spawn_actor", "post", "ask", "stop", "par_map", "par_reduce",
+             "Cell", "now", "advance_fake_clock", "cons", "tail", "type_id"}
 
 
 class Trap(Exception):
@@ -255,6 +276,8 @@ def _values_equal(a, b) -> bool:
         return a.data == b.data
     if isinstance(a, DurationValue):
         return a.nanos == b.nanos
+    if isinstance(a, TypeIdValue):
+        return a.key == b.key
     try:
         return bool(a == b)
     except Exception:
@@ -281,6 +304,11 @@ def _clone(v):
         return TupleValue(tuple(_clone(x) for x in v.items))
     if isinstance(v, BytesValue):
         return BytesValue(bytearray(v.data))
+    if isinstance(v, ErasedValue):
+        return ErasedValue(_clone(v.inner), v.borrowed) if v.borrowed \
+            else ErasedValue(_clone(v.inner))
+    if isinstance(v, DynValue):
+        return DynValue(v.trait, _clone(v.inner), v.borrowed)
     m = _collections_module()
     if m is not None and isinstance(v, m.Some):
         return m.Some(_clone(v.value))
@@ -493,6 +521,92 @@ class DurationValue:
         return f"DurationValue({self.nanos}ns)"
 
 
+class TypeIdValue:
+    """Nova `TypeId` (DY-ID): opaque nominal identity token. `key` is the
+    oracle's canonical nominal string (alias-resolved, generic args kept);
+    identity is per-run by construction (DY-ID opacity rule)."""
+    __slots__ = ("key",)
+
+    def __init__(self, key):
+        self.key = key
+
+    def __eq__(self, other):
+        return _values_equal(self, other) if isinstance(other, TypeIdValue) else NotImplemented
+
+    def __hash__(self):
+        return hash((TypeIdValue, self.key))
+
+    def __repr__(self):
+        return f"TypeIdValue({self.key!r})"
+
+
+class ErasedValue:
+    """Nova `Erased` (DY-ERASED): sealed container for one concrete value.
+    Owned erasure clones the contents (tree semantics); borrowed erasure
+    (`(&x).erased()`) keeps the live value. No fields/methods (DY-ERASED
+    permitted surface: type_id() and the DY-CAST casts only)."""
+    __slots__ = ("inner", "borrowed")
+
+    def __init__(self, inner, borrowed=False):
+        self.inner, self.borrowed = inner, borrowed
+
+    def __repr__(self):
+        return f"ErasedValue({self.inner!r}, borrowed={self.borrowed})"
+
+
+class DynValue:
+    """Nova `dyn Trait` (DY-DYN): single-trait erasure created only by a
+    plain-`as` upcast. Dispatches Trait methods to the concrete impl
+    (_eval_method restricts the callable surface to the trait's methods)."""
+    __slots__ = ("trait", "inner", "borrowed")
+
+    def __init__(self, trait, inner, borrowed=False):
+        self.trait, self.inner, self.borrowed = trait, inner, borrowed
+
+    def __repr__(self):
+        return f"DynValue(dyn {self.trait}({self.inner!r}), borrowed={self.borrowed})"
+
+
+class CellValue:
+    """Nova `Cell<T>` interior cell (timers fixtures): shared mutable slot;
+    get()/set() read/write it. Cloning shares the cell (Vec precedent)."""
+    __slots__ = ("value",)
+
+    def __init__(self, value=None):
+        self.value = value
+
+    def __repr__(self):
+        return f"CellValue({self.value!r})"
+
+
+class RetryBudgetValue:
+    """Oracle-host `RetryBudget` (timers TC-R): attempts incl. first try,
+    one total window (ms), and the backoff between attempts (ms)."""
+    __slots__ = ("max_attempts", "window_ms", "backoff_ms")
+
+    def __init__(self, max_attempts, window_ms, backoff_ms):
+        self.max_attempts, self.window_ms, self.backoff_ms = \
+            max_attempts, window_ms, backoff_ms
+
+    def __repr__(self):
+        return (f"RetryBudgetValue(attempts={self.max_attempts}, "
+                f"window_ms={self.window_ms}, backoff_ms={self.backoff_ms})")
+
+
+class ClosureValue:
+    """A pipe closure `|x| body` with its capture snapshot: copies of the
+    scope dicts at evaluation time sharing _Binding objects (the spawn /
+    defer precedent), so Cell captures stay live and immutable captures
+    read their captured values."""
+    __slots__ = ("params", "body", "captured")
+
+    def __init__(self, params, body, captured):
+        self.params, self.body, self.captured = list(params), body, captured
+
+    def __repr__(self):
+        return f"ClosureValue(params={self.params!r})"
+
+
 @dataclass
 class _ActorEnvelope:
     msg: object = None
@@ -546,6 +660,7 @@ def display(value) -> str:
     if type(value) is int: return str(value)
     if type(value) is str: return value
     if value is None: return ""
+    if isinstance(value, TypeIdValue): return f"TypeId({value.key})"  # DY-ID Display
     # Aggregates have no Display in this subset (IX-TYPE pins Array/Tensor
     # as no-Display; struct/enum/tuple follow the same rule here).
     raise Trap("type", f"value of type {_typename(value)} has no Display")
@@ -572,6 +687,12 @@ def _typename(v) -> str:
     if isinstance(v, BytesValue): return "Bytes"
     if isinstance(v, DurationValue): return "Duration"
     if isinstance(v, ActorRefValue): return "ActorRef"
+    if isinstance(v, TypeIdValue): return "TypeId"
+    if isinstance(v, ErasedValue): return "Erased"
+    if isinstance(v, DynValue): return f"dyn {v.trait}"
+    if isinstance(v, CellValue): return "Cell"
+    if isinstance(v, ClosureValue): return "closure"
+    if isinstance(v, RetryBudgetValue): return "RetryBudget"
     if _is_vec_like(v): return "Vec"
     if _enum_view(v) is not None: return "Option"
     return type(v).__name__
@@ -657,6 +778,7 @@ class _Env:
     scopes: list = field(default_factory=list)        # list[dict[str,_Binding]]
     defer_frames: list = field(default_factory=list)  # list[list[_Defer]]
     scope_stack: list = field(default_factory=list)   # list[_ScopeRecord]
+    comptime_depth: int = 0         # >0 inside a `comptime fn` (DY-REFL)
 
 
 def _convert_sched_error(e) -> Exception:
@@ -715,6 +837,9 @@ class Interpreter:
     methods: dict = field(default_factory=dict)       # (type_name, method) -> FnDecl (impls)
     trait_impls: dict = field(default_factory=dict)   # (trait, type_name) -> ImplDecl
     assoc_types: dict = field(default_factory=dict)   # type_name -> {assoc names bound}
+    aliases: dict = field(default_factory=dict)       # type alias name -> capture target
+    clock_ms: int = 0  # oracle-host fake clock (timers TC-0.3): now() /
+    # advance_fake_clock() / every() scheduling, in whole milliseconds
     world: FakeWorld = field(default_factory=FakeWorld)
     max_steps: int = 1_000_000
     steps: int = 0
@@ -722,6 +847,10 @@ class Interpreter:
     # -- entry points --
     def load(self, decls: list) -> None:
         for d in decls:
+            if isinstance(d, (A.StructDecl, A.EnumDecl, A.TraitDecl)) \
+                    and d.name in ("Erased", "TypeId", "Any", "dynamic"):
+                raise Trap("type", f"builtin name {d.name!r} may not be "
+                                   "redeclared (DY-BAN)")
             if isinstance(d, A.FnDecl):
                 if d.name in self.functions:
                     raise Trap("duplicate-fn", f"fn {d.name!r} defined twice")
@@ -756,6 +885,12 @@ class Interpreter:
                     raise Trap("duplicate-method",
                                f"trait {d.name!r} declares a method twice")
                 self.traits[d.name] = d
+            elif isinstance(d, A.TypeAliasDecl):
+                if d.name in self.aliases or d.name in self.structs \
+                        or d.name in self.enums or d.name in self.traits:
+                    raise Trap("duplicate-type",
+                               f"type alias {d.name!r} defined twice")
+                self.aliases[d.name] = d.target
             elif isinstance(d, A.ImplDecl):
                 if d.trait_name is not None:
                     key = (d.trait_name, d.type_name)
@@ -884,6 +1019,12 @@ class Interpreter:
     def _get_field(obj, name):
         # Live place reference: binding boundaries (let/assign/args/return)
         # clone, so `p.inner.x = 1` and `let q = p.inner` both behave.
+        if isinstance(obj, ErasedValue):
+            raise Trap("type", "Erased has no fields; downcast with "
+                               "is/as?/as! first (DY-ERASED)")
+        if isinstance(obj, DynValue):
+            raise Trap("type", f"dyn {obj.trait} exposes only its trait "
+                               "methods, no fields (DY-DYN)")
         if isinstance(obj, StructValue):
             if name not in obj.fields:
                 raise Trap("no-field", f"struct {obj.type_name!r} has no field {name!r}")
@@ -1047,7 +1188,8 @@ class Interpreter:
         raise Trap("type", f"{_typename(obj)} cannot be indexed for assignment")
 
     # -- function calls (generator core) --
-    def _call_function_gen(self, name: str, arg_values: list, env: _Env):
+    def _call_function_gen(self, name: str, arg_values: list, env: _Env,
+                           type_args=()):
         decl = self.functions[name]
         # Aggregate args/returns are tree-cloned (SM-V2): mutating a field
         # of the callee's copy never aliases the caller's value.
@@ -1056,6 +1198,18 @@ class Interpreter:
             muts = [False] * len(decl.params)
         env.scopes.append({p: _Binding(_clone(v), m)
                            for p, v, m in zip(decl.params, arg_values, muts)})
+        pushed = 1
+        if type_args:
+            # Generic instantiation: binder name -> capture descriptor, so
+            # type_id<T>() / reflect<T>() inside resolve against this
+            # instantiation (DY-ID/DY-REFL). The hidden key cannot collide
+            # with a Nova identifier.
+            tmap = dict(zip(decl.generic_params or (), type_args))
+            env.scopes.append({_TYPE_ARGS_KEY: _Binding(tmap, False)})
+            pushed += 1
+        is_comptime = bool(getattr(decl, "comptime", False))
+        if is_comptime:
+            env.comptime_depth += 1
         try:
             return _clone((yield from self._exec_block(decl.body, env)))
         except _Return as r:
@@ -1063,7 +1217,292 @@ class Interpreter:
         except _Fail as f:
             return EnumValue("Result", "Err", (_clone(f.value),))
         finally:
-            env.scopes.pop()
+            if is_comptime:
+                env.comptime_depth -= 1
+            for _ in range(pushed):
+                env.scopes.pop()
+
+    def _type_arg_capture(self, env: _Env, name: str):
+        """The capture descriptor bound to generic binder `name` by the
+        innermost enclosing generic instantiation, or None."""
+        for scope in reversed(env.scopes):
+            bind = scope.get(_TYPE_ARGS_KEY)
+            if bind is not None and name in bind.value:
+                return bind.value[name]
+        return None
+
+    def _call_closure_gen(self, clo: ClosureValue, arg_values: list,
+                          env: _Env):
+        """Call a pipe closure with the given argument values. `return`
+        inside the closure body exits the closure (not the enclosing fn);
+        `fail` converts to Err at this boundary, exactly like a fn call
+        (SM-R6). Captures are the snapshot taken when the closure value
+        was created (shared _Binding objects)."""
+        if len(arg_values) != len(clo.params):
+            raise Trap("arity", f"closure takes {len(clo.params)} "
+                                f"argument(s), got {len(arg_values)}")
+        saved = env.scopes
+        env.scopes = list(clo.captured) + [
+            {p: _Binding(_clone(v), False)
+             for p, v in zip(clo.params, arg_values)}]
+        try:
+            if isinstance(clo.body, A.BlockStmt):
+                try:
+                    result = yield from self._exec_block(clo.body, env)
+                except _Return as r:
+                    result = r.value
+            else:
+                try:
+                    result = yield from self._eval(clo.body, env)
+                except _Return as r:
+                    result = r.value
+            return _clone(result)
+        except _Fail as f:
+            return EnumValue("Result", "Err", (_clone(f.value),))
+        except (_Break, _Continue):
+            raise Trap("type", "break/continue inside a closure body has "
+                               "no enclosing loop")
+        finally:
+            env.scopes = saved
+
+    # -- nominal type identity (DY-ID) + checked casts (DY-CAST) --
+    @staticmethod
+    def _canon_prim(name: str) -> str:
+        return {"str": "Str", "String": "Str"}.get(name, name)
+
+    def _capture_key(self, cap, env: _Env = None, depth: int = 0) -> str:
+        """Canonical nominal key for a capture-form type descriptor:
+        alias-resolved (type RectAlias = Rect), primitive spellings folded
+        (str/String -> Str), generic arguments kept (Result<i64, Str> is
+        distinct from Result<u8, Str>), binder references resolved against
+        the enclosing generic instantiation when `env` is given."""
+        if type(cap) is int:
+            return str(cap)
+        if isinstance(cap, str):
+            return self._canon_prim(cap.split(".")[-1])
+        if isinstance(cap, tuple) and cap:
+            head = cap[0]
+            if head == "&":
+                return "&" + self._capture_key(cap[1], env, depth)
+            if head == "&mut":
+                return "&mut " + self._capture_key(cap[1], env, depth)
+            if head == "tuple":
+                inner = ", ".join(self._capture_key(x, env, depth)
+                                  for x in cap[1])
+                return f"({inner})" if len(cap[1]) != 1 else f"({inner},)"
+            if head == "fn":
+                return "fn"
+            if head == "dyn" or head == "dyn_mut":
+                return "dyn " + self._capture_key(cap[1], env, depth)
+            name = str(head)
+            args = cap[1] if len(cap) > 1 and isinstance(cap[1], list) else []
+            leaf = name.split(".")[-1]
+            if depth < 32:
+                if env is not None and "." not in name:
+                    bound = self._type_arg_capture(env, name)
+                    if bound is not None:
+                        return self._capture_key(bound, env, depth + 1)
+                if leaf in self.aliases:
+                    return self._capture_key(self.aliases[leaf], env,
+                                             depth + 1)
+            base = self._canon_prim(leaf)
+            if args:
+                inner = ", ".join(self._capture_key(a, env, depth)
+                                  for a in args)
+                return f"{base}<{inner}>"
+            return base
+        return "?"
+
+    def _value_type_key(self, v) -> str:
+        """Canonical nominal key of a runtime value's concrete type."""
+        if isinstance(v, ErasedValue):
+            return "Erased"
+        if isinstance(v, DynValue):
+            return f"dyn {v.trait}"
+        if _is_bool(v):
+            return "bool"
+        if _is_int(v):
+            return "i64"
+        if type(v) is str:
+            return "Str"
+        if v is None:
+            return "Unit"
+        if isinstance(v, StructValue):
+            return self._canon_prim(v.type_name)
+        if isinstance(v, EnumValue):
+            if v.enum_name:
+                return v.enum_name
+            view = _enum_view(v)
+            return view[0] if view else "enum"
+        if isinstance(v, ArrayValue):
+            return f"Array<{self._elem_key(v.items)}, {len(v.items)}>"
+        if isinstance(v, TensorValue):
+            shape = ", ".join(str(d) for d in v.shape)
+            return f"Tensor<{self._elem_key(v.flat)}, ({shape})>"
+        if isinstance(v, TupleValue):
+            inner = ", ".join(self._value_type_key(x) for x in v.items)
+            return f"({inner})" if len(v.items) != 1 else f"({inner},)"
+        if isinstance(v, VecValue):
+            return f"Vec<{self._elem_key(v.items)}>"
+        if isinstance(v, BytesValue):
+            return "Bytes"
+        if isinstance(v, DurationValue):
+            return "Duration"
+        if isinstance(v, CellValue):
+            return f"Cell<{self._value_type_key(v.value)}>"
+        if isinstance(v, TypeIdValue):
+            return "TypeId"
+        if isinstance(v, HandleValue):
+            return "Handle"
+        if isinstance(v, ChanValue):
+            return "Chan"
+        if isinstance(v, ActorRefValue):
+            return "ActorRef"
+        if isinstance(v, RangeValue):
+            return "Range"
+        view = _enum_view(v)
+        if view is not None:
+            if view[0] == "Some" and view[1]:
+                return f"Option<{self._value_type_key(view[1][0])}>"
+            return "Option"
+        if _is_vec_like(v):
+            return f"Vec<{self._elem_key(_seq_items(v) or [])}>"
+        return type(v).__name__
+
+    def _elem_key(self, items) -> str:
+        return self._value_type_key(items[0]) if items else "?"
+
+    def _concrete_head(self, v) -> str:
+        """Nominal head name keying impl lookup for a concrete value."""
+        if isinstance(v, (ErasedValue, DynValue)):
+            return self._concrete_head(v.inner)
+        key = self._value_type_key(v)
+        head = key.split("<")[0].split("(")[0].strip()
+        return head.split()[-1] if head else key
+
+    def _trait_supers(self, trait: str) -> set:
+        seen, todo = set(), list(self.traits[trait].supertraits) \
+            if trait in self.traits else []
+        while todo:
+            cur = todo.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur in self.traits:
+                todo.extend(self.traits[cur].supertraits)
+        return seen
+
+    def _implements(self, trait: str, v) -> bool:
+        head = self._concrete_head(v)
+        return any(t == trait or trait in self._trait_supers(t)
+                   for (t, h) in self.trait_impls if h == head)
+
+    @staticmethod
+    def _cast_error(msg):
+        raise Trap("cast-error", f"CastError: {msg}")
+
+    def _eval_cast(self, expr: A.Cast, env: _Env):
+        """Checked casts (DY-CAST): `is` (pure test), `as?` (Option),
+        `as!` (payload or CastError trap 101), plain `as` (upcast to
+        `dyn Trait` only, identity, or numeric conversion which traps
+        when out of range). There is no unchecked cast: `unsafe_cast`
+        traps in _eval_call. Sources of is/as?/as! must be erased
+        (Erased/dyn); a plain-`as` downcast is a CastError."""
+        v = yield from self._eval(expr.expr, env)
+        target = expr.target
+        borrowed_target = False
+        while isinstance(target, tuple) and target \
+                and target[0] in ("&", "&mut"):
+            borrowed_target = True
+            target = target[1]
+        is_dyn = isinstance(target, tuple) and target and target[0] == "dyn"
+        dyn_trait = None
+        if is_dyn:
+            cap = target[1]
+            leaf = str(cap[0]).split(".")[-1] if isinstance(cap, tuple) \
+                and cap else str(cap)
+            dyn_trait = self._canon_prim(leaf)
+            target_key = f"dyn {dyn_trait}"
+        else:
+            target_key = self._capture_key(target, env)
+        erased_src = isinstance(v, (ErasedValue, DynValue))
+        borrowed_src = isinstance(expr.expr, A.Borrow) or \
+            (isinstance(v, (ErasedValue, DynValue)) and v.borrowed)
+        inner = v.inner if erased_src else v
+
+        def _payload():
+            return inner if (borrowed_src or borrowed_target) \
+                else _clone(inner)
+
+        def _matches() -> bool:
+            if is_dyn:
+                return self._implements(dyn_trait, inner)
+            if target_key == "Erased":
+                return True
+            return self._value_type_key(inner) == target_key
+
+        if expr.op == "is":
+            if not erased_src:
+                self._cast_error("`is` needs an erased source "
+                                 "(Erased/dyn Trait); erase explicitly "
+                                 "first with .erased() or `as dyn Trait`")
+            return _matches()
+        if expr.op in ("as?", "as!"):
+            if not erased_src:
+                self._cast_error(f"`{expr.op}` needs an erased source "
+                                 "(Erased/dyn Trait)")
+            if not is_dyn and target_key == "Erased":
+                self._cast_error(f"`{expr.op}` target Erased is meaningless "
+                                 "(the value is already erased)")
+            if _matches():
+                payload = DynValue(dyn_trait, _payload(), borrowed_target) \
+                    if is_dyn else _payload()
+                return EnumValue("Option", "Some", (payload,)) \
+                    if expr.op == "as?" else payload
+            if expr.op == "as?":
+                return EnumValue("Option", "None", ())
+            self._cast_error(f"as! to {target_key} failed: concrete type "
+                             f"is {self._value_type_key(inner)}")
+        # plain `as`
+        if is_dyn:
+            if isinstance(v, DynValue) and dyn_trait != v.trait \
+                    and dyn_trait not in self._trait_supers(v.trait):
+                self._cast_error(f"plain `as` cannot cross-cast "
+                                 f"dyn {v.trait} to dyn {dyn_trait} "
+                                 "(use as?/as!)")
+            if not self._implements(dyn_trait, inner):
+                self._cast_error(f"{self._value_type_key(inner)} does not "
+                                 f"implement dyn {dyn_trait}")
+            return DynValue(dyn_trait,
+                            inner if borrowed_src else _clone(inner),
+                            borrowed_target or borrowed_src)
+        numeric = {"i64": (I64_MIN, I64_MAX), "isize": (I64_MIN, I64_MAX),
+                   "i8": (-128, 127), "i16": (-32768, 32767),
+                   "i32": (-(2**31), 2**31 - 1),
+                   "u8": (0, 255), "u16": (0, 65535),
+                   "u32": (0, 2**32 - 1), "u64": (0, 2**64 - 1),
+                   "usize": (0, 2**64 - 1)}
+        if target_key in numeric and not borrowed_target:
+            if erased_src:
+                self._cast_error("numeric `as` cannot take an erased source")
+            if not _is_int(v):
+                raise Trap("type", f"numeric `as {target_key}` needs an "
+                                   f"int value, got {_typename(v)}")
+            lo, hi = numeric[target_key]
+            if not lo <= v <= hi:
+                raise Trap("overflow", f"CastError: {v} out of range for "
+                                       f"{target_key}")
+            return v
+        if target_key == "Erased":
+            self._cast_error("plain `as` does not create an Erased "
+                             "(use .erased())")
+        if erased_src:
+            self._cast_error(f"plain `as` never downcasts {target_key} "
+                             "from an erased source (use as?/as!)")
+        if self._value_type_key(v) == target_key:
+            return v  # identity cast (incl. borrowed &T form)
+        self._cast_error(f"plain `as` cannot convert "
+                         f"{self._value_type_key(v)} to {target_key}")
 
     @staticmethod
     def _method_type_name(v):
@@ -1082,6 +1521,8 @@ class Interpreter:
         if isinstance(v, ActorRefValue): return "ActorRef"
         if isinstance(v, HandleValue): return "Handle"
         if isinstance(v, ChanValue): return "Chan"
+        if isinstance(v, DynValue): return Interpreter._method_type_name(v.inner)
+        if isinstance(v, CellValue): return "Cell"
         if _is_bool(v): return "bool"
         if _is_int(v): return "i64"
         if type(v) is str: return "String"
@@ -1602,10 +2043,13 @@ class Interpreter:
             return self._checked(-v)
         if isinstance(expr, A.Binary):
             return (yield from self._eval_binary(expr, env))
+        if isinstance(expr, A.Cast):
+            return (yield from self._eval_cast(expr, env))
+        if isinstance(expr, A.Closure):
+            return ClosureValue(expr.params, expr.body,
+                                [dict(s) for s in env.scopes])
         if isinstance(expr, A.TrailingCall):
-            yield from self._eval_args(expr.args, env)  # args still evaluate L-to-R
-            raise Trap("type", f"{expr.name}(...){{}} trailing-block construct "
-                               "is unsupported in this subset (timers surface)")
+            return (yield from self._eval_trailing(expr, env))
         if isinstance(expr, A.Call):
             return (yield from self._eval_call(expr, env))
         if isinstance(expr, A.MethodCall):
@@ -1931,6 +2375,10 @@ class Interpreter:
         if op == "==" or op == "!=":
             # Structural equality (SEMANTICS.md delta-cmp): aggregates compare
             # by content; mismatched categories are a type trap, as before.
+            if isinstance(left, (ErasedValue, DynValue)) \
+                    or isinstance(right, (ErasedValue, DynValue)):
+                raise Trap("type", "erased values have no == (DY-ERASED: "
+                                   "compare TypeIds, downcast first)")
             lea, leb = _enum_view(left), _enum_view(right)
             if lea is not None or leb is not None:
                 if lea is None or leb is None:
@@ -1988,6 +2436,45 @@ class Interpreter:
         # then arity checked -- so arg side effects precede an arity trap.
         name = expr.callee.name if isinstance(expr.callee, A.Var) else None
         is_builtin = name is not None and self._is_builtin_name(name, env)
+        if name == "unsafe_cast" and name not in self.functions \
+                and self._lookup(env.scopes, "unsafe_cast") is None:
+            # DY-UNSAFE: no unchecked cast exists in v1. Args still
+            # evaluate L-to-R, then the CastError trap (never a value).
+            yield from self._eval_args(expr.args, env)
+            raise Trap("cast-error", "CastError: unsafe_cast is unavailable "
+                                    "in v1 (every downcast is checked: "
+                                    "is/as?/as!)")
+        if name == "reflect" and name not in self.functions \
+                and self._lookup(env.scopes, "reflect") is None:
+            # DY-REFL: reflect<T>() is static info only, comptime-only.
+            # The descriptor is a host struct whose sole field is `name`;
+            # it carries no runtime structural surface beyond that.
+            yield from self._eval_args(expr.args, env)
+            if env.comptime_depth == 0:
+                raise Trap("type", "reflect<T> is comptime-only (DY-REFL: "
+                                   "runtime sees TypeId identity only)")
+            targs = getattr(expr, "type_args", []) or []
+            if len(targs) != 1:
+                raise Trap("arity", "reflect<T> needs exactly one type "
+                                    "argument")
+            key = self._capture_key(targs[0], env)
+            dname = key.split("<")[0].strip()
+            return StructValue("ReflectDescriptor", {"name": dname})
+        if isinstance(expr.callee, A.Closure) or (
+                name is not None
+                and isinstance((b := self._lookup(env.scopes, name)),
+                               _Binding)
+                and isinstance(b.value, ClosureValue)):
+            # Pipe-closure call: `f(args)` where f binds a closure value,
+            # or a directly parenthesised closure callee.
+            if isinstance(expr.callee, A.Closure):
+                clo = yield from self._eval(expr.callee, env)
+            else:
+                clo = b.value
+            labelled_args = yield from self._eval_args(expr.args, env)
+            self._reject_labels(labelled_args, "closure call")
+            return (yield from self._call_closure_gen(
+                clo, [v for _l, v in labelled_args], env))
         if is_builtin and name == "spawn_actor":
             # The handler argument is a function item, never evaluated.
             return (yield from self._eval_spawn_actor(expr.args, env))
@@ -2009,7 +2496,8 @@ class Interpreter:
         decl = self.functions[name]
         if len(args) != len(decl.params):
             raise Trap("arity", f"{name} takes {len(decl.params)} argument(s), got {len(args)}")
-        return (yield from self._call_function_gen(name, args, env))
+        return (yield from self._call_function_gen(
+            name, args, env, getattr(expr, "type_args", [])))
 
     def _eval_builtin(self, name: str, labelled_args, env: _Env, type_args=()):
         args = [v for _l, v in labelled_args]
@@ -2017,6 +2505,44 @@ class Interpreter:
             return self._make_chan(labelled_args)
         if name == "Vec":
             return self._make_vec(labelled_args)
+        if name == "Cell":
+            self._reject_labels(labelled_args, "Cell()")
+            if len(args) != 1:
+                raise Trap("arity", f"Cell takes 1 argument, got {len(args)}")
+            return CellValue(_clone(args[0]))
+        if name == "now":
+            self._reject_labels(labelled_args, "now()")
+            if args:
+                raise Trap("arity", f"now takes 0 arguments, got {len(args)}")
+            return DurationValue(self.clock_ms * 1_000_000)
+        if name == "advance_fake_clock":
+            self._reject_labels(labelled_args, "advance_fake_clock()")
+            if len(args) != 1:
+                raise Trap("arity", "advance_fake_clock takes 1 argument, "
+                                    f"got {len(args)}")
+            self.clock_ms += self._duration_millis(args[0],
+                                                   "advance_fake_clock()")
+            return None
+        if name == "type_id":
+            # DY-ID: type_id<T>() -> TypeId of the nominal type argument.
+            self._reject_labels(labelled_args, "type_id()")
+            if args:
+                raise Trap("type", "type_id takes no value argument "
+                                   "(write type_id<T>() or value.type_id())")
+            if not type_args or len(type_args) != 1:
+                raise Trap("arity", "type_id<T>() needs exactly one type "
+                                    "argument")
+            return TypeIdValue(self._capture_key(type_args[0], env))
+        if name == "cons":
+            self._reject_labels(labelled_args, "cons()")
+            if len(args) != 2:
+                raise Trap("arity", f"cons takes 2 arguments, got {len(args)}")
+            return self._cons(args[0], args[1])
+        if name == "tail":
+            self._reject_labels(labelled_args, "tail()")
+            if len(args) != 1:
+                raise Trap("arity", f"tail takes 1 argument, got {len(args)}")
+            return self._tail(args[0])
         if name in ("Ok", "Err", "Some", "None"):
             self._reject_labels(labelled_args, f"{name}()")
             return self._make_ctor_value(name, args)
@@ -2102,6 +2628,53 @@ class Interpreter:
                 raise Trap("arity", f"join takes 1 argument, got {len(args)}")
             return (yield from self._join_handle(self._require_handle(args[0], "join"), env))
         raise Trap("internal", f"unknown builtin {name!r}")
+
+    @staticmethod
+    def _duration_millis(v, what) -> int:
+        """Host fake-clock conversion: Duration -> whole milliseconds
+        (sub-millisecond spans truncate; the oracle clock is ms-grained),
+        a bare int is taken as milliseconds (lenient)."""
+        if isinstance(v, DurationValue):
+            return v.nanos // 1_000_000
+        if _is_int(v):
+            return v
+        raise Trap("type", f"{what} needs a Duration, got {_typename(v)}")
+
+    def _cons(self, x, seq):
+        """cons(x, xs) (IX-OPS Array successor surface): prepend, keeping
+        the container kind (Array / 1-D Tensor / Vec)."""
+        if isinstance(seq, ArrayValue):
+            return ArrayValue([_clone(x)] + list(seq.items))
+        if isinstance(seq, TensorValue):
+            if len(seq.shape) != 1:
+                raise Trap("type", "cons needs a 1-D Tensor in this subset")
+            return TensorValue((len(seq.flat) + 1,), [_clone(x)] + list(seq.flat))
+        if isinstance(seq, VecValue):
+            return VecValue([_clone(x)] + list(seq.items))
+        items = _seq_items(seq)
+        if items is not None:
+            return ArrayValue([_clone(x)] + list(items))
+        raise Trap("type", f"cons needs a sequence, got {_typename(seq)}")
+
+    def _tail(self, seq):
+        """tail(xs) (IX-OPS): drop the first element, keeping the kind."""
+        if isinstance(seq, ArrayValue):
+            items, make = list(seq.items), ArrayValue
+        elif isinstance(seq, TensorValue):
+            if len(seq.shape) != 1:
+                raise Trap("type", "tail needs a 1-D Tensor in this subset")
+            items = list(seq.flat)
+            make = lambda it: TensorValue((len(it),), it)
+        elif isinstance(seq, VecValue):
+            items, make = list(seq.items), VecValue
+        else:
+            got = _seq_items(seq)
+            if got is None:
+                raise Trap("type", f"tail needs a sequence, got {_typename(seq)}")
+            items, make = list(got), ArrayValue
+        if not items:
+            raise Trap("index-out-of-bounds", "tail of an empty sequence")
+        return make(items[1:])
 
     # -- actors (spec/actors.md) --
     @staticmethod
@@ -2445,6 +3018,34 @@ class Interpreter:
                 and parts[1] in ("millis_const", "from_millis", "from_nanos"):
             labelled = yield from self._eval_args(expr.args, env)
             return self._duration_ctor(parts[1], labelled)
+        if len(parts) == 2 and parts[0] == "RetryBudget" and parts[1] == "new":
+            # RetryBudget::new(max_attempts, window, Backoff::Fixed(d))
+            # -> Result<RetryBudget, _>: invalid budgets are Err values
+            # (the caller's `?` surfaces them), never traps/wraps.
+            labelled = yield from self._eval_args(expr.args, env)
+            self._reject_labels(labelled, "RetryBudget::new()")
+            args = [v for _l, v in labelled]
+
+            def _bad():
+                return EnumValue("Result", "Err",
+                                 (EnumValue(None, "InvalidBudget", ()),))
+
+            if len(args) != 3 or not _is_int(args[0]) or args[0] < 1:
+                return _bad()
+            bview = _enum_view(args[2])
+            if bview is None or bview[0] != "Fixed" or len(bview[1]) != 1:
+                return _bad()
+            try:
+                window_ms = self._duration_millis(args[1],
+                                                  "RetryBudget::new window")
+                backoff_ms = self._duration_millis(bview[1][0],
+                                                   "RetryBudget::new backoff")
+            except Trap:
+                return _bad()
+            if window_ms < 0 or backoff_ms < 0:
+                return _bad()
+            return EnumValue("Result", "Ok", (RetryBudgetValue(
+                args[0], window_ms, backoff_ms),))
         if len(parts) == 2:
             head, last = parts
             decl = self.methods.get((head, last))
@@ -2492,10 +3093,209 @@ class Interpreter:
                            "ctors, impl associated fns, and qualified enum "
                            "ctors only)")
 
-    # -- par_map / par_reduce (sequential, canonical results) --
-    def _eval_par(self, name, raw_args, env: _Env):
+    # -- callable elements (fn items, pipe closures, trailing blocks) --
+    def _call_element_gen(self, element, arg_values: list, env: _Env):
+        """Invoke a par/retry/every element: ("fn", name) | ("closure",
+        ClosureValue) | ("block", BlockStmt). Fn/closure/block boundaries
+        all convert `fail`/`?` to Err and `return` to the element result."""
+        kind, payload = element
+        if kind == "fn":
+            return (yield from self._call_function_gen(payload, arg_values, env))
+        if kind == "closure":
+            return (yield from self._call_closure_gen(payload, arg_values, env))
+        try:
+            result = yield from self._exec_block(payload, env)
+        except _Return as r:
+            result = r.value
+        except _Fail as f:
+            return EnumValue("Result", "Err", (_clone(f.value),))
+        return _clone(result)
+
+    def _make_trailing_element(self, body, env: _Env):
+        """TrailingCall body -> element: a pipe Closure node captures the
+        current env; a plain BlockStmt runs param-free."""
+        if isinstance(body, A.Closure):
+            return ("closure", (yield from self._eval(body, env)))
+        return ("block", body)
+
+    @staticmethod
+    def _decode_result(result, who: str):
+        view = _enum_view(result)
+        if view is not None and view[2] is None and len(view[1]) == 1:
+            if view[0] == "Ok":
+                return ("ok", view[1][0])
+            if view[0] == "Err":
+                return ("err", view[1][0])
+        raise Trap("type", f"{who} must return Result, got "
+                           f"{_typename(result)}")
+
+    def _eval_trailing(self, expr: A.TrailingCall, env: _Env):
+        """Trailing-block constructs: par_map/par_reduce trailing pipe
+        closures (parallel.md), retry/every with block or pipe bodies
+        (timers.md, simulated sequentially on the host fake clock).
+        timeout(...) {} remains parse-only (traps `type`)."""
+        if expr.name in ("par_map", "par_reduce"):
+            return (yield from self._eval_par(expr.name, expr.args, env,
+                                              trailing=expr.body))
+        if expr.name == "retry":
+            return (yield from self._eval_retry(expr, env))
+        if expr.name == "every":
+            return (yield from self._eval_every(expr, env))
+        yield from self._eval_args(expr.args, env)  # args still evaluate L-to-R
+        raise Trap("type", f"{expr.name}(...){{}} trailing-block construct "
+                           "is unsupported in this subset (timers surface)")
+
+    def _eval_retry(self, expr: A.TrailingCall, env: _Env):
+        """retry(budget: b) { attempt -> Result }: attempts incl. the
+        first, Fixed backoff advancing the host fake clock between tries,
+        one total window; exhausted attempts return Err(.Failed(last))."""
+        budget = None
+        for raw in expr.args:
+            if isinstance(raw, A.Labelled):
+                if raw.label == "budget" and budget is None:
+                    budget = yield from self._eval(raw.expr, env)
+                else:
+                    yield from self._eval(raw.expr, env)
+                    raise Trap("type", f"retry() unknown or duplicate label "
+                                       f"{raw.label!r}")
+                continue
+            if budget is not None:
+                yield from self._eval(raw, env)
+                raise Trap("arity", "retry takes one budget: argument")
+            budget = yield from self._eval(raw, env)  # positional tolerated
+        if budget is None:
+            raise Trap("arity", "retry(budget: b) needs a budget: argument")
+        if not isinstance(budget, RetryBudgetValue):
+            raise Trap("type", f"retry budget must be a RetryBudget, got "
+                               f"{_typename(budget)}")
+        element = yield from self._make_trailing_element(expr.body, env)
+        start_ms = self.clock_ms
+        for attempt in range(1, budget.max_attempts + 1):
+            call_args = [attempt] if element[0] == "closure" \
+                and len(element[1].params) == 1 else []
+            kind, val = self._decode_result(
+                (yield from self._call_element_gen(element, call_args, env)),
+                "retry attempt")
+            if kind == "ok":
+                return EnumValue("Result", "Ok", (_clone(val),))
+            if attempt >= budget.max_attempts \
+                    or self.clock_ms - start_ms + budget.backoff_ms \
+                    > budget.window_ms:
+                return EnumValue("Result", "Err",
+                                 (EnumValue("RetryError", "Failed",
+                                            (_clone(val),)),))
+            self.clock_ms += budget.backoff_ms
+        raise Trap("internal", "retry loop fell through")  # pragma: no cover
+
+    def _eval_every(self, expr: A.TrailingCall, env: _Env):
+        """every(start:, period:, policy:) { |tick| body -> Result }:
+        absolute-schedule periodic simulation on the host fake clock
+        (timers TC-P). Overruns follow the policy: .SkipMissed runs none
+        of the missed ticks, .Coalesce runs one invocation carrying the
+        latest missed tick, .CatchUp(n) bursts the earliest n missed
+        ticks (the rest counted skipped), .Fail terminates with
+        Err(.Overrun(first_missed, missed)). A body Err(Stop) disarms
+        normally (Ok(())). missed_before counts ticks skipped/dropped
+        before the invocation."""
         vals: dict = {}
-        fn_name = None
+        slots = ("start", "period", "policy")
+        for raw in expr.args:
+            if isinstance(raw, A.Labelled):
+                if raw.label in slots and raw.label not in vals:
+                    vals[raw.label] = (yield from self._eval(raw.expr, env))
+                else:
+                    yield from self._eval(raw.expr, env)
+                    raise Trap("type", f"every() unknown or duplicate label "
+                                       f"{raw.label!r}")
+                continue
+            slot = next((s for s in slots if s not in vals), None)
+            if slot is None:
+                yield from self._eval(raw, env)
+                raise Trap("arity", "every takes start:, period:, policy:")
+            vals[slot] = (yield from self._eval(raw, env))
+        for req in slots:
+            if req not in vals:
+                raise Trap("arity", f"every(...) needs a {req}: argument")
+        start_ms = self._duration_millis(vals["start"], "every start:")
+        period_ms = self._duration_millis(vals["period"], "every period:")
+        pview = _enum_view(vals["policy"])
+        if pview is None:
+            raise Trap("type", f"every policy must be an overrun policy, "
+                               f"got {_typename(vals['policy'])}")
+        policy, pargs = pview[0], pview[1]
+        if period_ms <= 0:
+            return EnumValue("Result", "Err",
+                             (EnumValue(None, "InvalidPeriod", ()),))
+        element = yield from self._make_trailing_element(expr.body, env)
+        skipped = 0
+        queue: list = []
+        pending_dropped = 0
+        next_k = 0
+        accounted_up_to = -1  # highest tick index already run-or-dropped:
+        # a dropped CatchUp tick must not be re-detected as missed after
+        # the burst drains (its schedule is still in the past).
+        while True:
+            self._step()
+            k = queue.pop(0) if queue else next_k
+            sched = start_ms + k * period_ms
+            if self.clock_ms < sched:
+                self.clock_ms = sched
+            tick = StructValue("Tick", {
+                "index": k,
+                "scheduled": DurationValue(sched * 1_000_000),
+                "missed_before": skipped})
+            result = (yield from self._call_element_gen(element, [tick], env))
+            view = _enum_view(result)
+            if view is not None and view[0] == "Err" and view[2] is None \
+                    and len(view[1]) == 1:
+                payload = view[1][0]
+                pv = _enum_view(payload)
+                if pv is not None and pv[0] == "Stop":
+                    return EnumValue("Result", "Ok", (None,))
+                return EnumValue("Result", "Err", (_clone(payload),))
+            if view is None or view[0] != "Ok" or view[2] is not None \
+                    or len(view[1]) != 1:
+                raise Trap("type", f"every body must return Result, got "
+                                   f"{_typename(result)}")
+            if queue:
+                continue  # CatchUp burst: run queued ticks back-to-back
+            if pending_dropped:
+                skipped += pending_dropped
+                pending_dropped = 0
+            end_ms = self.clock_ms
+            missed = []
+            j = max(k + 1, accounted_up_to + 1)
+            while start_ms + j * period_ms < end_ms:
+                missed.append(j)
+                j += 1
+            if not missed:
+                next_k = max(k + 1, accounted_up_to + 1)
+                continue
+            accounted_up_to = missed[-1]
+            if policy == "SkipMissed":
+                skipped += len(missed)
+                next_k = missed[-1] + 1
+            elif policy == "Coalesce":
+                skipped += len(missed) - 1
+                next_k = missed[-1]
+            elif policy == "CatchUp":
+                if len(pargs) != 1 or not _is_int(pargs[0]) or pargs[0] < 0:
+                    raise Trap("type", ".CatchUp(n) needs a non-negative "
+                                       "integer burst size")
+                queue = missed[:pargs[0]]
+                pending_dropped = max(0, len(missed) - pargs[0])
+                next_k = missed[-1] + 1
+            elif policy == "Fail":
+                return EnumValue("Result", "Err",
+                                 (EnumValue(None, "Overrun",
+                                            (missed[0], len(missed))),))
+            else:
+                raise Trap("type", f"unknown every policy .{policy}")
+
+    # -- par_map / par_reduce (sequential, canonical results) --
+    def _eval_par(self, name, raw_args, env: _Env, trailing=None):
+        vals: dict = {}
+        element = None
         for raw in raw_args:
             if isinstance(raw, A.Labelled):
                 allowed = ("on", "budget") + (("init",) if name == "par_reduce" else ())
@@ -2506,26 +3306,41 @@ class Interpreter:
                     raise Trap("type", f"{name}() unknown or duplicate label "
                                        f"{raw.label!r}")
                 continue
-            if fn_name is not None:
+            if element is not None:
                 yield from self._eval(raw, env)
                 raise Trap("arity", f"{name} takes one element/combine fn")
-            if isinstance(raw, A.Var):
-                fn_name = raw.name
+            if isinstance(raw, A.Closure):
+                element = ("closure", (yield from self._eval(raw, env)))
+            elif isinstance(raw, A.Var) \
+                    and isinstance(self._lookup(env.scopes, raw.name),
+                                   _Binding) \
+                    and isinstance(self._lookup(env.scopes, raw.name).value,
+                                   ClosureValue):
+                element = ("closure",
+                           self._lookup(env.scopes, raw.name).value)
+            elif isinstance(raw, A.Var):
+                element = ("fn", raw.name)
             else:
                 yield from self._eval(raw, env)
-                raise Trap("type", f"{name}() element fn must be a function item")
+                raise Trap("type", f"{name}() element fn must be a function "
+                                   "item or pipe closure")
+        if trailing is not None:
+            if element is not None:
+                raise Trap("arity", f"{name} takes one element/combine fn")
+            element = (yield from self._make_trailing_element(trailing, env))
         if "on" not in vals:
             raise Trap("arity", f"{name}(on: xs, ...) needs an on: argument")
         if name == "par_reduce" and "init" not in vals:
             raise Trap("arity", "par_reduce(on: xs, init: z, ...) needs init:")
-        if fn_name is None:
+        if element is None:
             raise Trap("arity", f"{name} needs an element/combine fn item")
         if "budget" in vals:
             b = vals["budget"]
             if not _is_int(b) or b < 1:
                 raise Trap("value", f"{name} budget must be >= 1, got {b!r}")
-        if fn_name not in self.functions:
-            raise Trap("unbound", f"unknown fn {fn_name!r}")
+        who = element[1] if element[0] == "fn" else "closure"
+        if element[0] == "fn" and element[1] not in self.functions:
+            raise Trap("unbound", f"unknown fn {element[1]!r}")
         items = _seq_items(vals["on"])
         if items is None:
             raise Trap("type", f"{name} on: needs a sequence, "
@@ -2533,20 +3348,13 @@ class Interpreter:
         items = list(items)
 
         def _decode(result):
-            view = _enum_view(result)
-            if view is not None and view[2] is None and len(view[1]) == 1:
-                if view[0] == "Ok":
-                    return ("ok", view[1][0])
-                if view[0] == "Err":
-                    return ("err", view[1][0])
-            raise Trap("type", f"{fn_name} must return Result, got "
-                               f"{_typename(result)}")
+            return self._decode_result(result, str(who))
 
         if name == "par_map":
             out = []
             for item in items:
                 kind, val = _decode(
-                    (yield from self._call_function_gen(fn_name, [item], env)))
+                    (yield from self._call_element_gen(element, [item], env)))
                 if kind == "err":
                     return EnumValue("Result", "Err", (_clone(val),))
                 out.append(_clone(val))
@@ -2564,8 +3372,8 @@ class Interpreter:
             rk, rv = (yield from _tree(mid, hi))
             if rk == "err":
                 return ("err", rv)
-            return _decode((yield from self._call_function_gen(
-                fn_name, [lv, rv], env)))
+            return _decode((yield from self._call_element_gen(
+                element, [lv, rv], env)))
 
         kind, val = (yield from _tree(0, len(leaves)))
         if kind == "err":
@@ -2772,6 +3580,54 @@ class Interpreter:
         labelled_args = yield from self._eval_args(expr.args, env)  # ...then args L-to-R
         self._reject_labels(labelled_args, f".{expr.name}()")
         args = [v for _l, v in labelled_args]
+        # Erased / dyn surface (DY-ERASED + DY-DYN): type_id() and the
+        # casts are Erased's whole surface; dyn exposes exactly its one
+        # trait's methods, dispatched to the concrete impl.
+        if isinstance(obj, ErasedValue):
+            if expr.name == "type_id":
+                if args: raise Trap("arity", f"type_id takes 0 arguments, got {len(args)}")
+                return TypeIdValue(self._value_type_key(obj.inner))
+            if expr.name == "erased":
+                self._cast_error("already erased: .erased() on an Erased "
+                                 "value (no re-erasure)")
+            raise Trap("type", f"Erased has no method {expr.name!r} "
+                               "(permitted surface: type_id() and the "
+                               "is/as?/as! casts)")
+        if isinstance(obj, DynValue):
+            if expr.name == "type_id":
+                if args: raise Trap("arity", f"type_id takes 0 arguments, got {len(args)}")
+                return TypeIdValue(self._value_type_key(obj.inner))
+            if expr.name == "erased":
+                if args: raise Trap("arity", f"erased takes 0 arguments, got {len(args)}")
+                return ErasedValue(_clone(obj))
+            tdecl = self.traits.get(obj.trait)
+            if tdecl is not None \
+                    and expr.name not in {m.name for m in tdecl.methods}:
+                raise Trap("type", f"dyn {obj.trait} exposes only "
+                                   f"{obj.trait}'s methods, not "
+                                   f"{expr.name!r} (downcast first)")
+            obj, _setter = obj.inner, None
+        if expr.name == "erased":
+            # DY-ERASED creation: the only spelling. `(&x).erased()` is
+            # the borrowed form; anything else is owned (contents cloned).
+            if args: raise Trap("arity", f"erased takes 0 arguments, got {len(args)}")
+            borrowed = isinstance(expr.obj, A.Borrow)
+            return ErasedValue(obj if borrowed else _clone(obj), borrowed)
+        if expr.name == "type_id":
+            # Lenient concrete form (spec surface is erased/dyn): the
+            # nominal TypeId of the receiver's concrete type.
+            if args: raise Trap("arity", f"type_id takes 0 arguments, got {len(args)}")
+            return TypeIdValue(self._value_type_key(
+                obj.inner if isinstance(obj, DynValue) else obj))
+        if isinstance(obj, CellValue):
+            if expr.name == "get":
+                if args: raise Trap("arity", f"get takes 0 arguments, got {len(args)}")
+                return _clone(obj.value)
+            if expr.name == "set":
+                if len(args) != 1:
+                    raise Trap("arity", f"set takes 1 argument, got {len(args)}")
+                obj.value = _clone(args[0])
+                return None
         if expr.name == "push_str" or (expr.name == "push" and type(obj) is str):
             # String mutators (TX-OWN): receiver is a Python str, so the
             # grown value writes back through the receiver place. A Vec

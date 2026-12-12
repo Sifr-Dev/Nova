@@ -82,7 +82,39 @@ General subset::
     ``reshape_checked[Target](seq)`` synthesizes ``Result<Target, str>``
     and returns Err on a length mismatch. A Result-returning ``main``
     maps Ok to exit 0 and Err to exit 1; legacy i64/Unit main is
-    unchanged.
+    unchanged;
+  * ``Option<T>`` reuses the same enum machinery (``Some`` = tag 0,
+    ``None`` = tag 1, payload at offset 8). Bare ``Some(x)``/``None``
+    and dotted constructors work in values, parameters, returns and
+    exhaustive ``match`` expressions. As with user enums, an ambiguous
+    constructor without an expected type is rejected;
+  * a deliberately small **cooperative inline** concurrency subset:
+    ``scope`` owns direct ``let h[: Handle<T>] = spawn { ... };``
+    statements; the spawn body is a structured task that does *not*
+    run at the spawn statement. ``h.join()`` is a suspension barrier:
+    it runs a still-pending child to completion at that point and
+    consumes the handle (a second execution traps exit 101, like the
+    oracle's double-join trap; the body never re-runs). Scope exit
+    auto-joins every still-pending child once, in spawn order, before
+    delivering the scope value; the first undelivered
+    ``Result<_, E>`` child ``Err`` (in spawn order) then propagates
+    when the enclosing function returns a matching ``Result`` and
+    cancels the remaining pending siblings (their bodies do not run).
+    An explicitly joined child's value -- including an ``Err`` -- is
+    delivered only at that join. Handles are scope-bound: they may
+    only be used as a ``join()`` receiver inside their owning scope
+    (no copying, storing, passing, or returning). This is sequential
+    inline code on the parent frame, **not** detached or native
+    concurrency and not oracle fibres: bodies run whole at
+    join/scope-exit barriers, so side-effect interleaving at
+    ``sleep``/channel checkpoints diverges from the oracle's
+    deterministic interleaving (documented divergence; results are
+    the same for programs whose children do not interleave through
+    shared checkpoints). Nested scopes/tasks, child capture of
+    handles, and abrupt ``return``/``fail``/``?`` (and loop control
+    targeting a loop outside) crossing a scope/task boundary are
+    outside the subset. Channels, select, shield, deadlines/sleep,
+    and detached spawning are not implemented.
 
 Composite ABI (internal convention, consistent caller/callee): a
 struct/enum/array parameter is passed as a pointer (in its SysV
@@ -125,10 +157,22 @@ Optimisation levels (``opt_level`` parameter / CLI ``-O``):
   is loaded straight into RCX instead of the ``push``/``pop`` spill.
   Locals stay in stack slots; there is still no register allocation,
   inlining, or loop transformation. The legacy literal path ignores
-  the level (its payload is already exact). See
+  the level (its payload is already exact).
+* ``-O2``: -O1 plus a conservative loop-local register allocation
+  (:mod:`codegen.regalloc`): a whole-function planner accepts only
+  straight-line / ``while`` code over explicitly ``i64``/``Bool``-
+  annotated ``let`` bindings, direct calls to scalar-signature
+  functions, and ``print`` of scalar expressions; anything else
+  (``if``/``for``/``match``, composites, address-of, ``scope``,
+  unannotated lets, ...) disables allocation for that function and
+  it falls back to stack slots exactly as at -O1. At most three
+  bindings (RBX/R12/R13, callee-saved, saved/restored in the
+  prologue/epilogue of allocating functions) stay register-resident
+  for their whole lexical interval; all other bindings keep stack
+  slots. Because the registers are callee-saved and no other emitted
+  path touches them, no spill is needed at calls. See
   ``OPTIMIZATIONS.md`` beside this file for the cost model, the
-  rejected alternatives (register-resident loop variables,
-  ``setcc``), and measured -O0 vs -O1 numbers.
+  rejected alternatives (``setcc``), and measured numbers.
 
 Canonical example (``examples/fib.nova``,
 prints ``55``)::
@@ -169,11 +213,13 @@ try:  # codegen-local array/for/text frontend additions (see frontend.py)
         ArrayLit, ArrayType, CharLit, For, Index, InterpStr, RangeExpr,
         TensorIndex, parse_extended,
     )
+    from .regalloc import plan_loop_registers
 except ImportError:  # direct-module load fallback
     from frontend import (  # noqa: F401,E402
         ArrayLit, ArrayType, CharLit, For, Index, InterpStr, RangeExpr,
         TensorIndex, parse_extended,
     )
+    from regalloc import plan_loop_registers  # noqa: E402
 
 # Checker-AST ranges (checker.ast_nodes.RangeExpr) and frontend ranges
 # (frontend.RangeExpr) are distinct classes with identical fields; the
@@ -202,9 +248,9 @@ class CodegenError(Exception):
 
 
 def _check_opt_level(opt_level: int) -> int:
-    if opt_level not in (0, 1):
+    if opt_level not in (0, 1, 2):
         raise CodegenError(
-            f"unsupported opt_level {opt_level!r} (want 0 or 1; "
+            f"unsupported opt_level {opt_level!r} (want 0, 1 or 2; "
             "see module docstring 'Optimisation levels')")
     return opt_level
 
@@ -372,7 +418,8 @@ class MachineProgram:
     (re)generates the direct ELF deterministically. Validation of the
     program-level subset rules happens eagerly in ``__post_init__``.
     ``opt_level`` selects the optimisation level (0 = naive, the
-    default; 1 = constant folding + binary-op peepholes, see the
+    default; 1 = constant folding + binary-op peepholes; 2 = -O1
+    plus conservative loop-local register allocation, see the
     module docstring).
     """
 
@@ -529,6 +576,7 @@ def _emit_elf(payload: bytes, exit_code: int) -> bytes:
 RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI = range(8)
 R8, R9, R10, R11, R12, R13, R14, R15 = range(8, 16)
 ARG_REGS = (RDI, RSI, RDX, RCX, R8, R9)
+_LOOP_REGS = (RBX, R12, R13)  # callee-saved; -O2 loop-local allocation only
 
 CC_O, CC_NO, CC_B, CC_AE, CC_E, CC_NE, CC_BE, CC_A = range(8)
 CC_S, CC_NS, CC_P, CC_NP, CC_L, CC_GE, CC_LE, CC_G = range(8, 16)
@@ -868,6 +916,7 @@ _CHARS = ("chars",)
 _STRING_CAPACITY = 256
 _VEC_CAPACITY = 64
 _RESULT_PREFIX = "__nova_Result_"
+_OPTION_PREFIX = "__nova_Option_"
 
 
 def _is_unit_node(ty) -> bool:
@@ -950,6 +999,20 @@ def _canonicalize_extended_node(node, _active=None):
         return TensorIndex(
             base, [_canonicalize_extended_node(i, _active)
                    for i in node.indices], node.line, node.col)
+    if (isinstance(node, _A.Call) and isinstance(node.callee, _A.Var)
+            and node.callee.name == "Some"):
+        # Bare Option constructors have the same representation and
+        # expected-type resolution as their dotted spellings. Do this at
+        # the canonical AST boundary so every enum path (ABI, temporaries,
+        # layout and match) is shared rather than special-cased in codegen.
+        return _A.CtorExpr(
+            "Some", [_canonicalize_extended_node(a, _active)
+                     for a in node.args], None, False, node.line, node.col)
+    if (isinstance(node, _A.Var) and node.name == "None"
+            and not node.type_args
+            and tuple(getattr(node, "segments", ()) or ()) in ((), ("None",))):
+        return _A.CtorExpr("None", None, None, False,
+                           node.line, node.col)
     if isinstance(node, _A.CharLit):
         # The checker and codegen-local frontends have distinct CharLit
         # classes; the generator only understands the frontend one.
@@ -1038,8 +1101,93 @@ def _collect_reshape_result_types(root, out) -> None:
             stack.extend(vars(obj).values())
 
 
+def _is_option_enum_name(name) -> bool:
+    return isinstance(name, str) and name.startswith(_OPTION_PREFIX)
+
+
+def _option_enum_name(payload_node) -> str:
+    return _OPTION_PREFIX + _sanitize_key(_type_key(payload_node))
+
+
+def _type_key_from_t(t) -> str:
+    """Structural key for a resolved type tuple, matching `_type_key`
+    for the spellings annotations produce (on-demand Option naming)."""
+    if t == _SCALAR:
+        return "i64"
+    if t == _UNIT:
+        return "Unit"
+    if t == _STR:
+        return "str"
+    if t == _CHAR:
+        return "char"
+    if t == _STRING:
+        return "String"
+    if t[0] in ("struct", "enum"):
+        return t[1]
+    if t[0] == "array":
+        return f"Array_{_type_key_from_t(t[1])}_{t[2]}"
+    if t[0] == "tensor":
+        if len(t[2]) == 1:
+            shape = f"Const_{t[2][0]}"
+        else:
+            shape = "Tuple_" + "_".join(f"Const_{d}" for d in t[2])
+        return f"Tensor_{_type_key_from_t(t[1])}_{shape}"
+    if t[0] == "vec":
+        return f"Vec_{_type_key_from_t(t[1])}"
+    if t[0] == "handle":
+        return f"Handle_{_type_key_from_t(t[1])}"
+    return t[0]
+
+
+def _node_from_resolved_t(t):
+    """A type *node* resolving to the resolved type tuple `t` (used to
+    register an inferred Option<T> payload)."""
+    if t == _SCALAR:
+        return _A.PathType("i64")
+    if t == _UNIT:
+        return _A.PathType("Unit")
+    if t == _STR:
+        return _A.PathType("str")
+    if t == _CHAR:
+        return _A.PathType("char")
+    if t == _STRING:
+        return _A.PathType("String")
+    if t[0] in ("struct", "enum"):
+        return _A.PathType(t[1])
+    if t[0] == "array":
+        return ArrayType(_node_from_resolved_t(t[1]), t[2])
+    if t[0] == "tensor":
+        if len(t[2]) == 1:
+            shape = _A.ConstTypeArg(t[2][0])
+        else:
+            shape = _A.TupleType([_A.ConstTypeArg(d) for d in t[2]])
+        return _A.PathType("Tensor", [_node_from_resolved_t(t[1]), shape])
+    if t[0] == "vec":
+        return _A.PathType("Vec", [_node_from_resolved_t(t[1])])
+    if t[0] == "handle":
+        return _A.PathType("Handle", [_node_from_resolved_t(t[1])])
+    raise CodegenError(f"unsupported type {_type_str(t)!r} in codegen subset")
+
+
+def _collect_option_types(root, out) -> None:
+    """Collect every `Option<T>` type node under `root` into
+    {synthetic_enum_name: payload_node}."""
+    stack = [root]
+    while stack:
+        obj = stack.pop()
+        if isinstance(obj, _A.PathType) and obj.name == "Option":
+            args = _path_type_arg_nodes(obj)
+            if len(args) == 1:
+                out[_option_enum_name(args[0])] = args[0]
+        if isinstance(obj, (list, tuple)):
+            stack.extend(obj)
+        elif hasattr(obj, "__dict__"):
+            stack.extend(vars(obj).values())
+
+
 def _is_composite_t(t) -> bool:
-    return t[0] in ("struct", "enum", "array", "tensor", "vec", "string")
+    return t[0] in ("struct", "enum", "array", "tensor", "vec", "string",
+                    "handle")
 
 
 def _type_str(t) -> str:
@@ -1052,7 +1200,11 @@ def _type_str(t) -> str:
             body = t[1][len(_RESULT_PREFIX):]
             ok_s, _, err_s = body.partition("_E_")
             return f"Result<{ok_s}, {err_s}>"
+        if t[0] == "enum" and _is_option_enum_name(t[1]):
+            return f"Option<{t[1][len(_OPTION_PREFIX):]}>"
         return t[1]
+    if t[0] == "handle":
+        return f"Handle<{_type_str(t[1])}>"
     if t[0] == "array":
         return f"Array[{_type_str(t[1])}, {t[2]}]"
     if t[0] == "tensor":
@@ -1131,6 +1283,30 @@ def _resolve_type_node(ty, structs, enums, what: str):
                 f"{what}: Result<{_type_key(ty.args[0])}, "
                 f"{_type_key(ty.args[1])}> is outside the codegen "
                 "subset (unsupported Result instantiation)")
+        if ty.name == "Option":
+            args = _path_type_arg_nodes(ty)
+            if len(args) != 1:
+                raise CodegenError(
+                    f"{what}: Option needs 1 type argument "
+                    "(Option<T>) in the codegen subset")
+            ename = _option_enum_name(args[0])
+            if ename in enums:
+                return ("enum", ename)
+            raise CodegenError(
+                f"{what}: Option<{_type_key(args[0])}> is outside "
+                "the codegen subset (unsupported Option instantiation)")
+        if ty.name == "Handle":
+            args = _path_type_arg_nodes(ty)
+            if len(args) != 1:
+                raise CodegenError(
+                    f"{what}: Handle needs 1 type argument "
+                    "(Handle<T>) in the codegen subset")
+            payload_t = _resolve_type_node(args[0], structs, enums, what)
+            if payload_t[0] == "handle":
+                raise CodegenError(
+                    f"{what}: nested Handle<Handle<...>> is outside "
+                    "the codegen subset")
+            return ("handle", payload_t)
         if ty.name == "Array":
             # Checker square form `Array[i64, N]` arrives in
             # `square_args` (length a ConstTypeArg); the angle form
@@ -1183,6 +1359,9 @@ def _decl_type_size(t, structs, enums, seen=()) -> int:
     kind = t[0]
     if kind in ("i64", "unit", "str", "char"):
         return 8
+    if kind == "handle":
+        # [consumed-state slot][result region of the payload type]
+        return 8 + _decl_type_size(t[1], structs, enums, seen)
     if kind == "string":
         return 8 + _STRING_CAPACITY
     if kind == "vec":
@@ -1269,6 +1448,10 @@ def _validate_extended_program(decls):
         if name.startswith("__nova_"):
             raise CodegenError(
                 f"type name {name!r} is reserved (prefix __nova_)")
+        if name in ("Option", "Handle"):
+            raise CodegenError(
+                f"type name {name!r} is reserved by the builtin "
+                f"{name} type in the codegen subset")
     # Register one synthetic enum per distinct Result<T, E> used
     # anywhere in the program (signatures, fields, payloads, let
     # annotations): .Ok = tag 0, .Err = tag 1, payload at offset 8.
@@ -1300,6 +1483,28 @@ def _validate_extended_program(decls):
             ok_t, err_t,
             _SCALAR if ok_t == _UNIT else ok_t,
             _SCALAR if err_t == _UNIT else err_t)
+    # Register one synthetic enum per distinct Option<T> used anywhere
+    # in the program: .Some = tag 0, .None = tag 1, payload at +8.
+    option_nodes = {}
+    for d in decls:
+        _collect_option_types(d, option_nodes)
+    for ename, payload_node in option_nodes.items():
+        if ename in enums:
+            continue
+        pnode = _A.PathType("i64") if _is_unit_node(payload_node) \
+            else payload_node
+        enums[ename] = _A.EnumDecl(name=ename, variants=[
+            _A.VariantDecl("Some", "tuple", [pnode]),
+            _A.VariantDecl("None", "unit", []),
+        ])
+    # ename -> (payload_type, payload_slot_type); the slot type differs
+    # only for Unit (i64 placeholder).
+    option_info = {}
+    for ename, payload_node in option_nodes.items():
+        payload_t = _resolve_type_node(
+            payload_node, structs, enums, f"Option payload of {ename!r}")
+        option_info[ename] = (
+            payload_t, _SCALAR if payload_t == _UNIT else payload_t)
     for sd in structs.values():
         if getattr(sd, "generics", None):
             raise CodegenError(
@@ -1321,6 +1526,11 @@ def _validate_extended_program(decls):
                 raise CodegenError(
                     f"struct {sd.name!r} field {f.name!r}: Unit fields "
                     "are outside the codegen subset")
+            if ft[0] == "handle":
+                raise CodegenError(
+                    f"struct {sd.name!r} field {f.name!r}: Handle "
+                    "fields are outside the codegen subset (handles "
+                    "are scope-bound)")
     for ed in enums.values():
         if getattr(ed, "generics", None):
             raise CodegenError(
@@ -1339,7 +1549,14 @@ def _validate_extended_program(decls):
                 pt = _resolve_type_node(
                     pty, structs, enums,
                     f"payload of variant .{v.name} in enum {ed.name!r}")
-                if pt[0] in ("array", "tensor") and not _is_result_enum_name(ed.name):
+                if pt[0] == "handle":
+                    raise CodegenError(
+                        f"enum {ed.name!r} variant .{v.name}: Handle "
+                        "payloads are outside the codegen subset "
+                        "(handles are scope-bound)")
+                if pt[0] in ("array", "tensor") \
+                        and not _is_result_enum_name(ed.name) \
+                        and not _is_option_enum_name(ed.name):
                     raise CodegenError(
                         f"enum {ed.name!r} variant .{v.name}: array/Tensor "
                         "payloads are outside the codegen subset")
@@ -1378,9 +1595,19 @@ def _validate_extended_program(decls):
                     f"parameter {p.name!r} of fn {d.name}() must be i64, "
                     "a declared struct/enum type, or Array[i64, N] in the "
                     "codegen subset, got 'Unit'")
+            if pt[0] == "handle":
+                raise CodegenError(
+                    f"parameter {p.name!r} of fn {d.name}(): Handle "
+                    "parameters are outside the codegen subset "
+                    "(handles are scope-bound and may only be joined "
+                    "inside their owning scope)")
             param_ts.append(pt)
         ret_t = (_UNIT if d.ret is None else _resolve_type_node(
             d.ret, structs, enums, f"return type of fn {d.name}()"))
+        if ret_t[0] == "handle":
+            raise CodegenError(
+                f"return type of fn {d.name}(): Handle returns are "
+                "outside the codegen subset (handles are scope-bound)")
         regs = len(param_ts) + (1 if _is_composite_t(ret_t) else 0)
         if regs > len(ARG_REGS):
             raise CodegenError(
@@ -1402,7 +1629,12 @@ def _validate_extended_program(decls):
         raise CodegenError(
             "fn Ok()/Err() are reserved by the Result constructors "
             "in the codegen subset")
-    return functions, structs, enums, fn_types, result_info, decls
+    if option_info and "Some" in functions:
+        raise CodegenError(
+            "fn Some() is reserved by the Option constructor "
+            "in the codegen subset")
+    return (functions, structs, enums, fn_types, result_info,
+            option_info, decls)
 
 
 def _validate_general_program(decls) -> dict:
@@ -1428,12 +1660,15 @@ def _count_lets(node) -> int:
 class _FnCtx:
     __slots__ = ("name", "slots", "types", "vartypes", "temps", "ret_t",
                  "result_mag", "sret_mag", "next_slot", "scratch_end",
-                 "ret_label", "loops")
+                 "ret_label", "loops", "regs", "reg_plan", "scopes",
+                 "in_task", "spawn_direct")
 
     def __init__(self, name, slots, next_slot, scratch_end, ret_label,
                  types=None):
         self.name = name
         self.slots = slots            # name -> positive [rbp - slot]
+        self.regs = {}                # name -> _LOOP_REGS phys reg (-O2)
+        self.reg_plan = {}            # id(Let) -> _LOOP_REGS index (-O2)
         self.types = types or {}      # name -> "i64" | "Bool" | "unit" | ...
         self.vartypes = {}            # name -> type tuple (extended subset)
         self.temps = {}               # id(node) -> [rbp - mag] temp region
@@ -1444,15 +1679,23 @@ class _FnCtx:
         self.scratch_end = scratch_end  # magnitude of itoa buffer end
         self.ret_label = ret_label
         self.loops = []               # stack of (break, continue) labels
+        # Scope/spawn (cooperative inline subset): stack of per-scope
+        # handle-record lists, whether generation is inside a spawn
+        # body (a task), and whether a direct scope-body statement is
+        # being generated (spawn lets are only allowed there).
+        self.scopes = []
+        self.in_task = False
+        self.spawn_direct = False
 
 
 class _GeneralCompiler:
     def __init__(self, decls, asm, opt_level: int = 0):
         self.opt_level = _check_opt_level(opt_level)
         self._opt = self.opt_level >= 1
+        self._opt2 = self.opt_level >= 2
         self.decls = list(decls)
         (self.functions, self.structs, self.enums,
-         self.fn_types, self.result_info,
+         self.fn_types, self.result_info, self.option_info,
          self.decls) = _validate_extended_program(self.decls)
         self.asm = asm
         self._counter = 0
@@ -1471,6 +1714,32 @@ class _GeneralCompiler:
 
     def _is_result_t(self, t) -> bool:
         return self._result_info_for(t) is not None
+
+    def _option_info_for(self, t):
+        """(payload, payload_slot) for an Option type tuple, else None."""
+        if t is not None and t[0] == "enum":
+            return self.option_info.get(t[1])
+        return None
+
+    def _is_option_t(self, t) -> bool:
+        return self._option_info_for(t) is not None
+
+    def _ensure_option_enum(self, payload_t):
+        """Register (once) the synthetic Option<payload_t> enum for an
+        inferred bare ``Some(x)`` with no expected type; returns its
+        enum name. Layout is the same tag+payload shape `_validate`
+        registers for annotated Option types."""
+        payload_slot = _SCALAR if payload_t == _UNIT else payload_t
+        ename = (_OPTION_PREFIX
+                 + _sanitize_key(_type_key_from_t(payload_t)))
+        if ename not in self.enums:
+            self.enums[ename] = _A.EnumDecl(name=ename, variants=[
+                _A.VariantDecl("Some", "tuple",
+                               [_node_from_resolved_t(payload_slot)]),
+                _A.VariantDecl("None", "unit", []),
+            ])
+            self.option_info[ename] = (payload_t, payload_slot)
+        return ename
 
     def compile(self) -> bytes:
         asm = self.asm
@@ -1538,6 +1807,18 @@ class _GeneralCompiler:
         asm.label(l_ok)
 
     # -- functions / blocks / statements --
+    def _safe_scalar_calls(self):
+        """Direct-call names the -O2 planner may see through: every
+        parameter and the result are scalar (i64/Bool share _SCALAR)
+        or Unit. Resolved types, not surface annotations."""
+        return {name for name, (pts, rt) in self.fn_types.items()
+                if all(pt == _SCALAR for pt in pts)
+                and rt in (_SCALAR, _UNIT)}
+
+    def _reg_of(self, name):
+        """Physical callee-saved register holding `name` (-O2), else None."""
+        return self._ctx.regs.get(name)
+
     def _gen_function(self, fn) -> None:
         asm = self.asm
         param_ts, ret_t = self.fn_types[fn.name]
@@ -1545,6 +1826,14 @@ class _GeneralCompiler:
         frame = (used + 32 + 15) // 16 * 16
         self._ctx = _FnCtx(fn.name, {}, 0, used, f"__nova_ret_{fn.name}")
         ctx = self._ctx
+        # -O2 loop-local allocation: the planner either accepts the
+        # whole function (whitelist in regalloc.py) or returns {}
+        # and the function is emitted exactly as at -O1.
+        if self._opt2:
+            ctx.reg_plan = plan_loop_registers(
+                fn, self._safe_scalar_calls())
+        used_loop_regs = [_LOOP_REGS[i]
+                          for i in sorted(set(ctx.reg_plan.values()))]
         ctx.ret_t = ret_t
         composite_ret = _is_composite_t(ret_t)
         if composite_ret:
@@ -1560,6 +1849,13 @@ class _GeneralCompiler:
         asm.mov_r64_r64(RBP, RSP)
         if frame:
             asm.sub_r64_imm(RSP, frame)
+        # Callee-saved loop registers this function will clobber;
+        # restored at the (single) return label below. No other
+        # emitted path in this compiler touches RBX/R12/R13, so
+        # callers' register-resident values survive calls to any
+        # function in the program without spilling at the call site.
+        for reg in used_loop_regs:
+            asm.push_r64(reg)
         shift = 1 if composite_ret else 0
         if composite_ret:
             # Hidden sret pointer (RDI) -> hidden slot; the real
@@ -1583,6 +1879,8 @@ class _GeneralCompiler:
             asm.mov_r64_load(R10, RBP, -ctx.sret_mag)
             self._copy_mag_to_ptr(ctx.result_mag, R10,
                                   self._type_size(ret_t))
+        for reg in reversed(used_loop_regs):
+            asm.pop_r64(reg)
         asm.leave()
         asm.ret()
         self._ctx = None
@@ -1597,6 +1895,9 @@ class _GeneralCompiler:
         saved = dict(ctx.slots)
         saved_types = dict(ctx.types)
         saved_vartypes = dict(ctx.vartypes)
+        saved_regs = dict(ctx.regs)
+        saved_direct = ctx.spawn_direct
+        ctx.spawn_direct = False
         for stmt in block.stmts:
             self._gen_stmt(stmt)
         if block.tail is not None:
@@ -1618,6 +1919,8 @@ class _GeneralCompiler:
         ctx.slots = saved
         ctx.types = saved_types
         ctx.vartypes = saved_vartypes
+        ctx.regs = saved_regs
+        ctx.spawn_direct = saved_direct
 
     def _alloc_slot(self) -> int:
         return self._alloc_region(8)
@@ -1994,6 +2297,32 @@ class _GeneralCompiler:
         if isinstance(expr, _A.MatchExpr):
             return self._analyze_match(expr, env, fn_name, ret_t, expected,
                                        counter)
+        if isinstance(expr, _A.Scope):
+            self._scan_scope_body(expr.body)
+            tail_t = self._analyze_block(expr.body, env, fn_name, ret_t,
+                                         counter, expected=expected)
+            if tail_t[0] == "handle":
+                raise CodegenError(
+                    "a scope block may not yield a Handle<...> value "
+                    "in the codegen subset (handles are scope-bound)")
+            return tail_t
+        if isinstance(expr, _A.Spawn):
+            payload_expected = expected[1] \
+                if expected is not None and expected[0] == "handle" else None
+            body_t = self._analyze_block(expr.body, env, fn_name, ret_t,
+                                         counter, expected=payload_expected)
+            if body_t[0] == "handle":
+                raise CodegenError(
+                    "a spawn body may not yield a Handle<...> value "
+                    "in the codegen subset (handles are scope-bound)")
+            if payload_expected is not None:
+                if not self._types_compatible(payload_expected, body_t):
+                    raise CodegenError(
+                        f"spawn body type {_type_str(body_t)} does not "
+                        f"match annotated Handle payload "
+                        f"{_type_str(payload_expected)}")
+                return ("handle", payload_expected)
+            return ("handle", body_t)
         raise CodegenError(
             f"unsupported expression {type(expr).__name__} in the "
             "codegen subset (subset: i64 literals, variables, calls, "
@@ -2087,6 +2416,20 @@ class _GeneralCompiler:
         return ename, self._variant_of(ename, expr.name)
 
     def _analyze_ctor(self, expr, env, fn_name, ret_t, expected, counter):
+        args0 = expr.args or []
+        if expected is None and expr.name == "Some" and len(args0) == 1 \
+                and not [n for n in self.enums
+                         if self._variant_of(n, "Some") is not None]:
+            # Inferred bare Some(x): no Option<T> annotation anywhere
+            # registered the enum, so infer T from the argument and
+            # register the synthetic Option<T> on demand.
+            at = self._analyze_expr(args0[0], env, fn_name, ret_t,
+                                    counter=counter)
+            if at[0] == "handle":
+                raise CodegenError(
+                    "Some(...) of a Handle<...> value is outside the "
+                    "codegen subset (handles are scope-bound)")
+            return ("enum", self._ensure_option_enum(at))
         ename, payloads = self._resolve_ctor_enum(expr, expected)
         args = expr.args or []
         if len(args) != len(payloads):
@@ -2132,6 +2475,17 @@ class _GeneralCompiler:
         callee = expr.callee
         if isinstance(callee, _A.Field):
             name = callee.name
+            if name == "join":
+                receiver_t = self._analyze_expr(
+                    callee.base, env, fn_name, ret_t, counter=counter)
+                if receiver_t[0] != "handle":
+                    raise CodegenError(
+                        f".join() needs a Handle<T> receiver in the "
+                        f"codegen subset, got {_type_str(receiver_t)}")
+                if len(expr.args) != 0:
+                    raise CodegenError(
+                        f".join() takes 0 arguments, got {len(expr.args)}")
+                return receiver_t[1]
             if name not in ("push", "push_str"):
                 raise CodegenError(
                     f"unsupported method .{name}() in the codegen subset")
@@ -2350,6 +2704,10 @@ class _GeneralCompiler:
         if scrut_t == _RANGE:
             raise CodegenError(
                 "range scrutinee in match is outside the codegen subset")
+        if scrut_t[0] == "handle":
+            raise CodegenError(
+                "match on a Handle<...> value is outside the codegen "
+                "subset (handles are scope-bound; use join())")
         if counter is not None:
             counter[0] += 8  # hidden scrutinee slot
         if not expr.arms:
@@ -2458,6 +2816,115 @@ class _GeneralCompiler:
                 "arm) in the codegen subset")
         return result_t if result_t is not None else _UNIT
 
+    def _scan_scope_body(self, body) -> None:
+        """Validate the cooperative-inline scope subset shape in
+        `body` (a Scope's BlockStmt): spawns only as direct lets of
+        this block, no nested scopes/tasks, no handle use besides
+        ``join()`` receivers in this scope, and no abrupt control
+        (return/fail/`?`/outer-loop break/continue) crossing the
+        scope or a task boundary. Raises CodegenError."""
+        direct_spawn_ids = set()
+        handle_names = set()
+        for stmt in body.stmts:
+            if isinstance(stmt, _A.Let) and isinstance(stmt.value, _A.Spawn):
+                direct_spawn_ids.add(id(stmt.value))
+                pat = getattr(stmt, "pattern", None)
+                if not isinstance(pat, _A.WildcardPat) \
+                        and stmt.name and stmt.name != "_":
+                    handle_names.add(stmt.name)
+        allowed_join_vars = set()
+
+        def children(node):
+            if isinstance(node, (list, tuple)):
+                yield from node
+            elif hasattr(node, "__dict__"):
+                yield from vars(node).values()
+
+        def visit(node, in_task, loop_depth):
+            if isinstance(node, _A.Spawn):
+                if id(node) not in direct_spawn_ids:
+                    raise CodegenError(
+                        "spawn { ... } in the codegen subset is only "
+                        "supported as a direct `let h[: Handle<T>] = "
+                        "spawn { ... };` statement of a scope body "
+                        "(cooperative inline Scope subset)")
+                if in_task:
+                    raise CodegenError(
+                        "spawn inside a spawn body (nested tasks) is "
+                        "outside the cooperative inline Scope subset")
+                visit(node.body, True, 0)
+                return
+            if isinstance(node, _A.Scope):
+                raise CodegenError(
+                    "nested scope blocks are outside the cooperative "
+                    "inline Scope subset in the codegen subset")
+            if isinstance(node, (_A.Return, _A.Fail, _A.Try, _A.FailArm)):
+                kind = { _A.Return: "`return`", _A.Fail: "`fail`",
+                         _A.Try: "`?`", _A.FailArm: "`fail` arm"}[type(node)]
+                where = "a spawn body" if in_task else "a scope body"
+                raise CodegenError(
+                    f"{kind} inside {where} is outside the cooperative "
+                    "inline Scope subset (it would cross the "
+                    "scope/task boundary without auto-join delivery)")
+            if isinstance(node, (_A.Break, _A.Continue)):
+                if loop_depth == 0:
+                    kind = "break" if isinstance(node, _A.Break) \
+                        else "continue"
+                    raise CodegenError(
+                        f"`{kind}` inside a scope/spawn body must "
+                        "target a loop inside the same scope/spawn "
+                        "in the codegen subset (crossing the "
+                        "scope/task boundary is unsupported)")
+                return
+            if isinstance(node, _A.While):
+                visit(node.cond, in_task, loop_depth)
+                visit(node.body, in_task, loop_depth + 1)
+                return
+            if isinstance(node, (For, _A.For)):
+                iterable = getattr(node, "iterable", None)
+                if iterable is None:
+                    iterable = getattr(node, "iter", None)
+                visit(iterable, in_task, loop_depth)
+                visit(node.body, in_task, loop_depth + 1)
+                return
+            if isinstance(node, _A.Call) \
+                    and isinstance(node.callee, _A.Field) \
+                    and node.callee.name == "join":
+                if in_task:
+                    raise CodegenError(
+                        "join() inside a spawn body captures a handle "
+                        "from outside the task and is outside the "
+                        "cooperative inline Scope subset")
+                receiver = node.callee.base
+                if not isinstance(receiver, _A.Var):
+                    raise CodegenError(
+                        "join() receiver must be a scope-owned handle "
+                        "variable in the codegen subset")
+                if receiver.name not in handle_names:
+                    raise CodegenError(
+                        f"join() on {receiver.name!r}: not a handle "
+                        "owned by this scope (handles are "
+                        "scope-bound) in the codegen subset")
+                allowed_join_vars.add(id(receiver))
+                visit(receiver, in_task, loop_depth)
+                for arg in node.args:
+                    visit(arg, in_task, loop_depth)
+                return
+            if isinstance(node, _A.Var):
+                if node.name in handle_names \
+                        and id(node) not in allowed_join_vars:
+                    raise CodegenError(
+                        f"handle {node.name!r} may only be used as a "
+                        "join() receiver inside its owning scope in "
+                        "the codegen subset (handles are scope-bound; "
+                        "copying/storing/passing a handle is "
+                        "unsupported)")
+                return
+            for child in children(node):
+                visit(child, in_task, loop_depth)
+
+        visit(body, False, 0)
+
     def _analyze_block(self, block, env, fn_name, ret_t, counter,
                        expected=None):
         local = dict(env)
@@ -2491,6 +2958,13 @@ class _GeneralCompiler:
                     f"let {stmt.name!r}: initializer type "
                     f"{_type_str(t)} != annotated {_type_str(ann_t)}")
             final_t = ann_t if ann_t is not None else t
+            if final_t[0] == "handle" \
+                    and not isinstance(stmt.value, _A.Spawn):
+                raise CodegenError(
+                    f"let {stmt.name!r}: a Handle<...> binding in the "
+                    "codegen subset must be a direct spawn let inside "
+                    "a scope (handles are scope-bound and cannot be "
+                    "copied from another handle)")
             if isinstance(pat, _A.WildcardPat):
                 return
             name = stmt.name
@@ -2508,6 +2982,11 @@ class _GeneralCompiler:
                                     counter=counter)
             vt = self._analyze_expr(stmt.value, env, fn_name, ret_t,
                                     expected=pt, counter=counter)
+            if pt[0] == "handle" or vt[0] == "handle":
+                raise CodegenError(
+                    "assigning a Handle<...> value is outside the "
+                    "codegen subset (handles are scope-bound; a "
+                    "handle may only be joined inside its scope)")
             if not self._types_compatible(pt, vt):
                 raise CodegenError(
                     f"assignment type {_type_str(vt)} != "
@@ -2520,6 +2999,10 @@ class _GeneralCompiler:
             if stmt.value is not None:
                 t = self._analyze_expr(stmt.value, env, fn_name, ret_t,
                                        expected=ret_t, counter=counter)
+                if t[0] == "handle":
+                    raise CodegenError(
+                        "returning a Handle<...> value is outside the "
+                        "codegen subset (handles are scope-bound)")
                 if not self._types_compatible(ret_t, t):
                     raise CodegenError(
                         f"return type {_type_str(t)} does not match "
@@ -2633,10 +3116,119 @@ class _GeneralCompiler:
         self._ctx.slots[name] = mag
         self._ctx.vartypes[name] = t
         self._ctx.types[name] = self._display_type(ty_node, t)
+        # A freshly published binding lives in its stack slot until
+        # the -O2 let path (the only _publish caller that may keep a
+        # binding register-resident) records a register residence
+        # for it right after publishing. Params, for-vars and match
+        # bindings therefore always read through their slots.
+        self._ctx.regs.pop(name, None)
+
+    def _try_gen_reg_assign(self, name, reg, value) -> bool:
+        """-O2 direct form for `name = name <op> rhs` where `name` is
+        register-resident in `reg`: emit the operation on `reg`
+        itself instead of the RAX/RCX round-trip. Only `+`/`-`/`*`
+        and comparisons, with an imm32 literal RHS or a simple RHS
+        (loaded into RCX by _gen_simple_into, which never touches
+        `reg` -- the left operand has no trap/call, so evaluating
+        the RHS after it keeps source order and traps). Returns
+        False emitting nothing when the shape does not apply."""
+        asm = self.asm
+        if not (isinstance(value, _A.Binary)
+                and value.op in ("+", "-", "*") + tuple(_CMP_CC)
+                and isinstance(value.left, _A.Var)
+                and value.left.name == name
+                and self._ctx.regs.get(name) == reg):
+            return False
+        op = value.op
+        rv = literal_value(value.right)
+        if rv is not None and -2**31 <= rv < 2**31 and op != "*":
+            if op == "+":
+                asm.add_r64_imm(reg, rv)
+                self._gen_overflow_trap()
+            elif op == "-":
+                asm.sub_r64_imm(reg, rv)
+                self._gen_overflow_trap()
+            else:  # comparison: flags -> RAX 0/1 -> reg
+                asm.cmp_r64_imm(reg, rv)
+                self._gen_cmp_result(_CMP_CC[op])
+                asm.mov_r64_r64(reg, RAX)
+            return True
+        if not self._gen_simple_into(value.right, RCX):
+            return False  # nothing emitted by the failed probe
+        if op == "+":
+            asm.add_r64_r64(reg, RCX)
+            self._gen_overflow_trap()
+        elif op == "-":
+            asm.sub_r64_r64(reg, RCX)
+            self._gen_overflow_trap()
+        elif op == "*":
+            asm.imul_r64_r64(reg, RCX)
+            self._gen_overflow_trap()
+        else:
+            asm.cmp_r64_r64(reg, RCX)
+            self._gen_cmp_result(_CMP_CC[op])
+            asm.mov_r64_r64(reg, RAX)
+        return True
+
+    def _gen_spawn_let(self, stmt) -> None:
+        """`let h[: Handle<T>] = spawn { body };` as a direct scope
+        statement: allocate the handle region ([state][result],
+        state 0 = pending) and record the deferred task. The body is
+        NOT generated here -- it runs at the join()/scope-exit
+        barrier (cooperative inline subset)."""
+        ctx = self._ctx
+        if ctx.in_task:
+            raise CodegenError(
+                "spawn inside a spawn body (nested tasks) is outside "
+                "the cooperative inline Scope subset")
+        if not ctx.scopes:
+            raise CodegenError(
+                "spawn { ... } outside a scope in the codegen subset "
+                "(Scope/spawn subset: spawn is only supported as a "
+                "direct `let h[: Handle<T>] = spawn { ... };` inside "
+                "a scope block)")
+        if not ctx.spawn_direct:
+            raise CodegenError(
+                "spawn { ... } in the codegen subset must be a direct "
+                "statement of a scope body (`let h[: Handle<T>] = "
+                "spawn { ... };`)")
+        ann_t = (self._resolve_type(
+            stmt.ty, f"let {stmt.name!r} annotation")
+            if stmt.ty is not None else None)
+        t = self._analyze_expr(stmt.value, ctx.vartypes, ctx.name,
+                               ctx.ret_t, expected=ann_t)
+        final_t = ann_t if ann_t is not None else t
+        if final_t[0] != "handle":
+            raise CodegenError(
+                f"let {stmt.name!r}: spawn initializer must have a "
+                f"Handle<T> type in the codegen subset, got "
+                f"{_type_str(final_t)}")
+        size = self._type_size(final_t)
+        mag = self._alloc_region(size)
+        self._zero_region(mag, size)  # state = pending (0)
+        pat = getattr(stmt, "pattern", None)
+        record = {
+            "name": None if isinstance(pat, _A.WildcardPat) else stmt.name,
+            "mag": mag,
+            "result_mag": mag - 8,
+            "payload_t": final_t[1],
+            "body": stmt.value.body,
+            # Captures bind the places visible at the spawn statement.
+            "env_slots": dict(ctx.slots),
+            "env_types": dict(ctx.types),
+            "env_vartypes": dict(ctx.vartypes),
+            "env_regs": dict(ctx.regs),
+        }
+        ctx.scopes[-1].append(record)
+        if record["name"] is not None:
+            self._publish(stmt.name, mag, final_t, stmt.ty)
 
     def _gen_stmt(self, stmt) -> None:
         asm = self.asm
         ctx = self._ctx
+        if isinstance(stmt, _A.Let) and isinstance(stmt.value, _A.Spawn):
+            self._gen_spawn_let(stmt)
+            return
         if isinstance(stmt, _A.Let):
             pat = getattr(stmt, "pattern", None)
             ann_t = (self._resolve_type(
@@ -2652,17 +3244,27 @@ class _GeneralCompiler:
             t = self._analyze_expr(stmt.value, ctx.vartypes, ctx.name,
                                    ctx.ret_t, expected=expected_t)
             final_t = ann_t if ann_t is not None else t
+            reg_idx = ctx.reg_plan.get(id(stmt))
             if _is_composite_t(final_t):
                 mag = self._alloc_region(self._type_size(final_t))
                 self._gen_expr(stmt.value, dest_mag=mag, expected=final_t)
+                reg_idx = None  # planner never allocates composites
             else:
+                # Initializer is generated before publishing, so a
+                # same-named outer binding still resolves (and reads
+                # its own slot/register) here -- shadowing is safe.
                 self._gen_expr(stmt.value, expected=final_t)
                 mag = self._alloc_region(8)
-                asm.mov_r64_store(RBP, -mag, RAX)
+                if reg_idx is None:
+                    asm.mov_r64_store(RBP, -mag, RAX)
+                else:
+                    asm.mov_r64_r64(_LOOP_REGS[reg_idx], RAX)
             # Print-rendering name (Bool vs i64) like the scalar path.
             tyname = self._declared_type(stmt.ty) or \
                 self._expr_type(stmt.value)
             self._publish(stmt.name, mag, final_t, stmt.ty)
+            if reg_idx is not None:
+                ctx.regs[stmt.name] = _LOOP_REGS[reg_idx]
             if tyname in ("Bool", "unit"):
                 ctx.types[stmt.name] = tyname
             return
@@ -2676,8 +3278,15 @@ class _GeneralCompiler:
                 if _is_composite_t(pt):
                     self._gen_expr(stmt.value, dest_mag=slot, expected=pt)
                 else:
+                    reg = self._reg_of(place.name)
+                    if reg is not None and self._try_gen_reg_assign(
+                            place.name, reg, stmt.value):
+                        return
                     self._gen_expr(stmt.value, expected=pt)
-                    asm.mov_r64_store(RBP, -slot, RAX)
+                    if reg is not None:
+                        asm.mov_r64_r64(reg, RAX)
+                    else:
+                        asm.mov_r64_store(RBP, -slot, RAX)
                 return
             if isinstance(place, (_A.Field, Index, TensorIndex)):
                 pt = self._analyze_expr(place, ctx.vartypes, ctx.name,
@@ -2765,6 +3374,7 @@ class _GeneralCompiler:
         saved_slots = dict(ctx.slots)
         saved_types = dict(ctx.types)
         saved_vartypes = dict(ctx.vartypes)
+        saved_regs = dict(ctx.regs)
         l_cond = self._new_label()
         l_inc = self._new_label()
         l_end = self._new_label()
@@ -2840,6 +3450,7 @@ class _GeneralCompiler:
         ctx.slots = saved_slots
         ctx.types = saved_types
         ctx.vartypes = saved_vartypes
+        ctx.regs = saved_regs
 
     def _gen_chars_for(self, stmt, l_cond, l_inc, l_end) -> None:
         """Decode UTF-8 one scalar at a time for `for c in chars(s)`."""
@@ -3016,6 +3627,167 @@ class _GeneralCompiler:
         self._gen_try_err_from_mag(tmp)
         asm.label(l_end)
 
+    # -- scope/spawn/join: cooperative inline tasks --
+    def _gen_task_body(self, record) -> None:
+        """Generate a spawn body now (at a join/scope-exit barrier),
+        with the environment captured at its spawn statement. Leaves
+        the value in the handle's result region (scalar bodies in
+        RAX are stored there)."""
+        ctx = self._ctx
+        asm = self.asm
+        payload_t = record["payload_t"]
+        saved_slots = dict(ctx.slots)
+        saved_types = dict(ctx.types)
+        saved_vartypes = dict(ctx.vartypes)
+        saved_regs = dict(ctx.regs)
+        ctx.slots = dict(record["env_slots"])
+        ctx.types = dict(record["env_types"])
+        ctx.vartypes = dict(record["env_vartypes"])
+        ctx.regs = dict(record["env_regs"])
+        prev_task = ctx.in_task
+        prev_direct = ctx.spawn_direct
+        ctx.in_task = True
+        ctx.spawn_direct = False
+        try:
+            if _is_composite_t(payload_t):
+                self._gen_block(record["body"], want_tail=True,
+                                dest_mag=record["result_mag"],
+                                dest_size=self._type_size(payload_t),
+                                expected=payload_t)
+            else:
+                self._gen_block(record["body"], want_tail=True,
+                                expected=payload_t)
+                asm.mov_r64_store(RBP, -record["result_mag"], RAX)
+        finally:
+            ctx.in_task = prev_task
+            ctx.spawn_direct = prev_direct
+            ctx.slots = saved_slots
+            ctx.types = saved_types
+            ctx.vartypes = saved_vartypes
+            ctx.regs = saved_regs
+
+    def _gen_scope_barrier(self, record) -> None:
+        """Scope-exit auto-join for one pending handle: run its body
+        once (spawn order is the caller's loop order). A still-
+        pending Result child delivering Err to a matching fn Result
+        diverges here -- the first undelivered error wins and the
+        remaining pending siblings are cancelled (not run)."""
+        ctx = self._ctx
+        asm = self.asm
+        l_done = self._new_label()
+        asm.mov_r64_load(RAX, RBP, -record["mag"])  # state
+        asm.cmp_r64_imm(RAX, 0)
+        asm.jcc(CC_NE, l_done)  # already delivered by an explicit join
+        asm.mov_r64_imm(RAX, 1)
+        asm.mov_r64_store(RBP, -record["mag"], RAX)  # consumed
+        self._gen_task_body(record)
+        info = self._result_info_for(record["payload_t"])
+        fn_info = self._result_info_for(ctx.ret_t)
+        if info is not None and fn_info is not None \
+                and info[3] == fn_info[3] and ctx.result_mag is not None:
+            l_ok = self._new_label()
+            asm.mov_r64_load(RAX, RBP, -record["result_mag"])  # tag
+            asm.cmp_r64_imm(RAX, 1)
+            asm.jcc(CC_NE, l_ok)
+            self._gen_try_err_from_mag(record["result_mag"])
+            asm.label(l_ok)
+        asm.label(l_done)
+
+    def _gen_scope(self, expr, dest_mag, expected) -> None:
+        """`scope { ... }` generation: direct statements (spawn lets
+        only record tasks), then the tail, then spawn-order auto-join
+        barriers for still-pending handles, then the scope value."""
+        ctx = self._ctx
+        asm = self.asm
+        if ctx.in_task:
+            raise CodegenError(
+                "scope inside a spawn body is outside the cooperative "
+                "inline Scope subset")
+        result_t = self._analyze_expr(expr, ctx.vartypes, ctx.name,
+                                      ctx.ret_t, expected=expected)
+        dest = dest_mag
+        if _is_composite_t(result_t) and dest is None:
+            dest = self._temp_for(expr, result_t)
+        saved_slots = dict(ctx.slots)
+        saved_types = dict(ctx.types)
+        saved_vartypes = dict(ctx.vartypes)
+        saved_regs = dict(ctx.regs)
+        records = []
+        ctx.scopes.append(records)
+        for stmt in expr.body.stmts:
+            ctx.spawn_direct = True
+            try:
+                self._gen_stmt(stmt)
+            finally:
+                ctx.spawn_direct = False
+        tail = expr.body.tail
+        if tail is not None:
+            if _is_composite_t(result_t):
+                self._gen_expr(tail, dest_mag=dest, expected=expected)
+            else:
+                self._gen_expr(tail, expected=expected)
+                asm.push_r64(RAX)  # staged across the auto-join barriers
+        elif _is_composite_t(result_t):
+            self._zero_region(dest, self._type_size(result_t))
+        else:
+            asm.mov_r64_imm(RAX, 0)
+            asm.push_r64(RAX)
+        for record in records:
+            self._gen_scope_barrier(record)
+        ctx.scopes.pop()
+        if _is_composite_t(result_t):
+            asm.lea_r64_mem(RAX, RBP, -dest)
+        else:
+            asm.pop_r64(RAX)
+        ctx.slots = saved_slots
+        ctx.types = saved_types
+        ctx.vartypes = saved_vartypes
+        ctx.regs = saved_regs
+
+    def _gen_join(self, expr, dest_mag=None) -> None:
+        """`h.join()`: barrier that runs the pending task once and
+        consumes the handle; re-executing a consumed handle traps
+        exit 101 (oracle double-join) without re-running the body."""
+        ctx = self._ctx
+        asm = self.asm
+        base = expr.callee.base
+        if not isinstance(base, _A.Var):
+            raise CodegenError(
+                "join() receiver must be a scope-owned handle "
+                "variable in the codegen subset")
+        if len(expr.args) != 0:
+            raise CodegenError(
+                f".join() takes 0 arguments, got {len(expr.args)}")
+        record = None
+        for scope_records in reversed(ctx.scopes):
+            for rec in scope_records:
+                if rec["name"] == base.name:
+                    record = rec
+                    break
+            if record is not None:
+                break
+        if record is None:
+            raise CodegenError(
+                f"join() on {base.name!r}: not a handle owned by an "
+                "enclosing scope in the codegen subset (handles are "
+                "scope-bound and may only be joined inside their "
+                "owning scope)")
+        payload_t = record["payload_t"]
+        asm.mov_r64_load(RAX, RBP, -record["mag"])  # state
+        asm.cmp_r64_imm(RAX, 0)
+        asm.jcc(CC_NE, _TRAP_LABEL)  # consumed: double-join trap (101)
+        asm.mov_r64_imm(RAX, 1)
+        asm.mov_r64_store(RBP, -record["mag"], RAX)  # consume before running
+        self._gen_task_body(record)
+        if _is_composite_t(payload_t):
+            dest = dest_mag if dest_mag is not None \
+                else self._temp_for(expr, payload_t)
+            self._copy_mag_to_mag(dest, record["result_mag"],
+                                  self._type_size(payload_t))
+            asm.lea_r64_mem(RAX, RBP, -dest)
+        else:
+            asm.mov_r64_load(RAX, RBP, -record["result_mag"])
+
     # -- expressions (scalar result in RAX; composite result is
     #    written to `dest_mag` and its address left in RAX) --
     def _gen_expr(self, expr, dest_mag=None, expected=None) -> None:
@@ -3048,7 +3820,11 @@ class _GeneralCompiler:
             asm.mov_r64_imm(RAX, 0)
             return
         if isinstance(expr, _A.Var):
-            asm.mov_r64_load(RAX, RBP, -self._slot_of(expr.name))
+            reg = self._reg_of(expr.name)
+            if reg is not None:
+                asm.mov_r64_r64(RAX, reg)
+            else:
+                asm.mov_r64_load(RAX, RBP, -self._slot_of(expr.name))
             return
         if isinstance(expr, (_A.Field, Index, TensorIndex)):
             self._gen_place_addr(expr)
@@ -3098,6 +3874,9 @@ class _GeneralCompiler:
         if isinstance(expr, _A.MatchExpr):
             self._gen_match(expr, dest_mag=None, expected=expected)
             return
+        if isinstance(expr, _A.Scope):
+            self._gen_scope(expr, None, expected)
+            return
         if isinstance(expr, _A.Try):
             self._gen_try(expr, None, t)
             return
@@ -3126,6 +3905,13 @@ class _GeneralCompiler:
         ctx = self._ctx
         size = self._type_size(t)
         if isinstance(expr, _A.Var):
+            if self._reg_of(expr.name) is not None:
+                # Unreachable for planner-accepted functions (it
+                # rejects composites/address-of); never silently
+                # copy the stale slot of a register-resident var.
+                raise CodegenError(
+                    f"internal: register-resident variable "
+                    f"{expr.name!r} reached composite lowering")
             self._copy_mag_to_mag(dest, self._slot_of(expr.name), size)
             return
         if isinstance(expr, (_A.Field, TensorIndex)):
@@ -3161,6 +3947,15 @@ class _GeneralCompiler:
         if isinstance(expr, _A.Try):
             self._gen_try(expr, dest, t)
             return
+        if isinstance(expr, _A.Scope):
+            self._gen_scope(expr, dest, expected)
+            return
+        if isinstance(expr, _A.Spawn):
+            raise CodegenError(
+                "spawn { ... } in the codegen subset is only "
+                "supported as a direct `let h[: Handle<T>] = "
+                "spawn { ... };` statement of a scope body "
+                "(cooperative inline Scope subset)")
         if isinstance(expr, _A.CtorExpr) or (
                 isinstance(expr, _A.Call)
                 and isinstance(expr.callee, _A.Var)
@@ -3249,6 +4044,12 @@ class _GeneralCompiler:
         asm = self.asm
         ctx = self._ctx
         if isinstance(expr, _A.Var):
+            if self._reg_of(expr.name) is not None:
+                # See _gen_composite_into: planner-accepted code
+                # never takes the address of a register-resident var.
+                raise CodegenError(
+                    f"internal: register-resident variable "
+                    f"{expr.name!r} reached place-address lowering")
             asm.lea_r64_mem(RAX, RBP, -self._slot_of(expr.name))
             return
         if isinstance(expr, _A.Field):
@@ -3593,12 +4394,20 @@ class _GeneralCompiler:
             asm.mov_r64_imm(reg, 0)
             return True
         if isinstance(expr, _A.Var):
-            asm.mov_r64_load(reg, RBP, -self._slot_of(expr.name))
+            src = self._reg_of(expr.name)
+            if src is not None:
+                asm.mov_r64_r64(reg, src)
+            else:
+                asm.mov_r64_load(reg, RBP, -self._slot_of(expr.name))
             return True
         if isinstance(expr, _A.Unary) and expr.op == "-":
             operand = expr.operand
             if isinstance(operand, _A.Var):
-                asm.mov_r64_load(reg, RBP, -self._slot_of(operand.name))
+                src = self._reg_of(operand.name)
+                if src is not None:
+                    asm.mov_r64_r64(reg, src)
+                else:
+                    asm.mov_r64_load(reg, RBP, -self._slot_of(operand.name))
                 asm.neg_r64(reg)
                 self._gen_overflow_trap()  # -INT64_MIN overflows
                 return True
@@ -3784,6 +4593,9 @@ class _GeneralCompiler:
         asm = self.asm
         receiver = expr.callee.base
         name = expr.callee.name
+        if name == "join":
+            self._gen_join(expr)
+            return
         receiver_t = self._analyze_expr(receiver, self._ctx.vartypes,
                                         self._ctx.name, self._ctx.ret_t)
         self._gen_place_addr(receiver)
@@ -3866,6 +4678,9 @@ class _GeneralCompiler:
         asm = self.asm
         callee = expr.callee
         if isinstance(callee, _A.Field):
+            if callee.name == "join":
+                self._gen_join(expr, dest_mag=dest_mag)
+                return
             self._gen_method_call(expr)
             return
         if not isinstance(callee, _A.Var):
@@ -4028,7 +4843,8 @@ def compile_source(source: str, *, opt_level: int = 0) -> bytes:
     """Compile Nova source (subset above) to direct ELF64 bytes.
 
     `opt_level` 0 (default) is the historical naive codegen; 1 adds
-    constant folding + binary-op peepholes (see module docstring)."""
+    constant folding + binary-op peepholes; 2 adds conservative
+    loop-local register allocation (see module docstring)."""
     return lower_source(source, opt_level=opt_level).to_bytes()
 
 

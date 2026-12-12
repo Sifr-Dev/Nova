@@ -10,11 +10,26 @@
 // (multi-file recipes: README build section and the
 // tests/*_main.nova headers). `shr8_floor` stays module-private.
 //
-// Capacity is FIXED by the array literal in buf_new(): s0seed has no
-// runtime-sized array allocation (array literals have a literal
-// element count, and there is no array->storage intrinsic usable as
-// an Array value), so growable allocation is a Stage 1b blocker.
-// buf_cap() reports the real capacity from len(data).
+// Capacity: buf_new()/buf_big() are PACKED arenas (below), so the
+// old fixed array literals (282/1024 i64 slots = 2264/8200 bump
+// bytes per buffer, byte-per-slot) are gone. buf_cap() reports the
+// real logical capacity.
+//
+// Packed mode (buf_packed, front-end widening 2026-12-12): a packed
+// Buffer stores 7 logical bytes per Array[i64] slot (7*8=56 bits;
+// the top byte stays zero so a slot is always a non-negative i64
+// below 2^56 -- seed u64<->i64 conversions TRAP on values across
+// the sign boundary, verified, so 8-per-slot packing is unusable).
+// buf_push/buf_get/buf_set branch on `packed` and otherwise behave
+// exactly as before (same err codes 1/2/3). A packed arena is
+// allocated at runtime with bump_alloc(8 + 8*slots) and the Array
+// header filled in via the same seed-unsoundness stopgap as
+// main.nova's drv_str_view (isolated here as the one place that
+// fabricates an Array from a raw bump pointer; a frozen F0 checker
+// must reject it there too); fresh bump memory is zero, so slots
+// start zeroed. Logical capacity is slots*7 (rounded up).
+// buf_new() = 4096 logical bytes, buf_big() = 16384 (bump cost is
+// ~logical*8/7, vs 8x for the old byte-per-slot literals).
 //
 // Values are bytes 0..255 stored in i64 slots. Every mutator takes a
 // Buffer and returns the updated Buffer; callers must rebind
@@ -27,60 +42,55 @@
 //   3 = set/get-patch index out of range
 // buf_get returns -1 outside [0, len) instead of trapping.
 
-pub struct Buffer { data: Array[i64], len: i64, err: i64 }
+pub struct Buffer { data: Array[i64], len: i64, err: i64, packed: Bool }
 
-pub fn buf_new() -> Buffer {
-    return Buffer { data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,], len: 0, err: 0, };
+struct PkdHdr { n: i64 }
+
+fn pkd_mult(lane: i64) -> i64 {
+    let mut m: i64 = 1;
+    let mut i: i64 = 0;
+    while i < lane {
+        m = m * 256;
+        i = i + 1;
+    }
+    return m;
 }
 
-// 1024-slot variant for code/ELF buffers (Stage 5 codegen drivers:
-// a wrapped ELF exceeds buf_new()'s 282 slots). Same fixed-literal
-// capacity mechanism as buf_new(); overflow is err 2 as usual.
+fn pkd_byte(slot: i64, lane: i64) -> i64 {
+    return (slot / pkd_mult(lane)) % 256;
+}
+
+fn pkd_put(slot: i64, lane: i64, x: i64) -> i64 {
+    let mut m: i64 = pkd_mult(lane);
+    let mut old: i64 = (slot / m) % 256;
+    return slot - old * m + x * m;
+}
+
+// Growable packed arena with `cap` logical bytes of capacity
+// (rounded up to a multiple of 7 slots; see header). Overflow
+// surfaces as the usual Buffer err 2 on push past capacity.
+pub fn buf_packed(cap: i64) -> Buffer {
+    let mut slots: i64 = (cap + 6) / 7;
+    if slots < 1 {
+        slots = 1;
+    }
+    let p: i64 = bump_alloc(8 + slots * 8);
+    let flag: Bool = p < 0;
+    let mut a: Array[i64] = if flag { [0, 0] } else { p };
+    let mut h: PkdHdr = if flag { PkdHdr { n: 0 } } else { a };
+    h.n = slots;
+    return Buffer { data: a, len: 0, err: 0, packed: true };
+}
+
+pub fn buf_new() -> Buffer {
+    return buf_packed(4096);
+}
+
+// Larger variant for code/ELF buffers (Stage 5 codegen drivers:
+// a wrapped ELF exceeds buf_new()'s capacity). Same packed
+// mechanism as buf_new(); overflow is err 2 as usual.
 pub fn buf_big() -> Buffer {
-    return Buffer { data: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
-            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,], len: 0, err: 0, };
+    return buf_packed(16384);
 }
 
 pub fn buf_len(b: Buffer) -> i64 {
@@ -88,6 +98,9 @@ pub fn buf_len(b: Buffer) -> i64 {
 }
 
 pub fn buf_cap(b: Buffer) -> i64 {
+    if b.packed {
+        return len(b.data) * 7;
+    }
     return len(b.data);
 }
 
@@ -97,6 +110,9 @@ pub fn buf_get(b: Buffer, i: i64) -> i64 {
     }
     if i >= b.len {
         return 0 - 1;
+    }
+    if b.packed {
+        return pkd_byte(b.data[i / 7], i % 7);
     }
     return b.data[i];
 }
@@ -108,6 +124,17 @@ pub fn buf_push(b: Buffer, x: i64) -> Buffer {
     }
     if x < 0 || x > 255 {
         out.err = 1;
+        return out;
+    }
+    if out.packed {
+        if out.len >= len(out.data) * 7 {
+            out.err = 2;
+            return out;
+        }
+        let slot: i64 = out.len / 7;
+        let lane: i64 = out.len % 7;
+        out.data[slot] = pkd_put(out.data[slot], lane, x);
+        out.len = out.len + 1;
         return out;
     }
     if out.len >= len(out.data) {
@@ -130,6 +157,10 @@ pub fn buf_set(b: Buffer, i: i64, x: i64) -> Buffer {
     }
     if i < 0 || i >= out.len {
         out.err = 3;
+        return out;
+    }
+    if out.packed {
+        out.data[i / 7] = pkd_put(out.data[i / 7], i % 7, x);
         return out;
     }
     out.data[i] = x;

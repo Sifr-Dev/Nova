@@ -127,6 +127,22 @@ class Select:
 @dataclass
 class Defer:
     body: object = None  # expr | Block
+@dataclass
+class Cast:
+    # Checked dynamic cast / numeric conversion (spec/dynamic.md DY-CAST):
+    # op 'is' | 'as' | 'as?' | 'as!'; target is a capture-form type
+    # descriptor (same shapes _capture_type_arg returns, plus
+    # ('dyn', trait_capture) and ('&'|'&mut', inner)).
+    expr: object = None
+    op: str = "as"
+    target: object = None
+@dataclass
+class Closure:
+    # Pipe closure `|x, y| body` (spec/parallel.md trailing-closure form;
+    # also the trailing-block body of retry/every). body is an expr or a
+    # BlockStmt. Captures are taken at evaluation time (interpreter).
+    params: list = field(default_factory=list)
+    body: object = None
 
 # --- match expressions + patterns (GRAMMAR.md section 5.1) ---
 @dataclass
@@ -232,6 +248,9 @@ class FnDecl:
     # Impl/trait methods: params[0] is then the `self` receiver (its mut
     # flag is param_mutable[0]: true only for `&mut self`).
     has_receiver: bool = False
+    generic_params: list = field(default_factory=list)  # nominal binder names (`<T, N: Nat>` / `[T, N]`)
+    comptime: bool = False  # `comptime fn` (DY-REFL: reflect<T> allowed inside)
+    wcet: list = field(default_factory=list)  # `wcet[...]` attr tokens, parsed & dropped
 @dataclass
 class StructDecl:
     name: str
@@ -252,6 +271,13 @@ class TraitDecl:
     assoc_types: list = field(default_factory=list)  # list[str] (`type Item;`, values n/a)
     consts: list = field(default_factory=list)  # list[str] (`const C: T = e;`, values ignored)
     supertraits: list = field(default_factory=list)  # list[str] head names (parsed & dropped)
+@dataclass
+class TypeAliasDecl:
+    # Top-level `type Name[<params>] = <type>;` (DY-ID alias identity:
+    # `type RectAlias = Rect;` makes type_id<RectAlias>() == type_id<Rect>()).
+    # target is a capture-form type descriptor (see Cast.target).
+    name: str = ""
+    target: object = None
 @dataclass
 class ImplDecl:
     trait_name: object = None  # str for `impl T for S`, None for inherent `impl S`

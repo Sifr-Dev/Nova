@@ -6,12 +6,16 @@ Model B concurrency subset (scope/spawn/join/select/shield/chan) driven
 by the deterministic scheduler in src/runtime/scheduler.py.
 See README.md in this directory for the exact subset and non-goals.
 """
-from .interpreter import (ActorRefValue, ArrayValue, BytesValue, ChanValue,
-                          DurationValue, EnumValue, FakeWorld, HandleValue,
-                          ParseError, RangeValue, RunResult, StructValue,
-                          TensorValue, Trap, TupleValue, VecValue, run_source)
+from .interpreter import (ActorRefValue, ArrayValue, BytesValue, CellValue,
+                          ChanValue, ClosureValue, DurationValue, DynValue,
+                          EnumValue, ErasedValue, FakeWorld, HandleValue,
+                          ParseError, RangeValue, RetryBudgetValue,
+                          RunResult, StructValue, TensorValue, Trap,
+                          TupleValue, TypeIdValue, VecValue, run_source)
 
-__all__ = ["ActorRefValue", "ArrayValue", "BytesValue", "ChanValue",
-           "DurationValue", "EnumValue", "FakeWorld", "HandleValue",
-           "ParseError", "RangeValue", "RunResult", "StructValue", "TensorValue",
-           "Trap", "TupleValue", "VecValue", "run_source"]
+__all__ = ["ActorRefValue", "ArrayValue", "BytesValue", "CellValue",
+           "ChanValue", "ClosureValue", "DurationValue", "DynValue",
+           "EnumValue", "ErasedValue", "FakeWorld", "HandleValue",
+           "ParseError", "RangeValue", "RetryBudgetValue", "RunResult",
+           "StructValue", "TensorValue", "Trap", "TupleValue",
+           "TypeIdValue", "VecValue", "run_source"]

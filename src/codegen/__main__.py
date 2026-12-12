@@ -1,9 +1,10 @@
-"""CLI: python3 -m codegen INPUT.nova [-o OUTPUT] [-O {0,1}]
+"""CLI: python3 -m codegen INPUT.nova [-o OUTPUT] [-O {0,1,2}]
 (PYTHONPATH=<Nova>/src)
 
 INPUT `-` (or omitted) reads stdin; then -o is required. Without -o the
 output defaults to the input name minus its `.nova` suffix. `-O1`
-enables constant folding + binary-op peepholes (default `-O0`).
+enables constant folding + binary-op peepholes; `-O2` adds conservative
+loop-local register allocation (default `-O0`).
 
 Exit codes: 0 compiled (prints `ok: <output>`); 2 parse error,
 undecodable input, unsupported subset construct, or I/O error
@@ -38,11 +39,12 @@ def main(argv=None) -> int:
     ap.add_argument("-o", "--output", metavar="FILE",
                     help="output executable (default: input name with "
                          "the .nova suffix removed)")
-    ap.add_argument("-O", "--opt-level", type=int, choices=[0, 1],
+    ap.add_argument("-O", "--opt-level", type=int, choices=[0, 1, 2],
                     default=0, metavar="LEVEL",
                     help="optimisation level: 0 = naive codegen "
                          "(default), 1 = constant folding + binary-op "
-                         "peepholes (see compiler.py docstring)")
+                         "peepholes, 2 = -O1 + conservative loop-local "
+                         "register allocation (see compiler.py docstring)")
     args = ap.parse_args(argv)
 
     try:

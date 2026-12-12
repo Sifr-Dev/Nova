@@ -5352,14 +5352,17 @@ impl<'a> Compiler<'a> {
                         args.len()
                     )));
                 }
-                for a in args {
-                    let t = self.infer(ctx, a)?;
-                    if t != TyKind::Str {
-                        return Err(codegen_error(format!(
-                            "write_file arguments must be str, got `{}`",
-                            vty_name(&t)
-                        )));
-                    }
+                if self.infer(ctx, &args[0])? != TyKind::Str {
+                    return Err(codegen_error("write_file path must be str"));
+                }
+                let data_ty = self.infer(ctx, &args[1])?;
+                if data_ty != TyKind::Str
+                    && !matches!(data_ty, TyKind::Array(ref elem) if **elem == TyKind::I64)
+                {
+                    return Err(codegen_error(format!(
+                        "write_file data must be str or Array[i64] byte slots, got `{}`",
+                        vty_name(&data_ty)
+                    )));
                 }
                 return self.gen_write_file(ctx, &args[0], &args[1]);
             }
