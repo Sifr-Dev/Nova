@@ -192,9 +192,21 @@ pub enum Stmt {
         cond: Expr,
         body: Block,
     },
+    For {
+        name: String,
+        iterable: Expr,
+        body: Block,
+    },
+    Defer(DeferBody),
     Break,
     Continue,
     ExprStmt(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeferBody {
+    Expr(Expr),
+    Block(Block),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +251,12 @@ pub enum Expr {
     Fail(Box<Expr>),
     /// `e?` (Result try operator)
     Try(Box<Expr>),
+    /// Explicit-bounds range, parsed only as a `for` iterable.
+    Range {
+        lo: Box<Expr>,
+        hi: Box<Expr>,
+        inclusive: bool,
+    },
     /// `.Ctor`, `.Ctor(args)`, `.Ctor { fields }`
     Ctor { name: String, args: CtorArgs },
     Match {
@@ -306,8 +324,8 @@ pub struct Program {
 /// one as a value is rejected with a feature-naming error instead of
 /// being silently treated as a variable.
 const OUTSIDE_SUBSET_IDENTS: &[&str] = &[
-    "for", "in", "impl", "trait", "type", "use", "pub", "const",
-    "scope", "spawn", "select", "shield", "chan", "defer", "async", "await", "loop", "unsafe",
+    "impl", "trait", "type", "use", "pub", "const",
+    "scope", "spawn", "select", "shield", "chan", "async", "await", "loop", "unsafe",
     "extern", "dyn", "as", "where", "ref", "move",
 ];
 
@@ -644,6 +662,8 @@ impl Parser {
                 Kind::Let => stmts.push(self.parse_let()?),
                 Kind::Return => stmts.push(self.parse_return()?),
                 Kind::While => stmts.push(self.parse_while()?),
+                Kind::For => stmts.push(self.parse_for()?),
+                Kind::Defer => stmts.push(self.parse_defer()?),
                 Kind::Break => {
                     self.pos += 1;
                     self.expect(&Kind::Semi, "`;` after `break` (SV201)")?;
@@ -752,6 +772,46 @@ impl Parser {
         let cond = self.parse_expr()?;
         let body = self.parse_block()?;
         Ok(Stmt::While { cond, body })
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt> {
+        self.expect(&Kind::For, "`for`")?;
+        let name = self.ident()?;
+        self.expect(&Kind::In, "`in` after for-loop binding")?;
+        let first = self.parse_or()?;
+        let iterable = if self.eat(&Kind::DotDot) || self.eat(&Kind::DotDotEq) {
+            let inclusive = self.toks[self.pos - 1].kind == Kind::DotDotEq;
+            if matches!(self.peek(), Kind::LBrace | Kind::Eof) {
+                return Err(self.err("for ranges in the S0 subset require explicit lower and upper bounds"));
+            }
+            let hi = self.parse_or()?;
+            Expr::Range {
+                lo: Box::new(first),
+                hi: Box::new(hi),
+                inclusive,
+            }
+        } else {
+            if matches!(first, Expr::Block(_) | Expr::StructLit { .. }) {
+                return Err(self.err("for iterable must be an array or an explicit-bounds range in the S0 subset"));
+            }
+            first
+        };
+        let body = self.parse_block()?;
+        Ok(Stmt::For {
+            name,
+            iterable,
+            body,
+        })
+    }
+
+    fn parse_defer(&mut self) -> Result<Stmt> {
+        self.expect(&Kind::Defer, "`defer`")?;
+        if *self.peek() == Kind::LBrace {
+            return Ok(Stmt::Defer(DeferBody::Block(self.parse_block()?)));
+        }
+        let expr = self.parse_expr()?;
+        self.expect(&Kind::Semi, "`;` after defer expression (SV201)")?;
+        Ok(Stmt::Defer(DeferBody::Expr(expr)))
     }
 
     fn parse_expr(&mut self) -> Result<Expr> {

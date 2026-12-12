@@ -1,11 +1,11 @@
 name: nova-conformance
 
-# Gates are defined in spec/CONFORMANCE.md (CR-9). The corpus and
-# disguise gates must pass today; count/signed/gate0 report FAIL until
-# the corpus reaches 50 legal + 50 illegal and a signing key is
-# provisioned as the NOVA_CONFORMANCE_KEY secret — that is the gate
-# telling the truth, not a broken build. Remove continue-on-error
-# from the gate0 step once Gate0 is genuinely met.
+# Gates are defined in spec/CONFORMANCE.md (CR-9). Gate0 is met:
+# corpus 50 legal + 63 illegal, manifest Ed25519-signed, verified with
+# the committed PUBLIC key .github/nova-signing.pub (fingerprint pinned
+# in spec/CONFORMANCE.md; the private key never leaves the maintainer
+# machine). Repo is public, so Actions minutes are free-tier/unmetered
+# for this repo. Local mirror: python3 tools/ci_gates.py (10 gates).
 
 on:
   push:
@@ -22,22 +22,15 @@ jobs:
           python-version: "3.12"
       - name: Runner unit tests
         run: PYTHONPATH=src python3 -m unittest discover -s tests -p "test_conformance_runner.py" -v
-      - name: Corpus manifest verify (chain, hashes, goldens)
-        run: PYTHONPATH=src python3 -m nova_conformance verify
-      - name: Corpus + disguise coverage gates
+      - name: Corpus manifest verify (chain, hashes, goldens, signature)
         run: |
-          PYTHONPATH=src python3 -m nova_conformance gate --gate corpus --gate disguise
-      - name: Gate0 report (informational until corpus/signing complete)
-        continue-on-error: true
-        env:
-          NOVA_CONFORMANCE_KEY: ${{ secrets.NOVA_CONFORMANCE_KEY }}
+          PYTHONPATH=src python3 -m nova_conformance verify --require-signature --pubkey-file .github/nova-signing.pub
+      - name: Corpus + disguise + signed gates
         run: |
-          if [ -n "$NOVA_CONFORMANCE_KEY" ]; then
-            PYTHONPATH=src python3 -m nova_conformance verify --require-signature
-            PYTHONPATH=src python3 -m nova_conformance gate --gate gate0
-          else
-            PYTHONPATH=src python3 -m nova_conformance gate --gate gate0 || true
-          fi
+          PYTHONPATH=src python3 -m nova_conformance gate --gate corpus --gate disguise --gate signed --pubkey-file .github/nova-signing.pub
+      - name: Gate0 (strict)
+        run: |
+          PYTHONPATH=src python3 -m nova_conformance gate --gate gate0 --pubkey-file .github/nova-signing.pub
 
   python-full:
     runs-on: ubuntu-latest
@@ -46,7 +39,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # Several Python tests shell out to cargo/rustc (lexer harness,
+      # s0seed differential, codegen-vs-Rust benches are skipped by
+      # default tools). Provide the Rust toolchain here too.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
       - name: Full Python test suite
+        env:
+          NOVA_SIGN_PUBKEY_FILE: ${{ github.workspace }}/.github/nova-signing.pub
         run: PYTHONPATH=src python3 -m unittest discover -s tests
 
   rust-crates:

@@ -17,7 +17,8 @@ the seed (or the oracle) is currently incomplete:
   oracle (``run_source`` + FakeWorld), never hardcoded: Trap ->
   exit 101 with whatever was printed before the trap; success ->
   main()'s return value mapped as the ELF process exit does
-  (``None`` -> 0, ``Bool`` -> 1/0, ``i64`` -> value & 0xFF; the
+  (``None`` -> 0, ``Bool`` -> 1/0, ``i64`` -> value & 0xFF,
+  ``Result::Ok(v)`` -> v's mapping, ``Result::Err(..)`` -> 101; the
   oracle CLI discards the value and always exits 0, but e2e.rs pins
   the return-as-exit-code semantics the ELF implements).
 * ORACLE_GAP cases: oracle *parser* cannot yet express these
@@ -27,24 +28,29 @@ the seed (or the oracle) is currently incomplete:
   learns the construct, the case graduates to a plain differential
   assertion (accepted here).
 * MISSING_FEATURE cases: constructs in GRAMMAR / BOOTSTRAP SS3.1
-  that the narrowed seed does not implement (str values, struct /
-  enum / match, for-in, Result/?/fail, defer, Model B concurrency,
-  >6 SysV-register params, non-i64 integer types, tuple types,
-  indexing, generics, floats, sleep, ...). The invariant asserted
-  today is fail-closed: s0seed exits 2, publishes no output file,
-  and (where the diagnostic is stable) names the missing feature.
+  at or beyond the narrowed seed boundary (for-in, defer, Model B
+  concurrency, >6 SysV-register params, non-i64 integer types, tuple
+  types, generics, floats, sleep, ...), plus newly landed features
+  retained as differential probes. For an unimplemented feature the
+  invariant asserted today is fail-closed: s0seed exits 2, publishes
+  no output file, and (where the diagnostic is stable) names the
+  missing feature.
   If/when a feature lands, the same case must instead produce an
   ELF whose stdout/exit match the oracle (or the pinned intent
   where the oracle cannot parse the construct yet). Any third
   outcome -- silent miscompile, partial output, wrong run -- FAILs.
 * KNOWN_DIVERGENCE cases: the seed's documented minimal type
   checking (README: conditions tested for non-zero, no effect
-  enforcement) accepts programs the oracle traps on (exit 101).
+  enforcement) accepts programs the oracle traps on (exit 101), and
+  its literal-brace string handling differs from oracle interpolation.
   Each case pins the current divergent ELF outcome exactly; an
-  oracle-correct outcome is also accepted (checker landed), any
-  other outcome FAILs. Cases to move to CORE when the checker bars
+  oracle-correct outcome is also accepted (checker/semantics landed),
+  any other outcome FAILs. Cases to move to CORE when the seed bars
   them statically / traps them identically: non-Bool conditions,
-  ``1 && 0``, ``1 == true``, ``true + 1``, assigning a parameter.
+  ``1 && 0``, ``1 == true``, assigning a parameter, and interpolated
+  string braces. (``true + 1`` has graduated: the seed now rejects
+  Bool arithmetic statically with exit 2 and no output; it is pinned
+  as a fail-closed-or-oracle-match probe in MISSING_FEATURE_CASES.)
 
 The s0seed binary is built fresh (``cargo build`` in src/s0seed/,
 std-only, no network) unless S0SEED_BIN names a prebuilt binary or
@@ -69,7 +75,8 @@ S0_EXAMPLES = S0SEED_DIR / "examples"
 ORACLE_EXAMPLES = SRC_DIR / "oracle" / "examples"
 sys.path.insert(0, str(SRC_DIR))
 
-from oracle import FakeWorld, ParseError, Trap, run_source  # noqa: E402
+from oracle import (EnumValue, FakeWorld, ParseError, Trap,  # noqa: E402
+                    run_source)
 
 RUN_OK = sys.platform.startswith("linux") \
     and platform.machine() in ("x86_64", "AMD64")
@@ -127,6 +134,12 @@ def oracle_expected(source: str):
     except Trap:
         return world.output.encode("utf-8"), Trap.exit_code
     value = result.value
+    if (isinstance(value, EnumValue) and value.enum_name == "Result"
+            and value.fields is None and len(value.args) == 1):
+        if value.variant == "Err":
+            return world.output.encode("utf-8"), 101
+        if value.variant == "Ok":
+            value = value.args[0]
     if value is None:
         code = 0
     elif type(value) is bool:            # before int: bool subclasses int
@@ -169,7 +182,9 @@ CORE_CASES = [
                        "print(0b101010); print(1_000); }"),
     ("string_escapes_and_unicode",
      r'fn main() { print("a\tb\nc"); print("q\"z"); print("héllo"); }'),
-    ("string_brace_literal", 'fn main() { print(""); print("{not} interp"); }'),
+    ("result_question",
+     "fn f() -> Result<i64, str> { return Ok(1); } "
+     "fn main() -> Result<Unit, str> { let x = f()?; print(x); Ok(()) }"),
     ("nested_and_forward_calls",
      "fn f(a: i64) -> i64 { return a * 2; } "
      "fn main() { print(f(f(f(3)))); print(g()); } "
@@ -197,6 +212,9 @@ CORE_CASES = [
     ("return_256_wraps_low8", "fn main() -> i64 { return 256; }"),
     ("empty_and_unit_main", "fn main() { }"),
     ("let_type_inference", "fn main() { let x = 41; print(x + 1); }"),
+    # Graduated from ORACLE_GAP_CASES: the oracle parser now accepts
+    # bare blocks (verified: oracle (b"5\\n", 0) == ELF).
+    ("bare_block", "fn main() { let mut x: i64 = 1; { x = 5; } print(x); }"),
 ]
 
 TRAP_CASES = [  # oracle Trap (101) == ELF trap exit 101, prior prints kept
@@ -224,8 +242,6 @@ ORACLE_GAP_CASES = [
     ("if_expression", "fn add(a: i64, b: i64) -> i64 { return a + b; } "
      "fn main() { let x: i64 = if add(1, 2) == 3 { 10 } else { 20 }; "
      "print(add(x, add(1, 2))); }", b"13\n", 0),
-    ("bare_block", "fn main() { let mut x: i64 = 1; { x = 5; } print(x); }",
-     b"5\n", 0),
     ("compound_assign_all", "fn main() { let mut x: i64 = 10; x -= 3; "
      "x *= 2; x /= 7; x %= 4; print(x); }", b"2\n", 0),
 ]
@@ -241,8 +257,16 @@ MISSING_FEATURE_CASES = [
     ("str_concat", 'fn main() { print("a" + "b"); }',
      "string concatenation", ["string literal is only supported"], None),
     ("str_compare", 'fn main() { print("a" < "b"); }',
-     "string comparison",
+     "string ordering comparisons (str ==/!= have landed)",
      ["string literal is only supported", "string ordering"], None),
+    # Graduated from KNOWN_DIVERGENCE_CASES: Bool arithmetic is now
+    # rejected statically (exit 2, no output, "arithmetic requires
+    # i64 operands") instead of running as b"2\n". If the seed ever
+    # traps it at runtime instead, the landed branch requires the
+    # oracle outcome (b"", 101).
+    ("bool_arithmetic", "fn main() { print(true + 1); }",
+     "Bool arithmetic operands (statically rejected)",
+     ["arithmetic requires i64 operands"], None),
     ("print_unit_value", "fn f() { } fn main() { print(f()); }",
      "print of unit", ["unit type"], None),
     ("defer", "fn main() { defer print(1); print(2); }",
@@ -272,9 +296,6 @@ MISSING_FEATURE_CASES = [
      "type alias", ["only `fn` declarations"], b"1\n"),
     ("pub_fn", "pub fn main() { print(1); }",
      "pub visibility", ["outside the S0 subset"], None),
-    ("result_question", "fn f() -> i64 { return 1; } "
-     "fn main() { let x = f()?; print(x); }",
-     "Result/Ok/Err + ?", ["outside the S0 subset"], b"1\n"),
     ("i32_type", "fn main() { let x: i32 = 1; print(x); }",
      "non-i64 integer types (i8..i128/u8..u128)", ["`i32`"], None),
     ("tuple_type", "fn main() { let x: (i64, i64) = (1, 2); print(1); }",
@@ -291,15 +312,17 @@ MISSING_FEATURE_CASES = [
      ">6 parameters (stack args)", ["at most 6"], None),
 ]
 
-# Oracle traps (101); s0seed currently runs them (missing checker).
+# Oracle traps (101); s0seed currently diverges (missing checker, or
+# literal string braces per src/s0seed/README.md).
 # (name, source, current_elf_stdout, current_elf_exit)
 KNOWN_DIVERGENCE_CASES = [
+    ("string_brace_literal", 'fn main() { print(""); print("{not} interp"); }',
+     b"\n{not} interp\n", 0),
     ("nonbool_if_cond", "fn main() { if 1 { print(9); } }", b"9\n", 0),
     ("nonbool_while_cond", "fn main() { let mut i: i64 = 3; "
      "while i { i = i - 1; } print(i); }", b"0\n", 0),
     ("int_logic_operands", "fn main() { print(1 && 0); }", b"false\n", 0),
     ("mixed_type_equality", "fn main() { print(1 == true); }", b"true\n", 0),
-    ("bool_arithmetic", "fn main() { print(true + 1); }", b"2\n", 0),
     ("param_assignment", "fn f(a: i64) -> i64 { a = a + 1; return a; } "
      "fn main() { print(f(1)); }", b"2\n", 0),
 ]
@@ -370,11 +393,17 @@ class TestS0Differential(unittest.TestCase):
     # (s0seed landed ahead of the oracle): pinned (stdout, exit) from
     # src/s0seed/tests/e2e.rs, used only while the oracle raises
     # ParseError; once the oracle parses them the plain differential
-    # assertion takes over.
+    # assertion takes over. The enum_match/option_match/result pins
+    # (mirrors of examples/first10 02/09/01) are fallback-only: the
+    # oracle currently parses all three and the differential branch
+    # is primary (verified oracle == ELF: 12/75, 42/-1, 42).
     EXAMPLE_PINS = {
         "arrays.nova": (b"3\n60\n139\n2\n99\n", 0),
         "strings.nova": (b"hi\nhiab\n2\ntrue\n105\nh\n", 0),
         "structs.nova": (b"3\n7\n8\n34\n", 0),
+        "enum_match.nova": (b"12\n75\n", 0),
+        "option_match.nova": (b"42\n-1\n", 0),
+        "result.nova": (b"42\n", 0),
     }
 
     def test_examples_present_and_match_oracle(self):
@@ -383,6 +412,9 @@ class TestS0Differential(unittest.TestCase):
         names = {p.name for p in examples}
         self.assertIn("hello.nova", names)
         self.assertIn("fib.nova", names)
+        self.assertIn("enum_match.nova", names)
+        self.assertIn("option_match.nova", names)
+        self.assertIn("result.nova", names)
         for path in examples:
             label = f"s0seed-example:{path.name}"
             source = path.read_text(encoding="utf-8")

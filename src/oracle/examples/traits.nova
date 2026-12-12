@@ -3,7 +3,7 @@
 trait Display {
     fn to_display(self) -> Str !{};
 }
-struct Rect { w: i64, h: i64, }
+struct Rect { w: i64, h: i64 }
 impl Display for Rect {
     fn to_display(self) -> Str { return "rect"; }
 }

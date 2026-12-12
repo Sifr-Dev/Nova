@@ -301,6 +301,8 @@ class TestTrailingCommas(unittest.TestCase):
              "fn f() -> i64 {\n    let xs = [1, 2];\n    return xs;\n}\n"),
             ("struct Rect { w: i64, }\n",
              "struct Rect { w: i64 }\n"),
+            ("struct Rect { w: i64, h: i64, }\n",
+             "struct Rect { w: i64, h: i64 }\n"),
             ("fn f() -> i64 {\n    let p = Point { x: 1, y: 2, };\n"
              "    return p.x;\n}\n",
              "fn f() -> i64 {\n    let p = Point { x: 1, y: 2 };\n"
@@ -317,6 +319,45 @@ class TestTrailingCommas(unittest.TestCase):
         for src, expected in cases:
             with self.subTest(src=src):
                 self.assert_e108_then_fixed(src, expected)
+
+    def test_single_line_lists_without_trailing_comma_are_identities(self):
+        # Regression pin (traits.nova identity failure): a single-line
+        # list with NO trailing comma must be a fixed point -- the
+        # formatter must never ADD one (trailing commas are
+        # multiline-only, GRAMMAR §1).  Covers every brace/paren/
+        # bracket/angle list kind, incl. a struct decl following a
+        # trait decl (the shape that first surfaced the report; the
+        # fixture itself carried the stray single-line comma that
+        # E108 correctly removes).  Match/select arms are the sole
+        # exception (arm ',' is a terminator, always present).
+        cases = [
+            "struct Rect { w: i64, h: i64 }\n",
+            "pub struct Rect { w: i64, h: i64 }\n",
+            "trait Display {\n    fn to_display(self) -> Str !{};\n}\n"
+            "struct Rect { w: i64, h: i64 }\n",
+            "enum E { .A, .B(i64, i64) }\n",
+            "struct S { x: Result<i64, str>, y: Vec<i64> }\n",
+            "fn f() -> i64 !{alloc, panic} {\n    return 0;\n}\n",
+            "fn f() -> i64 {\n    let p = Point { x: 1, y: 2 };\n"
+            "    return p.x;\n}\n",
+            "fn f() -> Point {\n    Point { x: 1, y: 2 }\n}\n",
+            "fn f() -> i64 {\n    return g(Point { x: 1, y: 2 });\n}\n",
+            "fn f() -> i64 {\n    let xs = [Point { x: 1, y: 2 },"
+            " Point { x: 3, y: 4 }];\n    return 0;\n}\n",
+            "fn f(a: i64, b: i64) -> i64 {\n    return a;\n}\n",
+            "fn f() -> i64 {\n    let x = g(1, 2);\n    return x;\n}\n",
+            "fn f() -> i64 {\n    let x: Result<i64, str> = Ok(1);\n"
+            "    return 0;\n}\n",
+            "fn f() -> i64 {\n    let x: Result<Vec<i64>, str> = Ok(1);\n"
+            "    return 0;\n}\n",
+            "fn f() -> i64 {\n    let xs = [1, 2];\n    return 0;\n}\n",
+            "fn f() -> i64 {\n    let g = { |a: i64, b: i64| a + b };\n"
+            "    return 0;\n}\n",
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                self.assertNotIn("E108", codes(check_text(src)))
+                self.assert_formats(src, src)
 
     def test_multiline_missing_trailing_comma_added(self):
         cases = [

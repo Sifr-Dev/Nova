@@ -86,9 +86,20 @@ class TestCheck(NovaCliCase):
             self.assertIn("ok:", r.stdout)
 
     def test_check_stock_hello_missing_effect_exit1(self):
+        # Stock hello declares no !{...} set: per SPEC the checker infers
+        # effects for unannotated fns without enforcing (has_effect_set=False),
+        # so this now exits 0. The MISSING_EFFECT case is pinned by the
+        # explicitly-pure `!{}` source in test_check_missing_effect_exit1.
         r = nova("check", str(HELLO))
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("MISSING_EFFECT", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("ok", r.stdout)
+
+    def test_check_missing_effect_exit1(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = self.write(td, "pure_io.nova", 'fn main() !{} {\n    print("hi");\n}\n')
+            r = nova("check", str(p))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("MISSING_EFFECT", r.stderr)
 
     def test_check_parse_error_exit2(self):
         with tempfile.TemporaryDirectory() as td:

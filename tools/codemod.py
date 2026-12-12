@@ -318,7 +318,7 @@ def _mask_impl(text: str) -> tuple[str, list[tuple[int, int, str]]]:
             i += 1
             continue
         i += 1
-    return "".join(out)
+    return "".join(out), unterminated
 
 
 # ---------------------------------------------------------------------------

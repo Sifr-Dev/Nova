@@ -61,30 +61,28 @@ General subset::
     and ``name @ pat`` bindings; tuple/mode patterns and ``fail``
     arms are rejected, and non-exhaustive matches are rejected at
     compile time;
-  * arrays + ``for``: list literals ``[e, ...]`` of i64/Bool
-    (elements are inferred; the type is ``Array[i64, N]``),
-    indexing ``xs[i]`` (bounds-checked, traps exit 101) and index
-    assignment, ``for x in xs { ... }`` / ``for x in [..] { ... }``
-    and ranges ``for i in lo..hi`` / ``lo..=hi`` with
-    ``break``/``continue``. Arrays as ``fn`` parameters/returns use
-    the same value ABI as structs (below). Slices are rejected;
-  * ``Result<T, E>`` (``T``/``E`` = i64/Bool/Unit/struct/enum or the
-    opaque ``str`` slot below): treated as a builtin tag+payload enum
-    (``Ok`` = tag 0, ``Err`` = tag 1, payload at offset 8), built by
-    ``Ok(e)``/``Err(e)`` (or ``.Ok(e)``/``.Err(e)``) against an
-    expected ``Result<...>`` type (annotation, parameter, or return
-    position). ``e?`` in a ``Result<_, E>``-returning fn unwraps
-    ``Ok`` and diverges with ``Err`` (payload copied to the caller's
-    result, ``E`` must match); ``fail e;`` and ``fail e`` match arms
-    likewise diverge constructing ``Err(e)``. ``fn main() ->
-    Result<T, E> !{...}`` maps ``Ok(_)`` to exit 0 and ``Err(_)`` to
-    exit 1 (payload ignored at the process boundary; prints already
-    executed stand, statements after the diverging ``?``/``fail`` do
-    not run). ``str`` is an opaque 8-byte slot (address of the
-    literal's bytes): string literals are constructible only where a
-    ``str`` slot is expected (e.g. ``Err("msg")``, ``fail "msg";``),
-    and printing a ``str`` variable is rejected. Legacy ``i64``/
-    Unit ``main`` (exit status = return value) is unchanged.
+  * sequences + ``for``: list literals ``[e, ...]`` of i64/Bool,
+    ``Array[i64, N]`` and rectangular ``Tensor[i64, shape]`` values,
+    bounds-checked flat/multi-index reads and writes, and the bounded
+    ``Vec<i64>`` constructor/push used by the bootstrap examples.
+    ``for`` accepts sequences, ranges and ``chars(s)`` (Unicode scalar
+    order, no normalization); ``break``/``continue`` work in all three.
+    Arrays as ``fn`` parameters/returns use the value ABI below. Slices
+    are rejected;
+  * text: ``str`` is a length-prefixed UTF-8 literal value, and owned
+    ``String`` has inline growable storage (256-byte bootstrap cap).
+    ``len`` counts UTF-8 bytes (Tensor/Vec/Array length is elements),
+    interpolation ``"{expr}"`` formats i64/Bool/str/String left-to-right
+    into an owned String, and mutable ``push_str``/``push`` append text
+    or one scalar. Printing any of these values uses Display;
+  * ``Result<T, E>`` is a builtin tag+payload enum (``Ok`` = tag 0,
+    ``Err`` = tag 1, payload at offset 8), built by ``Ok(e)``/``Err(e)``
+    against an expected Result type. ``e?`` unwraps Ok and propagates a
+    matching Err; ``fail e;``/fail arms construct Err directly.
+    ``reshape_checked[Target](seq)`` synthesizes ``Result<Target, str>``
+    and returns Err on a length mismatch. A Result-returning ``main``
+    maps Ok to exit 0 and Err to exit 1; legacy i64/Unit main is
+    unchanged.
 
 Composite ABI (internal convention, consistent caller/callee): a
 struct/enum/array parameter is passed as a pointer (in its SysV
@@ -166,10 +164,16 @@ try:  # package import (normal: `codegen.compiler`)
 except ImportError:  # direct-module load fallback
     from folding import INT64_MIN, fold_expr, literal_value, wrap_i64  # noqa: F401,E402
 
-try:  # codegen-local array/for frontend additions (see frontend.py)
-    from .frontend import ArrayLit, ArrayType, For, Index, RangeExpr
+try:  # codegen-local array/for/text frontend additions (see frontend.py)
+    from .frontend import (
+        ArrayLit, ArrayType, CharLit, For, Index, InterpStr, RangeExpr,
+        TensorIndex, parse_extended,
+    )
 except ImportError:  # direct-module load fallback
-    from frontend import ArrayLit, ArrayType, For, Index, RangeExpr  # noqa: F401,E402
+    from frontend import (  # noqa: F401,E402
+        ArrayLit, ArrayType, CharLit, For, Index, InterpStr, RangeExpr,
+        TensorIndex, parse_extended,
+    )
 
 __all__ = [
     "CodegenError",
@@ -382,6 +386,20 @@ class MachineProgram:
         return self.to_bytes()
 
 
+def _contains_interpolation(root) -> bool:
+    """Whether checker parsing hid a string hole inside a plain StrLit."""
+    stack = [root]
+    while stack:
+        obj = stack.pop()
+        if isinstance(obj, _A.StrLit) and ("{" in obj.value or "}" in obj.value):
+            return True
+        if isinstance(obj, (list, tuple)):
+            stack.extend(obj)
+        elif hasattr(obj, "__dict__"):
+            stack.extend(vars(obj).values())
+    return False
+
+
 def lower_source(source: str, *, opt_level: int = 0):
     """Parse + lower `source`.
 
@@ -403,14 +421,14 @@ def lower_source(source: str, *, opt_level: int = 0):
         # that also fails. (Checker-parsed array/for forms are
         # canonicalised in _validate_extended_program instead.)
         try:
-            from .frontend import parse_extended
-        except ImportError:  # direct-module load fallback
-            from frontend import parse_extended  # noqa: F401
-        try:
             decls = parse_extended(source)
         except ParseError:
             raise first_error from None
         return MachineProgram(tuple(decls), opt_level=opt_level)
+    if _contains_interpolation(decls):
+        # Reparse with the codegen-local hole-aware lexer. The checker AST is
+        # otherwise unchanged; interpolation becomes InterpStr + hole exprs.
+        decls = parse_extended(source)
     if _is_legacy_program(decls):
         return _lower_legacy_decls(decls)
     return MachineProgram(tuple(decls), opt_level=opt_level)
@@ -782,6 +800,27 @@ _TRAP_LABEL = "__nova_trap101"
 _I64_MIN = -(2**63)
 
 
+def _emit_load_byte(asm, dst: int, base: int, disp: int = 0) -> None:
+    """movzx dst32, byte [base+disp] (available on both assembler backends)."""
+    asm.emit(_fb_rex(r=dst >= 8, b=base >= 8) + b"\x0f\xb6")
+    if disp == 0 and (base & 7) != 5:
+        mod, tail = 0, b""
+    elif -128 <= disp <= 127:
+        mod, tail = 1, struct.pack("<b", disp)
+    else:
+        mod, tail = 2, struct.pack("<i", disp)
+    sib = b"\x24" if (base & 7) == 4 else b""
+    asm.emit(bytes([_fb_modrm(mod, dst, base)]) + sib + tail)
+
+
+def _emit_and_imm8(asm, reg: int, value: int) -> None:
+    """and reg, imm8 (sign-extended by the processor, as required for masks)."""
+    if not 0 <= value <= 255:
+        raise ValueError("and imm8 out of range")
+    asm.emit(_fb_rex(w=True, b=reg >= 8)
+             + bytes([0x83, _fb_modrm(3, 4, reg), value]))
+
+
 def _type_name(ty) -> str:
     if ty is None:
         return "()"
@@ -806,17 +845,22 @@ def _check_i64_type(ty, what: str, *, allow_unit: bool = False) -> None:
 
 
 # --- extended type representation -------------------------------------
-# Types are tuples: ("i64",) scalar (int/Bool share the slot),
-# ("unit",), ("str",) opaque string slot (address of literal bytes),
-# ("struct", name), ("enum", name),
-# ("array", elem_type, length), ("range",) internal (for-iterable only).
-# Result<T, E> is lowered to a synthetic enum named
-# "__nova_Result_<T>_E_<E>" with variants .Ok(T), .Err(E) (Unit
-# payloads use an i64 placeholder slot), reusing the enum layout/ABI.
+# Types are tuples: ("i64",) scalar (int/Bool share the slot), ("unit",),
+# ("str",) a pointer to length-prefixed UTF-8 data, ("char",) a Unicode scalar,
+# ("string",) an owned inline UTF-8 buffer, ("struct", name), ("enum", name),
+# ("array", elem, length), ("tensor", elem, shape), ("vec", elem), and internal
+# range/chars iterable markers. Owned String/Vec storage is deliberately bounded
+# in this bootstrap subset; exceeding it takes the usual exit-101 trap.
 _SCALAR = ("i64",)
 _UNIT = ("unit",)
 _STR = ("str",)
+_CHAR = ("char",)
+_STRING = ("string",)
+_VEC = ("vec", _SCALAR)
 _RANGE = ("range",)
+_CHARS = ("chars",)
+_STRING_CAPACITY = 256
+_VEC_CAPACITY = 64
 _RESULT_PREFIX = "__nova_Result_"
 
 
@@ -890,10 +934,15 @@ def _canonicalize_extended_node(node, _active=None):
         return ArrayLit(
             [_canonicalize_extended_node(e, _active) for e in node.elems],
             node.line, node.col)
-    if isinstance(node, _A.Index) and len(node.indices) == 1:
-        return Index(_canonicalize_extended_node(node.obj, _active),
-                     _canonicalize_extended_node(node.indices[0], _active),
-                     node.line, node.col)
+    if isinstance(node, _A.Index):
+        base = _canonicalize_extended_node(node.obj, _active)
+        if len(node.indices) == 1:
+            return Index(base,
+                         _canonicalize_extended_node(node.indices[0], _active),
+                         node.line, node.col)
+        return TensorIndex(
+            base, [_canonicalize_extended_node(i, _active)
+                   for i in node.indices], node.line, node.col)
     if isinstance(node, _A.For) and isinstance(
             node.pattern, (_A.BindingPat, _A.WildcardPat)):
         var = node.pattern.name \
@@ -958,8 +1007,25 @@ def _collect_result_types(root, out) -> None:
             stack.extend(vars(obj).values())
 
 
+def _collect_reshape_result_types(root, out) -> None:
+    """Register Result<Target, str> for each reshape_checked[Target] call."""
+    stack = [root]
+    while stack:
+        obj = stack.pop()
+        if (isinstance(obj, _A.Call) and isinstance(obj.callee, _A.Var)
+                and obj.callee.name == "reshape_checked"):
+            if len(obj.type_args) == 1:
+                target = obj.type_args[0]
+                out[_result_enum_name(target, _A.PathType("str"))] = (
+                    target, _A.PathType("str"))
+        if isinstance(obj, (list, tuple)):
+            stack.extend(obj)
+        elif hasattr(obj, "__dict__"):
+            stack.extend(vars(obj).values())
+
+
 def _is_composite_t(t) -> bool:
-    return t[0] in ("struct", "enum", "array")
+    return t[0] in ("struct", "enum", "array", "tensor", "vec", "string")
 
 
 def _type_str(t) -> str:
@@ -975,7 +1041,28 @@ def _type_str(t) -> str:
         return t[1]
     if t[0] == "array":
         return f"Array[{_type_str(t[1])}, {t[2]}]"
+    if t[0] == "tensor":
+        return f"Tensor[{_type_str(t[1])}, {t[2]}]"
+    if t[0] == "vec":
+        return f"Vec<{_type_str(t[1])}>"
+    if t == _STRING:
+        return "String"
     return t[0]
+
+
+def _closed_shape(node, what: str) -> tuple:
+    """Closed Tensor shape type argument -> tuple of non-negative ints."""
+    elems = node.elems if isinstance(node, _A.TupleType) else [node]
+    if not elems:
+        raise CodegenError(f"{what}: Tensor shape must not be empty")
+    dims = []
+    for elem in elems:
+        dim = _const_type_arg_value(elem)
+        if dim is None or dim < 0:
+            raise CodegenError(
+                f"{what}: Tensor dimensions must be non-negative integer literals")
+        dims.append(dim)
+    return tuple(dims)
 
 
 def _resolve_type_node(ty, structs, enums, what: str):
@@ -996,8 +1083,28 @@ def _resolve_type_node(ty, structs, enums, what: str):
             return _SCALAR
         if ty.name == "Unit":
             return _UNIT
+        if ty.name == "char":
+            return _CHAR
         if ty.name == "str":
             return _STR
+        if ty.name == "String":
+            if _path_type_arg_nodes(ty):
+                raise CodegenError(f"{what}: String takes no type arguments")
+            return _STRING
+        if ty.name == "Vec":
+            args = _path_type_arg_nodes(ty)
+            if len(args) != 1 or _resolve_type_node(
+                    args[0], structs, enums, what) != _SCALAR:
+                raise CodegenError(
+                    f"{what}: Vec needs one i64 element type in the codegen subset")
+            return _VEC
+        if ty.name == "Tensor":
+            args = _path_type_arg_nodes(ty)
+            if len(args) != 2 or _resolve_type_node(
+                    args[0], structs, enums, what) != _SCALAR:
+                raise CodegenError(
+                    f"{what}: Tensor needs an i64 element type and a closed shape")
+            return ("tensor", _SCALAR, _closed_shape(args[1], what))
         if ty.name == "Result":
             if len(ty.args) != 2:
                 raise CodegenError(
@@ -1044,13 +1151,33 @@ def _resolve_type_node(ty, structs, enums, what: str):
         f"Array[i64, N] in the codegen subset, got {_type_name(ty)!r}")
 
 
+def _static_sequence_length(t):
+    if t[0] == "array":
+        return t[2]
+    if t[0] == "tensor":
+        n = 1
+        for dim in t[2]:
+            n *= dim
+        return n
+    return None
+
+
 def _decl_type_size(t, structs, enums, seen=()) -> int:
     """Byte size (multiple of 8, at least 8) of a type tuple.
     Layout: struct fields in declaration order; enum = 8-byte tag +
     widest payload; array = length * element size."""
     kind = t[0]
-    if kind in ("i64", "unit", "str"):
+    if kind in ("i64", "unit", "str", "char"):
         return 8
+    if kind == "string":
+        return 8 + _STRING_CAPACITY
+    if kind == "vec":
+        return 8 + _decl_type_size(t[1], structs, enums, seen) * _VEC_CAPACITY
+    if kind == "tensor":
+        numel = 1
+        for dim in t[2]:
+            numel *= dim
+        return max(8, _decl_type_size(t[1], structs, enums, seen) * numel)
     if kind == "array":
         return max(8, _decl_type_size(t[1], structs, enums, seen) * t[2])
     if kind == "struct":
@@ -1135,6 +1262,7 @@ def _validate_extended_program(decls):
     result_nodes = {}
     for d in decls:
         _collect_result_types(d, result_nodes)
+        _collect_reshape_result_types(d, result_nodes)
     for ename, (ok_node, err_node) in result_nodes.items():
         if ename in enums:  # user decl cannot collide (__nova_ check)
             continue
@@ -1197,10 +1325,10 @@ def _validate_extended_program(decls):
                 pt = _resolve_type_node(
                     pty, structs, enums,
                     f"payload of variant .{v.name} in enum {ed.name!r}")
-                if pt[0] == "array":
+                if pt[0] in ("array", "tensor") and not _is_result_enum_name(ed.name):
                     raise CodegenError(
-                        f"enum {ed.name!r} variant .{v.name}: array "
-                        "payloads are outside the codegen subset (array)")
+                        f"enum {ed.name!r} variant .{v.name}: array/Tensor "
+                        "payloads are outside the codegen subset")
                 if pt == _UNIT:
                     raise CodegenError(
                         f"enum {ed.name!r} variant .{v.name}: Unit "
@@ -1666,13 +1794,27 @@ class _GeneralCompiler:
             return _SCALAR
         if isinstance(expr, _A.UnitLit):
             return _UNIT
+        if isinstance(expr, CharLit):
+            if len(expr.value) != 1:
+                raise CodegenError("char literal must contain exactly one scalar")
+            return _CHAR
         if isinstance(expr, _A.StrLit):
-            if expected == _STR:
-                return _STR
+            if expected in (None, _STR, _STRING):
+                return expected or _STR
             raise CodegenError(
-                "string literal is only supported as a print(...) "
-                "argument (or a str-typed Result payload / fail "
-                "value, e.g. Err(\"msg\")) in the codegen subset")
+                f"string literal cannot initialize {_type_str(expected)} "
+                "in the codegen subset")
+        if isinstance(expr, InterpStr):
+            for part in expr.parts:
+                if isinstance(part, _A.StrLit):
+                    continue
+                pt = self._analyze_expr(part, env, fn_name, ret_t,
+                                        counter=counter)
+                if pt not in (_SCALAR, _STR, _STRING, _CHAR):
+                    raise CodegenError(
+                        "interpolation holes need Display (i64/Bool/str/String), "
+                        f"got {_type_str(pt)}")
+            return _STRING
         if isinstance(expr, _A.Var):
             t = env.get(expr.name)
             if t is None:
@@ -1696,18 +1838,52 @@ class _GeneralCompiler:
         if isinstance(expr, Index):
             bt = self._analyze_expr(expr.base, env, fn_name, ret_t,
                                     counter=counter)
-            if bt[0] != "array":
+            if bt[0] not in ("array", "tensor", "vec"):
                 raise CodegenError(
-                    f"indexing a non-array value with index (index "
-                    f"needs an Array, got {_type_str(bt)})")
+                    f"indexing a non-sequence value with index (index "
+                    f"needs an Array/Tensor/Vec, got {_type_str(bt)})")
             it = self._analyze_expr(expr.index, env, fn_name, ret_t,
                                     counter=counter)
-            if _is_composite_t(it):
+            if it != _SCALAR:
                 raise CodegenError(
-                    f"array index must be i64 in the codegen subset, "
+                    f"sequence index must be i64 in the codegen subset, "
                     f"got {_type_str(it)}")
             return bt[1]
+        if isinstance(expr, TensorIndex):
+            bt = self._analyze_expr(expr.base, env, fn_name, ret_t,
+                                    counter=counter)
+            if bt[0] != "tensor":
+                raise CodegenError(
+                    f"multi-index needs a Tensor, got {_type_str(bt)}")
+            if len(expr.indices) != len(bt[2]):
+                raise CodegenError(
+                    f"Tensor shape {bt[2]} takes {len(bt[2])} indices, "
+                    f"got {len(expr.indices)}")
+            for index in expr.indices:
+                it = self._analyze_expr(index, env, fn_name, ret_t,
+                                        counter=counter)
+                if it != _SCALAR:
+                    raise CodegenError("Tensor indices must be i64")
+            return bt[1]
         if isinstance(expr, ArrayLit):
+            if expected is not None and expected[0] == "tensor":
+                def check_tensor_literal(node, dims):
+                    if not isinstance(node, ArrayLit) or len(node.elems) != dims[0]:
+                        got = len(node.elems) if isinstance(node, ArrayLit) else "scalar"
+                        raise CodegenError(
+                            f"Tensor literal does not match shape {expected[2]} "
+                            f"(expected {dims[0]} elements, got {got})")
+                    for elem in node.elems:
+                        if len(dims) > 1:
+                            check_tensor_literal(elem, dims[1:])
+                        else:
+                            et = self._analyze_expr(
+                                elem, env, fn_name, ret_t, expected=_SCALAR,
+                                counter=counter)
+                            if et != _SCALAR:
+                                raise CodegenError("Tensor elements must be i64")
+                check_tensor_literal(expr, expected[2])
+                return expected
             if not expr.elems:
                 if expected is not None and expected[0] == "array":
                     return expected
@@ -1717,10 +1893,15 @@ class _GeneralCompiler:
             for e in expr.elems:
                 et = self._analyze_expr(e, env, fn_name, ret_t,
                                         expected=_SCALAR, counter=counter)
-                if _is_composite_t(et):
+                if et != _SCALAR:
                     raise CodegenError(
                         f"array element must be i64 in the codegen "
                         f"subset, got {_type_str(et)}")
+            if expected is not None and expected[0] == "array":
+                if len(expr.elems) != expected[2]:
+                    raise CodegenError(
+                        f"array literal length {len(expr.elems)} != {expected[2]}")
+                return expected
             return ("array", _SCALAR, len(expr.elems))
         if isinstance(expr, _A.StructLit):
             return self._analyze_struct_lit(expr, env, fn_name, ret_t,
@@ -1738,7 +1919,7 @@ class _GeneralCompiler:
                     "or index)")
             ot = self._analyze_expr(expr.operand, env, fn_name, ret_t,
                                     counter=counter)
-            if _is_composite_t(ot):
+            if ot not in (_SCALAR, _UNIT):
                 raise CodegenError(
                     f"unary {expr.op!r} needs an i64 operand in the "
                     f"codegen subset, got {_type_str(ot)}")
@@ -1749,7 +1930,7 @@ class _GeneralCompiler:
             rt = self._analyze_expr(expr.right, env, fn_name, ret_t,
                                     counter=counter)
             for t in (lt, rt):
-                if _is_composite_t(t):
+                if t not in (_SCALAR, _UNIT):
                     raise CodegenError(
                         f"binary operator {expr.op!r} needs i64 "
                         f"operands in the codegen subset, got "
@@ -1763,7 +1944,7 @@ class _GeneralCompiler:
         if isinstance(expr, _A.If):
             ct = self._analyze_expr(expr.cond, env, fn_name, ret_t,
                                     counter=counter)
-            if _is_composite_t(ct):
+            if ct not in (_SCALAR, _UNIT):
                 raise CodegenError(
                     f"if condition must be i64/Bool in the codegen "
                     f"subset, got {_type_str(ct)}")
@@ -1924,6 +2105,40 @@ class _GeneralCompiler:
     def _analyze_call(self, expr, env, fn_name, ret_t, counter,
                       expected=None):
         callee = expr.callee
+        if isinstance(callee, _A.Field):
+            name = callee.name
+            if name not in ("push", "push_str"):
+                raise CodegenError(
+                    f"unsupported method .{name}() in the codegen subset")
+            receiver_t = self._analyze_expr(
+                callee.base, env, fn_name, ret_t, counter=counter)
+            if len(expr.args) != 1:
+                raise CodegenError(f".{name}() takes 1 argument, got {len(expr.args)}")
+            arg = expr.args[0]
+            if receiver_t == _STRING:
+                if name == "push_str":
+                    at = self._analyze_expr(arg, env, fn_name, ret_t,
+                                            expected=_STR, counter=counter)
+                    if at not in (_STR, _STRING):
+                        raise CodegenError("String.push_str needs str/String")
+                else:
+                    if isinstance(arg, _A.StrLit) and len(arg.value) == 1:
+                        at = _CHAR
+                    else:
+                        at = self._analyze_expr(arg, env, fn_name, ret_t,
+                                                counter=counter)
+                    if at != _CHAR:
+                        raise CodegenError("String.push needs one char scalar")
+                return _UNIT
+            if receiver_t[0] == "vec" and name == "push":
+                at = self._analyze_expr(arg, env, fn_name, ret_t,
+                                        expected=receiver_t[1], counter=counter)
+                if at != receiver_t[1]:
+                    raise CodegenError("Vec.push argument has the wrong type")
+                return _UNIT
+            raise CodegenError(
+                f".{name}() needs a mutable String/Vec receiver, "
+                f"got {_type_str(receiver_t)}")
         if not isinstance(callee, _A.Var):
             raise CodegenError(
                 f"unsupported call target {type(callee).__name__} "
@@ -1933,6 +2148,55 @@ class _GeneralCompiler:
             raise CodegenError(
                 "print(...) is a statement in the codegen subset, "
                 "not a value-returning expression")
+        if name == "len":
+            if len(expr.args) != 1:
+                raise CodegenError(f"len takes 1 argument, got {len(expr.args)}")
+            at = self._analyze_expr(expr.args[0], env, fn_name, ret_t,
+                                    counter=counter)
+            if at not in (_STR, _STRING) and at[0] not in ("array", "tensor", "vec"):
+                raise CodegenError(f"len needs str/String/Array/Tensor/Vec, got {_type_str(at)}")
+            return _SCALAR
+        if name == "chars":
+            if len(expr.args) != 1:
+                raise CodegenError(f"chars takes 1 argument, got {len(expr.args)}")
+            at = self._analyze_expr(expr.args[0], env, fn_name, ret_t,
+                                    expected=_STR, counter=counter)
+            if at not in (_STR, _STRING):
+                raise CodegenError(f"chars needs str/String, got {_type_str(at)}")
+            return _CHARS
+        if name == "Vec":
+            targs = expr.type_args or getattr(callee, "type_args", [])
+            if len(targs) != 1 or self._resolve_type(
+                    targs[0], "Vec element type") != _SCALAR:
+                raise CodegenError("Vec constructor needs Vec<i64>")
+            if len(expr.args) > 1:
+                raise CodegenError("Vec constructor takes at most one capacity")
+            if expr.args:
+                cap = expr.args[0]
+                if isinstance(cap, _A.LabelledArg):
+                    if cap.label != "capacity":
+                        raise CodegenError(f"Vec constructor unknown label {cap.label!r}")
+                    cap = cap.expr
+                if _const_int(cap, "Vec capacity") < 0:
+                    raise CodegenError("Vec capacity must be non-negative")
+            return _VEC
+        if name == "reshape_checked":
+            if len(expr.type_args) != 1:
+                raise CodegenError("reshape_checked needs exactly one [Target] type")
+            if len(expr.args) != 1:
+                raise CodegenError("reshape_checked takes 1 argument")
+            target_t = self._resolve_type(expr.type_args[0], "reshape_checked target")
+            if target_t[0] not in ("array", "tensor"):
+                raise CodegenError("reshape_checked target must be Array or Tensor")
+            source_t = self._analyze_expr(expr.args[0], env, fn_name, ret_t,
+                                          counter=counter)
+            if source_t[0] not in ("array", "tensor", "vec"):
+                raise CodegenError(
+                    f"reshape_checked source must be a sequence, got {_type_str(source_t)}")
+            ename = _result_enum_name(expr.type_args[0], _A.PathType("str"))
+            if ename not in self.result_info:
+                raise CodegenError("reshape_checked Result instantiation was not registered")
+            return ("enum", ename)
         if name in ("Ok", "Err"):
             info = self._result_info_for(expected)
             if info is None:
@@ -2093,7 +2357,7 @@ class _GeneralCompiler:
             if arm.guard is not None:
                 gt = self._analyze_expr(arm.guard, arm_env, fn_name,
                                         ret_t, counter=counter)
-                if _is_composite_t(gt):
+                if gt not in (_SCALAR, _UNIT):
                     raise CodegenError(
                         f"match guard must be i64/Bool in the codegen "
                         f"subset, got {_type_str(gt)}")
@@ -2131,11 +2395,10 @@ class _GeneralCompiler:
                 if not isinstance(parg, _A.StrLit):
                     pat_t = self._analyze_expr(parg, arm_env, fn_name,
                                                ret_t, counter=counter)
-                    if _is_composite_t(pat_t) or pat_t == _STR:
+                    if pat_t not in (_SCALAR, _UNIT, _STR, _STRING, _CHAR):
                         raise CodegenError(
-                            "print argument must be i64, Bool, or a "
-                            f"string literal in the codegen subset, "
-                            f"got {_type_str(pat_t)}")
+                            "print argument must have Display "
+                            f"(i64/Bool/str/String), got {_type_str(pat_t)}")
                 at = _UNIT
             else:
                 at = self._analyze_expr(arm.result, arm_env, fn_name,
@@ -2184,8 +2447,12 @@ class _GeneralCompiler:
             ann_t = (self._resolve_type(
                 stmt.ty, f"let {stmt.name!r} annotation")
                 if stmt.ty is not None else None)
+            expected_t = ann_t
+            if expected_t is None and stmt.mutable and isinstance(stmt.value, _A.StrLit):
+                # A mutable unannotated string binding owns growable storage.
+                expected_t = _STRING
             t = self._analyze_expr(stmt.value, env, fn_name, ret_t,
-                                   expected=ann_t, counter=counter)
+                                   expected=expected_t, counter=counter)
             if ann_t is not None and not self._types_compatible(ann_t, t):
                 raise CodegenError(
                     f"let {stmt.name!r}: initializer type "
@@ -2200,7 +2467,7 @@ class _GeneralCompiler:
             return
         if isinstance(stmt, _A.Assign):
             place = stmt.place
-            if not isinstance(place, (_A.Var, _A.Field, Index)):
+            if not isinstance(place, (_A.Var, _A.Field, Index, TensorIndex)):
                 raise CodegenError(
                     "assignment place must be a variable, field, or "
                     "index (subset: no dereference assignment)")
@@ -2228,7 +2495,7 @@ class _GeneralCompiler:
         if isinstance(stmt, _A.While):
             ct = self._analyze_expr(stmt.cond, env, fn_name, ret_t,
                                     counter=counter)
-            if _is_composite_t(ct):
+            if ct not in (_SCALAR, _UNIT):
                 raise CodegenError(
                     f"while condition must be i64/Bool in the codegen "
                     f"subset, got {_type_str(ct)}")
@@ -2249,11 +2516,10 @@ class _GeneralCompiler:
                 if not isinstance(arg, _A.StrLit):
                     at = self._analyze_expr(arg, env, fn_name, ret_t,
                                             counter=counter)
-                    if _is_composite_t(at) or at == _STR:
+                    if at not in (_SCALAR, _UNIT, _STR, _STRING, _CHAR):
                         raise CodegenError(
-                            "print argument must be i64, Bool, or a "
-                            f"string literal in the codegen subset, "
-                            f"got {_type_str(at)}")
+                            "print argument must have Display "
+                            f"(i64/Bool/str/String), got {_type_str(at)}")
                 return
             self._analyze_expr(expr, env, fn_name, ret_t,
                                counter=counter)
@@ -2287,7 +2553,7 @@ class _GeneralCompiler:
             for bound in (stmt.iterable.start, stmt.iterable.end):
                 bt = self._analyze_expr(bound, env, fn_name, ret_t,
                                         counter=counter)
-                if _is_composite_t(bt):
+                if bt != _SCALAR:
                     raise CodegenError(
                         f"for range bound must be i64 in the codegen "
                         f"subset, got {_type_str(bt)}")
@@ -2297,13 +2563,18 @@ class _GeneralCompiler:
         else:
             it = self._analyze_expr(stmt.iterable, env, fn_name, ret_t,
                                     counter=counter)
-            if it[0] != "array":
+            if it == _CHARS:
+                var_t = _CHAR
+                if counter is not None:
+                    counter[0] += 32  # data pointer, byte length/offset, scalar
+            elif it[0] in ("array", "tensor", "vec"):
+                var_t = it[1]
+                if counter is not None:
+                    counter[0] += 16 + self._type_size(var_t)
+            else:
                 raise CodegenError(
-                    f"for loop iterable must be an array or range in "
-                    f"the codegen subset, got {_type_str(it)}")
-            var_t = it[1]
-            if counter is not None:
-                counter[0] += 16 + self._type_size(var_t)
+                    f"for loop iterable must be an array, Tensor, Vec, range, "
+                    f"or chars(s), got {_type_str(it)}")
         body_env = dict(env)
         if stmt.var is not None:
             body_env[stmt.var] = var_t
@@ -2342,8 +2613,11 @@ class _GeneralCompiler:
                 self._gen_expr(stmt.value, expected=ann_t)  # discarded
                 return
             # Infer before overwriting any shadowed outer binding.
+            expected_t = ann_t
+            if expected_t is None and stmt.mutable and isinstance(stmt.value, _A.StrLit):
+                expected_t = _STRING
             t = self._analyze_expr(stmt.value, ctx.vartypes, ctx.name,
-                                   ctx.ret_t, expected=ann_t)
+                                   ctx.ret_t, expected=expected_t)
             final_t = ann_t if ann_t is not None else t
             if _is_composite_t(final_t):
                 mag = self._alloc_region(self._type_size(final_t))
@@ -2372,7 +2646,7 @@ class _GeneralCompiler:
                     self._gen_expr(stmt.value, expected=pt)
                     asm.mov_r64_store(RBP, -slot, RAX)
                 return
-            if isinstance(place, (_A.Field, Index)):
+            if isinstance(place, (_A.Field, Index, TensorIndex)):
                 pt = self._analyze_expr(place, ctx.vartypes, ctx.name,
                                         ctx.ret_t)
                 if _is_composite_t(pt):
@@ -2488,41 +2762,133 @@ class _GeneralCompiler:
         else:
             arr_t = self._analyze_expr(stmt.iterable, ctx.vartypes,
                                        ctx.name, ctx.ret_t)
-            elem_t, length = arr_t[1], arr_t[2]
-            base_mag = self._alloc_region(8)
-            idx_mag = self._alloc_region(8)
-            loop_mag = self._alloc_region(self._type_size(elem_t))
-            self._gen_addr_of(stmt.iterable, arr_t)
-            asm.mov_r64_store(RBP, -base_mag, RAX)
-            asm.mov_r64_imm(RAX, 0)
-            asm.mov_r64_store(RBP, -idx_mag, RAX)
-            if stmt.var is not None:
-                self._publish(stmt.var, loop_mag, elem_t)
-            asm.label(l_cond)
-            asm.mov_r64_load(RAX, RBP, -idx_mag)
-            asm.cmp_r64_imm(RAX, length)
-            asm.jcc(CC_GE, l_end)
-            # loop_var = base[idx] (elements are i64 in this subset)
-            asm.mov_r64_load(R10, RBP, -base_mag)
-            asm.mov_r64_load(RAX, RBP, -idx_mag)
-            asm.mov_r64_r64(RCX, RAX)
-            asm.mov_r64_imm(RDX, 8)
-            asm.imul_r64_r64(RCX, RDX)
-            asm.add_r64_r64(R10, RCX)
-            asm.mov_r64_load(RAX, R10, 0)
-            asm.mov_r64_store(RBP, -loop_mag, RAX)
-            ctx.loops.append((l_end, l_inc))
-            self._gen_block(stmt.body, want_tail=False)
-            ctx.loops.pop()
-            asm.label(l_inc)
-            asm.mov_r64_load(RAX, RBP, -idx_mag)
-            asm.add_r64_imm(RAX, 1)
-            asm.mov_r64_store(RBP, -idx_mag, RAX)
-            asm.jmp(l_cond)
-            asm.label(l_end)
+            if arr_t == _CHARS:
+                self._gen_chars_for(stmt, l_cond, l_inc, l_end)
+            else:
+                elem_t, length = arr_t[1], _static_sequence_length(arr_t)
+                base_mag = self._alloc_region(8)
+                idx_mag = self._alloc_region(8)
+                loop_mag = self._alloc_region(self._type_size(elem_t))
+                self._gen_addr_of(stmt.iterable, arr_t)
+                asm.mov_r64_store(RBP, -base_mag, RAX)
+                asm.mov_r64_imm(RAX, 0)
+                asm.mov_r64_store(RBP, -idx_mag, RAX)
+                if stmt.var is not None:
+                    self._publish(stmt.var, loop_mag, elem_t)
+                asm.label(l_cond)
+                asm.mov_r64_load(RAX, RBP, -idx_mag)
+                if length is None:
+                    asm.mov_r64_load(RCX, RBP, -base_mag)
+                    asm.mov_r64_load(RCX, RCX, 0)
+                    asm.cmp_r64_r64(RAX, RCX)
+                else:
+                    asm.cmp_r64_imm(RAX, length)
+                asm.jcc(CC_AE, l_end)
+                # loop_var = base[idx] (elements are i64 in this subset)
+                asm.mov_r64_load(R10, RBP, -base_mag)
+                if arr_t[0] == "vec":
+                    asm.add_r64_imm(R10, 8)
+                asm.mov_r64_load(RAX, RBP, -idx_mag)
+                asm.mov_r64_r64(RCX, RAX)
+                asm.mov_r64_imm(RDX, 8)
+                asm.imul_r64_r64(RCX, RDX)
+                asm.add_r64_r64(R10, RCX)
+                asm.mov_r64_load(RAX, R10, 0)
+                asm.mov_r64_store(RBP, -loop_mag, RAX)
+                ctx.loops.append((l_end, l_inc))
+                self._gen_block(stmt.body, want_tail=False)
+                ctx.loops.pop()
+                asm.label(l_inc)
+                asm.mov_r64_load(RAX, RBP, -idx_mag)
+                asm.add_r64_imm(RAX, 1)
+                asm.mov_r64_store(RBP, -idx_mag, RAX)
+                asm.jmp(l_cond)
+                asm.label(l_end)
         ctx.slots = saved_slots
         ctx.types = saved_types
         ctx.vartypes = saved_vartypes
+
+    def _gen_chars_for(self, stmt, l_cond, l_inc, l_end) -> None:
+        """Decode UTF-8 one scalar at a time for `for c in chars(s)`."""
+        asm = self.asm
+        ctx = self._ctx
+        arg = stmt.iterable.args[0]
+        at = self._analyze_expr(arg, ctx.vartypes, ctx.name, ctx.ret_t)
+        base_mag = self._alloc_region(8)
+        len_mag = self._alloc_region(8)
+        idx_mag = self._alloc_region(8)
+        char_mag = self._alloc_region(8)
+        self._gen_display_source(arg, at)
+        asm.mov_r64_store(RBP, -base_mag, RSI)
+        asm.mov_r64_store(RBP, -len_mag, RDX)
+        asm.mov_r64_imm(RAX, 0)
+        asm.mov_r64_store(RBP, -idx_mag, RAX)
+        if stmt.var is not None:
+            self._publish(stmt.var, char_mag, _CHAR)
+        asm.label(l_cond)
+        asm.mov_r64_load(RAX, RBP, -idx_mag)
+        asm.mov_r64_load(RCX, RBP, -len_mag)
+        asm.cmp_r64_r64(RAX, RCX)
+        asm.jcc(CC_AE, l_end)
+        asm.mov_r64_load(R10, RBP, -base_mag)
+        asm.add_r64_r64(R10, RAX)
+        _emit_load_byte(asm, RAX, R10)
+        l_one, l_two, l_three, l_four, l_decoded, l_body = (
+            self._new_label(), self._new_label(), self._new_label(),
+            self._new_label(), self._new_label(), self._new_label())
+        asm.cmp_r64_imm(RAX, 0x80)
+        asm.jcc(CC_B, l_one)
+        asm.cmp_r64_imm(RAX, 0xE0)
+        asm.jcc(CC_B, l_two)
+        asm.cmp_r64_imm(RAX, 0xF0)
+        asm.jcc(CC_B, l_three)
+        asm.cmp_r64_imm(RAX, 0xF5)
+        asm.jcc(CC_B, l_four)
+        asm.jmp(_TRAP_LABEL)
+        for label, count, mask, minimum in (
+                (l_two, 2, 0x1F, 0x80), (l_three, 3, 0x0F, 0x800),
+                (l_four, 4, 0x07, 0x10000)):
+            asm.label(label)
+            asm.mov_r64_imm(R9, count)
+            asm.mov_r64_load(R8, RBP, -idx_mag)
+            asm.add_r64_imm(R8, count)
+            asm.mov_r64_load(RCX, RBP, -len_mag)
+            asm.cmp_r64_r64(R8, RCX)
+            asm.jcc(CC_A, _TRAP_LABEL)
+            _emit_and_imm8(asm, RAX, mask)
+            for off in range(1, count):
+                _emit_load_byte(asm, RDX, R10, off)
+                asm.mov_r64_r64(R8, RDX)
+                _emit_and_imm8(asm, R8, 0xC0)
+                asm.cmp_r64_imm(R8, 0x80)
+                asm.jcc(CC_NE, _TRAP_LABEL)
+                _emit_and_imm8(asm, RDX, 0x3F)
+                asm.mov_r64_imm(RCX, 64)
+                asm.imul_r64_r64(RAX, RCX)
+                asm.add_r64_r64(RAX, RDX)
+            asm.cmp_r64_imm(RAX, minimum)
+            asm.jcc(CC_B, _TRAP_LABEL)
+            asm.jmp(l_decoded)
+        asm.label(l_one)
+        asm.mov_r64_imm(R9, 1)
+        asm.label(l_decoded)
+        asm.cmp_r64_imm(RAX, 0x10FFFF)
+        asm.jcc(CC_A, _TRAP_LABEL)
+        asm.cmp_r64_imm(RAX, 0xD800)
+        asm.jcc(CC_B, l_body)
+        asm.cmp_r64_imm(RAX, 0xDFFF)
+        asm.jcc(CC_BE, _TRAP_LABEL)
+        asm.label(l_body)
+        asm.mov_r64_store(RBP, -char_mag, RAX)
+        asm.mov_r64_load(RAX, RBP, -idx_mag)
+        asm.add_r64_r64(RAX, R9)
+        asm.mov_r64_store(RBP, -idx_mag, RAX)
+        ctx.loops.append((l_end, l_inc))
+        self._gen_block(stmt.body, want_tail=False)
+        ctx.loops.pop()
+        asm.label(l_inc)
+        asm.jmp(l_cond)
+        asm.label(l_end)
 
     # -- Result divergence: `fail e`, `fail e` arms, and `?` on Err --
     def _gen_fail_diverge(self, value) -> None:
@@ -2636,6 +3002,9 @@ class _GeneralCompiler:
             self._gen_composite_into(expr, dest, t, expected)
             asm.lea_r64_mem(RAX, RBP, -dest)
             return
+        if isinstance(expr, CharLit):
+            asm.mov_r64_imm(RAX, ord(expr.value))
+            return
         if isinstance(expr, _A.IntLit):
             asm.mov_r64_imm(RAX, expr.value)
             return
@@ -2648,7 +3017,7 @@ class _GeneralCompiler:
         if isinstance(expr, _A.Var):
             asm.mov_r64_load(RAX, RBP, -self._slot_of(expr.name))
             return
-        if isinstance(expr, (_A.Field, Index)):
+        if isinstance(expr, (_A.Field, Index, TensorIndex)):
             self._gen_place_addr(expr)
             asm.mov_r64_load(RAX, RAX, 0)
             return
@@ -2701,10 +3070,12 @@ class _GeneralCompiler:
             return
         if isinstance(expr, _A.StrLit):
             if t == _STR:
-                # Opaque str slot: address of the literal's bytes.
+                # str slot: address of bytes preceded by their i64 length.
+                payload = expr.value.encode("utf-8")
                 label = self._new_label("__nova_data")
-                asm.data_label(label, expr.value.encode("utf-8"))
+                asm.data_label(label, struct.pack("<Q", len(payload)) + payload)
                 asm.lea_r64_label(RAX, label)
+                asm.add_r64_imm(RAX, 8)
                 return
             raise CodegenError(
                 "string literal is only supported as a print(...) "
@@ -2724,10 +3095,20 @@ class _GeneralCompiler:
         if isinstance(expr, _A.Var):
             self._copy_mag_to_mag(dest, self._slot_of(expr.name), size)
             return
-        if isinstance(expr, _A.Field):
+        if isinstance(expr, (_A.Field, TensorIndex)):
             self._gen_place_addr(expr)
             asm.mov_r64_r64(R10, RAX)
             self._copy_reg_to_mag(dest, R10, 0, size)
+            return
+        if isinstance(expr, _A.StrLit) and t == _STRING:
+            self._gen_owned_literal(dest, expr.value.encode("utf-8"))
+            return
+        if isinstance(expr, InterpStr):
+            self._gen_interpolation(expr, dest)
+            return
+        if (isinstance(expr, _A.Call) and isinstance(expr.callee, _A.Var)
+                and expr.callee.name == "Vec" and t[0] == "vec"):
+            self._zero_region(dest, 8)
             return
         if isinstance(expr, _A.StructLit):
             layout = {n: (off, ft)
@@ -2773,7 +3154,20 @@ class _GeneralCompiler:
                     asm.mov_r64_store(RBP, -pdest, RAX)
             return
         if isinstance(expr, ArrayLit):
-            for i, elem in enumerate(expr.elems):
+            flat = []
+            def flatten(node):
+                if t[0] == "tensor" and isinstance(node, ArrayLit):
+                    for child in node.elems:
+                        flatten(child)
+                else:
+                    flat.append(node)
+            # Tensor literals are nested by rank; array literals stay flat.
+            if t[0] == "tensor":
+                for child in expr.elems:
+                    flatten(child)
+            else:
+                flat = list(expr.elems)
+            for i, elem in enumerate(flat):
                 self._gen_expr(elem, expected=_SCALAR)
                 asm.mov_r64_store(RBP, -(dest - 8 * i), RAX)
             return
@@ -2812,7 +3206,7 @@ class _GeneralCompiler:
     def _gen_addr_of(self, expr, t) -> None:
         """Address of a composite value in RAX (place in frame, or a
         materialised temp for non-place expressions)."""
-        if isinstance(expr, (_A.Var, _A.Field, Index)):
+        if isinstance(expr, (_A.Var, _A.Field, Index, TensorIndex)):
             self._gen_place_addr(expr)
         else:
             self._gen_expr(expr, expected=t)
@@ -2840,10 +3234,40 @@ class _GeneralCompiler:
             asm.push_r64(RAX)
             self._gen_expr(expr.index, expected=_SCALAR)
             asm.mov_r64_r64(R10, RAX)  # index (no calls until popped)
-            asm.cmp_r64_imm(R10, bt[2])
-            asm.jcc(CC_GE, _TRAP_LABEL)  # index >= length: exit 101
-            asm.test_r64_r64(R10, R10)
-            asm.jcc(CC_S, _TRAP_LABEL)   # negative index: exit 101
+            length = _static_sequence_length(bt)
+            if length is None:  # Vec: dynamic length in its first slot
+                asm.pop_r64(RCX)
+                asm.mov_r64_load(R8, RCX, 0)
+                asm.cmp_r64_r64(R10, R8)
+                asm.push_r64(RCX)
+            else:
+                asm.cmp_r64_imm(R10, length)
+            asm.jcc(CC_AE, _TRAP_LABEL)  # negative and index >= length
+            asm.pop_r64(RCX)
+            if bt[0] == "vec":
+                asm.add_r64_imm(RCX, 8)
+            asm.mov_r64_imm(R8, 8)
+            asm.imul_r64_r64(R10, R8)
+            asm.add_r64_r64(RCX, R10)
+            asm.mov_r64_r64(RAX, RCX)
+            return
+        if isinstance(expr, TensorIndex):
+            bt = self._analyze_expr(expr.base, ctx.vartypes, ctx.name,
+                                    ctx.ret_t)
+            self._gen_addr_of(expr.base, bt)
+            asm.push_r64(RAX)       # base
+            asm.mov_r64_imm(RAX, 0)
+            asm.push_r64(RAX)       # row-major scalar offset
+            for dim, index in zip(bt[2], expr.indices):
+                self._gen_expr(index, expected=_SCALAR)
+                asm.cmp_r64_imm(RAX, dim)
+                asm.jcc(CC_AE, _TRAP_LABEL)
+                asm.pop_r64(RCX)
+                asm.mov_r64_imm(R8, dim)
+                asm.imul_r64_r64(RCX, R8)
+                asm.add_r64_r64(RCX, RAX)
+                asm.push_r64(RCX)
+            asm.pop_r64(R10)
             asm.pop_r64(RCX)
             asm.mov_r64_imm(R8, 8)
             asm.imul_r64_r64(R10, R8)
@@ -3149,9 +3573,263 @@ class _GeneralCompiler:
                 return True
         return False
 
+    # -- text values and builtin sequence operations --
+    def _gen_i64_buffer(self) -> None:
+        """RAX i64 -> decimal bytes in scratch: RSI=start, RDX=length."""
+        asm = self.asm
+        end_disp = -self._ctx.scratch_end
+        l_pos, l_loop, l_done = (self._new_label(), self._new_label(),
+                                 self._new_label())
+        asm.lea_r64_mem(RSI, RBP, end_disp)
+        asm.mov_r64_imm(R8, 0)
+        asm.test_r64_r64(RAX, RAX)
+        asm.jcc(CC_NS, l_pos)
+        asm.mov_r64_imm(R8, 1)
+        asm.neg_r64(RAX)  # unsigned division also handles INT64_MIN
+        asm.label(l_pos)
+        asm.label(l_loop)
+        asm.xor_r64_r64(RDX, RDX)
+        asm.mov_r64_imm(RCX, 10)
+        asm.div_r64(RCX)
+        asm.add_r64_imm(RDX, 48)
+        asm.dec_r64(RSI)
+        asm.store_byte_r64(RSI, RDX)
+        asm.test_r64_r64(RAX, RAX)
+        asm.jcc(CC_NE, l_loop)
+        asm.test_r64_r64(R8, R8)
+        asm.jcc(CC_E, l_done)
+        asm.dec_r64(RSI)
+        asm.store_byte_imm(RSI, 45)
+        asm.label(l_done)
+        asm.lea_r64_mem(RDX, RBP, end_disp)
+        asm.sub_r64_r64(RDX, RSI)
+
+    def _gen_char_buffer(self) -> None:
+        """RAX Unicode scalar -> UTF-8 in scratch: RSI=start, RDX=length."""
+        asm = self.asm
+        l_ascii, l_two, l_three, l_four, l_done, l_range = (
+            self._new_label(), self._new_label(), self._new_label(),
+            self._new_label(), self._new_label(), self._new_label())
+        asm.cmp_r64_imm(RAX, 0x10FFFF)
+        asm.jcc(CC_A, _TRAP_LABEL)
+        asm.cmp_r64_imm(RAX, 0xD800)
+        asm.jcc(CC_B, l_range)
+        asm.cmp_r64_imm(RAX, 0xDFFF)
+        asm.jcc(CC_BE, _TRAP_LABEL)
+        asm.label(l_range)
+        asm.cmp_r64_imm(RAX, 0x80)
+        asm.jcc(CC_B, l_ascii)
+        asm.cmp_r64_imm(RAX, 0x800)
+        asm.jcc(CC_B, l_two)
+        asm.cmp_r64_imm(RAX, 0x10000)
+        asm.jcc(CC_B, l_three)
+        asm.jmp(l_four)
+        asm.label(l_ascii)
+        asm.lea_r64_mem(RSI, RBP, -self._ctx.scratch_end)
+        asm.dec_r64(RSI)
+        asm.store_byte_r64(RSI, RAX)
+        asm.jmp(l_done)
+        for label, count, prefix in ((l_two, 2, 0xC0),
+                                     (l_three, 3, 0xE0),
+                                     (l_four, 4, 0xF0)):
+            asm.label(label)
+            asm.lea_r64_mem(RSI, RBP, -self._ctx.scratch_end)
+            for _ in range(count - 1):
+                asm.xor_r64_r64(RDX, RDX)
+                asm.mov_r64_imm(RCX, 64)
+                asm.div_r64(RCX)
+                asm.add_r64_imm(RDX, 0x80)
+                asm.dec_r64(RSI)
+                asm.store_byte_r64(RSI, RDX)
+            asm.add_r64_imm(RAX, prefix)
+            asm.dec_r64(RSI)
+            asm.store_byte_r64(RSI, RAX)
+            asm.jmp(l_done)
+        asm.label(l_done)
+        asm.lea_r64_mem(RDX, RBP, -self._ctx.scratch_end)
+        asm.sub_r64_r64(RDX, RSI)
+
+    def _gen_display_source(self, expr, t) -> None:
+        """Evaluate Display(expr), returning bytes in RSI/RDX (no newline)."""
+        asm = self.asm
+        if isinstance(expr, _A.StrLit):
+            payload = expr.value.encode("utf-8")
+            label = self._new_label("__nova_data")
+            asm.data_label(label, payload)
+            asm.lea_r64_label(RSI, label)
+            asm.mov_r64_imm(RDX, len(payload))
+            return
+        if t == _STR:
+            self._gen_expr(expr, expected=_STR)
+            asm.mov_r64_r64(RSI, RAX)
+            asm.mov_r64_load(RDX, RAX, -8)
+            return
+        if t == _STRING:
+            self._gen_addr_of(expr, t)
+            asm.mov_r64_load(RDX, RAX, 0)
+            asm.lea_r64_mem(RSI, RAX, 8)
+            return
+        if t == _CHAR:
+            self._gen_expr(expr, expected=_CHAR)
+            self._gen_char_buffer()
+            return
+        if t == _SCALAR and self._expr_type(expr) == "Bool":
+            l_false, l_end = self._new_label(), self._new_label()
+            self._gen_expr(expr, expected=_SCALAR)
+            asm.test_r64_r64(RAX, RAX)
+            asm.jcc(CC_E, l_false)
+            label = self._new_label("__nova_data")
+            asm.data_label(label, b"true")
+            asm.lea_r64_label(RSI, label)
+            asm.mov_r64_imm(RDX, 4)
+            asm.jmp(l_end)
+            asm.label(l_false)
+            label = self._new_label("__nova_data")
+            asm.data_label(label, b"false")
+            asm.lea_r64_label(RSI, label)
+            asm.mov_r64_imm(RDX, 5)
+            asm.label(l_end)
+            return
+        self._gen_expr(expr, expected=_SCALAR)
+        self._gen_i64_buffer()
+
+    def _gen_append_bytes(self) -> None:
+        """Append RSI/RDX bytes to the owned String object at RDI."""
+        asm = self.asm
+        l_loop, l_done = self._new_label(), self._new_label()
+        asm.mov_r64_r64(R10, RSI)  # source cursor
+        asm.mov_r64_r64(RCX, RDX)  # bytes remaining
+        asm.mov_r64_load(R8, RDI, 0)
+        asm.mov_r64_r64(R9, R8)
+        asm.add_r64_r64(R9, RDX)
+        asm.cmp_r64_imm(R9, _STRING_CAPACITY)
+        asm.jcc(CC_A, _TRAP_LABEL)
+        asm.lea_r64_mem(R11, RDI, 8)
+        asm.add_r64_r64(R11, R8)
+        asm.label(l_loop)
+        asm.test_r64_r64(RCX, RCX)
+        asm.jcc(CC_E, l_done)
+        _emit_load_byte(asm, RAX, R10)
+        asm.store_byte_r64(R11, RAX)
+        asm.inc_r64(R10)
+        asm.inc_r64(R11)
+        asm.dec_r64(RCX)
+        asm.jmp(l_loop)
+        asm.label(l_done)
+        asm.mov_r64_store(RDI, 0, R9)
+
+    def _gen_owned_literal(self, dest: int, payload: bytes) -> None:
+        asm = self.asm
+        asm.mov_r64_imm(RAX, 0)
+        asm.mov_r64_store(RBP, -dest, RAX)
+        label = self._new_label("__nova_data")
+        asm.data_label(label, payload)
+        asm.lea_r64_label(RSI, label)
+        asm.mov_r64_imm(RDX, len(payload))
+        asm.lea_r64_mem(RDI, RBP, -dest)
+        self._gen_append_bytes()
+
+    def _gen_interpolation(self, expr, dest: int) -> None:
+        self.asm.mov_r64_imm(RAX, 0)
+        self.asm.mov_r64_store(RBP, -dest, RAX)
+        for part in expr.parts:
+            if isinstance(part, _A.StrLit):
+                pt = _STR
+            else:
+                pt = self._analyze_expr(part, self._ctx.vartypes,
+                                        self._ctx.name, self._ctx.ret_t)
+            self._gen_display_source(part, pt)
+            self.asm.lea_r64_mem(RDI, RBP, -dest)
+            self._gen_append_bytes()
+
+    def _gen_method_call(self, expr) -> None:
+        asm = self.asm
+        receiver = expr.callee.base
+        name = expr.callee.name
+        receiver_t = self._analyze_expr(receiver, self._ctx.vartypes,
+                                        self._ctx.name, self._ctx.ret_t)
+        self._gen_place_addr(receiver)
+        if receiver_t == _STRING:
+            asm.push_r64(RAX)
+            arg = expr.args[0]
+            if name == "push" and isinstance(arg, _A.StrLit) and len(arg.value) == 1:
+                # A one-scalar string is accepted by the older surface subset.
+                self._gen_display_source(arg, _STR)
+            else:
+                at = self._analyze_expr(arg, self._ctx.vartypes,
+                                        self._ctx.name, self._ctx.ret_t)
+                self._gen_display_source(arg, at)
+            asm.pop_r64(RDI)
+            self._gen_append_bytes()
+            asm.mov_r64_imm(RAX, 0)
+            return
+        # Vec.push: length at +0, inline elements at +8.
+        asm.push_r64(RAX)
+        self._gen_expr(expr.args[0], expected=receiver_t[1])
+        asm.pop_r64(RCX)
+        asm.mov_r64_load(RDX, RCX, 0)
+        asm.cmp_r64_imm(RDX, _VEC_CAPACITY)
+        asm.jcc(CC_AE, _TRAP_LABEL)
+        asm.mov_r64_r64(RDI, RDX)
+        asm.mov_r64_imm(R8, 8)
+        asm.imul_r64_r64(RDI, R8)
+        asm.add_r64_r64(RDI, RCX)
+        asm.mov_r64_store(RDI, 8, RAX)
+        asm.inc_r64(RDX)
+        asm.mov_r64_store(RCX, 0, RDX)
+        asm.mov_r64_imm(RAX, 0)
+
+    def _gen_len(self, expr) -> None:
+        asm = self.asm
+        arg = expr.args[0]
+        at = self._analyze_expr(arg, self._ctx.vartypes,
+                                self._ctx.name, self._ctx.ret_t)
+        if at in (_STR, _STRING):
+            self._gen_display_source(arg, at)
+            asm.mov_r64_r64(RAX, RDX)
+            return
+        self._gen_addr_of(arg, at)  # evaluate even when the length is static
+        length = _static_sequence_length(at)
+        if length is None:
+            asm.mov_r64_load(RAX, RAX, 0)
+        else:
+            asm.mov_r64_imm(RAX, length)
+
+    def _gen_reshape_checked(self, expr, dest: int) -> None:
+        asm = self.asm
+        target_t = self._resolve_type(expr.type_args[0], "reshape_checked target")
+        source_t = self._analyze_expr(expr.args[0], self._ctx.vartypes,
+                                      self._ctx.name, self._ctx.ret_t)
+        wanted = _static_sequence_length(target_t)
+        source_len = _static_sequence_length(source_t)
+        l_err, l_end = self._new_label(), self._new_label()
+        self._gen_addr_of(expr.args[0], source_t)
+        asm.mov_r64_r64(R10, RAX)
+        src_off = 0
+        if source_t[0] == "vec":
+            asm.mov_r64_load(RCX, R10, 0)
+            src_off = 8
+        else:
+            asm.mov_r64_imm(RCX, source_len)
+        asm.cmp_r64_imm(RCX, wanted)
+        asm.jcc(CC_NE, l_err)
+        asm.mov_r64_imm(RAX, 0)
+        asm.mov_r64_store(RBP, -dest, RAX)
+        self._copy_reg_to_mag(dest - 8, R10, src_off, wanted * 8)
+        asm.jmp(l_end)
+        asm.label(l_err)
+        asm.mov_r64_imm(RAX, 1)
+        asm.mov_r64_store(RBP, -dest, RAX)
+        self._gen_expr(_A.StrLit("length mismatch"), expected=_STR)
+        asm.mov_r64_store(RBP, 8 - dest, RAX)
+        asm.label(l_end)
+
     def _gen_call(self, expr, dest_mag=None, expected=None) -> None:
         asm = self.asm
         callee = expr.callee
+        if isinstance(callee, _A.Field):
+            self._gen_method_call(expr)
+            return
         if not isinstance(callee, _A.Var):
             raise CodegenError(
                 f"unsupported call target {type(callee).__name__} "
@@ -3161,6 +3839,19 @@ class _GeneralCompiler:
             raise CodegenError(
                 "print(...) is a statement in the codegen subset, "
                 "not a value-returning expression")
+        if name == "len":
+            self._gen_len(expr)
+            return
+        if name == "chars":
+            raise CodegenError("chars(s) is supported as a for-loop iterable")
+        if name == "reshape_checked":
+            if dest_mag is None:
+                dest_mag = self._temp_for(expr, expected)
+            self._gen_reshape_checked(expr, dest_mag)
+            return
+        if name == "Vec":
+            self._zero_region(dest_mag, 8)
+            return
         fn = self.functions.get(name)
         if fn is None:
             raise CodegenError(
@@ -3196,10 +3887,17 @@ class _GeneralCompiler:
             return
         _at = self._analyze_expr(arg, self._ctx.vartypes, self._ctx.name,
                                  self._ctx.ret_t)
-        if _is_composite_t(_at) or _at == _STR:
+        if _at in (_STR, _STRING, _CHAR):
+            self._gen_display_source(arg, _at)
+            self.asm.mov_r64_imm(RAX, 1)
+            self.asm.mov_r64_imm(RDI, 1)
+            self.asm.syscall()
+            self._gen_write_payload(b"\n")
+            return
+        if _at not in (_SCALAR, _UNIT):
             raise CodegenError(
-                "print argument must be i64, Bool, or a string literal "
-                f"in the codegen subset, got {_type_str(_at)}")
+                "print argument must have Display (i64/Bool/str/String), "
+                f"got {_type_str(_at)}")
         tyname = self._expr_type(arg)
         if tyname == "Bool":
             # Display(Bool) is true/false, not the 0/1 int payload.

@@ -1,0 +1,191 @@
+// Stage 1a: concrete byte buffer over a fixed-capacity Array[i64].
+//
+// Written only in the subset the s0seed compiler actually accepts
+// (src/s0seed/README.md): i64/Bool/str/Array/struct, while/if/let,
+// calls, checked + - * / %, len(); no bitwise/shift operators, no
+// &T/&mut T, no modules/`use`. s0seed is single-file, so this file
+// is one fragment of the concatenated S1 source (buffer, asm, elf,
+// then a driver main) until multi-file modules exist.
+//
+// Capacity is FIXED by the array literal in buf_new(): s0seed has no
+// runtime-sized array allocation (array literals have a literal
+// element count, and there is no array->storage intrinsic usable as
+// an Array value), so growable allocation is a Stage 1b blocker.
+// buf_cap() reports the real capacity from len(data).
+//
+// Values are bytes 0..255 stored in i64 slots. Every mutator takes a
+// Buffer and returns the updated Buffer; callers must rebind
+// (`let mut b = buf_push(b, x);`). Under s0seed's narrowed struct
+// aliasing the returned record is the same storage, but the
+// rebind-the-return style is also the correct shape under normal
+// value semantics. Errors are sticky codes in `err` (0 = none):
+//   1 = byte value out of range 0..255
+//   2 = push past capacity
+//   3 = set/get-patch index out of range
+// buf_get returns -1 outside [0, len) instead of trapping.
+
+struct Buffer { data: Array[i64], len: i64, err: i64 }
+
+fn buf_new() -> Buffer {
+    return Buffer { data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], len: 0, err: 0 };
+}
+
+fn buf_len(b: Buffer) -> i64 {
+    return b.len;
+}
+
+fn buf_cap(b: Buffer) -> i64 {
+    return len(b.data);
+}
+
+fn buf_get(b: Buffer, i: i64) -> i64 {
+    if i < 0 {
+        return 0 - 1;
+    }
+    if i >= b.len {
+        return 0 - 1;
+    }
+    return b.data[i];
+}
+
+fn buf_push(b: Buffer, x: i64) -> Buffer {
+    let mut out: Buffer = b;
+    if out.err != 0 {
+        return out;
+    }
+    if x < 0 || x > 255 {
+        out.err = 1;
+        return out;
+    }
+    if out.len >= len(out.data) {
+        out.err = 2;
+        return out;
+    }
+    out.data[out.len] = x;
+    out.len = out.len + 1;
+    return out;
+}
+
+fn buf_set(b: Buffer, i: i64, x: i64) -> Buffer {
+    let mut out: Buffer = b;
+    if out.err != 0 {
+        return out;
+    }
+    if x < 0 || x > 255 {
+        out.err = 1;
+        return out;
+    }
+    if i < 0 || i >= out.len {
+        out.err = 3;
+        return out;
+    }
+    out.data[i] = x;
+    return out;
+}
+
+fn buf_append(b: Buffer, other: Buffer) -> Buffer {
+    let mut out: Buffer = b;
+    let mut i: i64 = 0;
+    while i < other.len {
+        out = buf_push(out, buf_get(other, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Low byte of v in 0..255. s0seed `%` is trunc-mod (sign of the
+// dividend), so negative remainders are normalised by adding 256.
+fn byte_mod(v: i64) -> i64 {
+    let mut r: i64 = v % 256;
+    if r < 0 {
+        r = r + 256;
+    }
+    return r;
+}
+
+// floor(v / 256) under truncating division.
+fn shr8_floor(v: i64) -> i64 {
+    let mut q: i64 = v / 256;
+    if v < 0 {
+        if v % 256 != 0 {
+            q = q - 1;
+        }
+    }
+    return q;
+}
+
+fn buf_push_u16_le(b: Buffer, v: i64) -> Buffer {
+    let mut out: Buffer = b;
+    out = buf_push(out, byte_mod(v));
+    out = buf_push(out, byte_mod(shr8_floor(v)));
+    return out;
+}
+
+fn buf_push_u32_le(b: Buffer, v: i64) -> Buffer {
+    let mut out: Buffer = b;
+    let mut vv: i64 = v;
+    let mut i: i64 = 0;
+    while i < 4 {
+        out = buf_push(out, byte_mod(vv));
+        vv = shr8_floor(vv);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn buf_push_u64_le(b: Buffer, v: i64) -> Buffer {
+    let mut out: Buffer = b;
+    let mut vv: i64 = v;
+    let mut i: i64 = 0;
+    while i < 8 {
+        out = buf_push(out, byte_mod(vv));
+        vv = shr8_floor(vv);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn buf_patch_u32_le(b: Buffer, pos: i64, v: i64) -> Buffer {
+    let mut out: Buffer = b;
+    let mut vv: i64 = v;
+    let mut i: i64 = 0;
+    while i < 4 {
+        out = buf_set(out, pos + i, byte_mod(vv));
+        vv = shr8_floor(vv);
+        i = i + 1;
+    }
+    return out;
+}
+
+// Little-endian reads at byte offset `pos`. Callers must bounds-check
+// first (buf_get yields -1 outside the buffer). buf_u64_le is only
+// sound for values < 2^63 (all ELF fields read here are small).
+fn buf_u16_le(b: Buffer, pos: i64) -> i64 {
+    return buf_get(b, pos) + buf_get(b, pos + 1) * 256;
+}
+
+fn buf_u32_le(b: Buffer, pos: i64) -> i64 {
+    let mut v: i64 = 0;
+    let mut mult: i64 = 1;
+    let mut i: i64 = 0;
+    while i < 4 {
+        v = v + buf_get(b, pos + i) * mult;
+        mult = mult * 256;
+        i = i + 1;
+    }
+    return v;
+}
+
+fn buf_u64_le(b: Buffer, pos: i64) -> i64 {
+    let mut v: i64 = 0;
+    let mut mult: i64 = 1;
+    let mut i: i64 = 0;
+    while i < 8 {
+        v = v + buf_get(b, pos + i) * mult;
+        if i < 7 {
+            mult = mult * 256;
+        }
+        i = i + 1;
+    }
+    return v;
+}

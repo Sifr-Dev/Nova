@@ -48,13 +48,14 @@
 
 use crate::asm::*;
 use crate::parser::{
-    BinOp, Block, CtorArgs, Else, Expr, FnDecl, MatchArm, Pattern, PatternCtorArgs, Program,
-    Stmt, Ty, UnaryOp, VariantPayload,
+    BinOp, Block, CtorArgs, DeferBody, Else, Expr, FnDecl, MatchArm, Pattern, PatternCtorArgs,
+    Program, Stmt, Ty, UnaryOp, VariantPayload,
 };
 use crate::{codegen_error, Result};
 
 const ENTRY_LABEL: &str = "__s0_entry";
 const TRAP_LABEL: &str = "__s0_trap";
+const MAIN_ERR_LABEL: &str = "__s0_main_err";
 const RESERVED_PREFIX: &str = "__s0_";
 
 /// Bump arena size mapped at entry (bytes).
@@ -73,6 +74,14 @@ const BUILTIN_NAMES: &[&str] = &[
     "Err",
     "Some",
     "None",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
 ];
 
 /// Effects a declaration may list in this subset (BOOTSTRAP SS3.1).
@@ -108,6 +117,41 @@ enum TyKind {
     Enum(String),
     Option(Box<TyKind>),
     Result(Box<TyKind>, Box<TyKind>),
+}
+
+fn int_parts(ty: &TyKind) -> Option<(bool, u8)> {
+    match ty {
+        TyKind::I64 => Some((true, 64)),
+        TyKind::Int { signed, width } => Some((*signed, *width)),
+        _ => None,
+    }
+}
+
+fn int_bounds(ty: &TyKind) -> Option<(i128, i128)> {
+    let (signed, width) = int_parts(ty)?;
+    if signed {
+        let magnitude = 1i128 << (width - 1);
+        Some((-magnitude, magnitude - 1))
+    } else if width == 64 {
+        Some((0, u64::MAX as i128))
+    } else {
+        Some((0, (1i128 << width) - 1))
+    }
+}
+
+fn is_integer_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Int(_) | Expr::UInt(_))
+}
+
+fn literal_fits(expr: &Expr, ty: &TyKind) -> bool {
+    let Some((min, max)) = int_bounds(ty) else {
+        return false;
+    };
+    match expr {
+        Expr::Int(v) => (*v as i128) >= min && (*v as i128) <= max,
+        Expr::UInt(v) => (*v as i128) >= min && (*v as i128) <= max,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +194,8 @@ impl EnumInfo {
 }
 
 const RESERVED_TYPE_NAMES: &[&str] = &[
-    "i64", "Bool", "bool", "Unit", "str", "String", "Array", "Result", "Option",
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "Bool", "bool",
+    "Unit", "str", "String", "Array", "Result", "Option",
 ];
 
 fn resolve_ty(
@@ -161,6 +206,10 @@ fn resolve_ty(
 ) -> Result<TyKind> {
     match ty {
         Ty::I64 => Ok(TyKind::I64),
+        Ty::Int { signed, width } => Err(codegen_error(format!(
+            "outside the S0 subset: {what} has type `{}{width}` (integer widths other than `i64` are not supported in the S0 subset)",
+            if *signed { "i" } else { "u" }
+        ))),
         Ty::Bool => Ok(TyKind::Bool),
         Ty::Unit => Ok(TyKind::Unit),
         Ty::Str => Ok(TyKind::Str),
@@ -431,6 +480,13 @@ fn count_lets_stmt(stmt: &Stmt) -> usize {
         Stmt::Return(Some(e)) => count_lets_expr(e),
         Stmt::Return(None) => 0,
         Stmt::While { cond, body } => count_lets_expr(cond) + count_lets_block(body),
+        // Upper bound for hidden iterable/length/index/end slots plus
+        // the per-iteration binding (range form needs fewer).
+        Stmt::For {
+            iterable, body, ..
+        } => 4 + count_lets_expr(iterable) + count_lets_block(body),
+        Stmt::Defer(DeferBody::Expr(e)) => count_lets_expr(e),
+        Stmt::Defer(DeferBody::Block(b)) => count_lets_block(b),
         Stmt::Break | Stmt::Continue => 0,
         Stmt::ExprStmt(e) => count_lets_expr(e),
     }
@@ -464,6 +520,7 @@ fn count_lets_expr(expr: &Expr) -> usize {
             fields.iter().map(|(_, e)| count_lets_expr(e)).sum()
         }
         Expr::Unit => 0,
+        Expr::Range { lo, hi, .. } => count_lets_expr(lo) + count_lets_expr(hi),
         Expr::Fail(e) | Expr::Try(e) => count_lets_expr(e),
         Expr::Ctor { args, .. } => match args {
             CtorArgs::Unit => 0,
@@ -1572,6 +1629,12 @@ impl<'a> Compiler<'a> {
                 }
                 None => Err(codegen_error("`continue` outside a while loop")),
             },
+            Stmt::For { .. } => Err(codegen_error(
+                "outside the S0 subset: `for ... in` loops are not supported in the S0 subset",
+            )),
+            Stmt::Defer(_) => Err(codegen_error(
+                "`defer` is not supported in the S0 subset (outside the S0 subset)",
+            )),
             Stmt::ExprStmt(expr) => {
                 if let Expr::Call { name, args } = expr {
                     if name == "print" {
@@ -1752,6 +1815,14 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_r64_imm(RAX, *v);
                 Ok(())
             }
+            // Literals in (i64::MAX, u64::MAX] are only valid for a
+            // `u64` target, and `u64` is rejected by `resolve_ty`
+            // above (integer widths other than `i64` are outside
+            // the narrowed subset), so no context in gen_expr can
+            // accept one. Reject explicitly; never truncate to i64.
+            Expr::UInt(v) => Err(codegen_error(format!(
+                "outside the S0 subset: integer literal `{v}` exceeds `i64::MAX` (only valid for `u64`, and integer widths other than `i64` are rejected in the S0 subset)"
+            ))),
             Expr::Bool(b) => {
                 self.asm.mov_r64_imm(RAX, if *b { 1 } else { 0 });
                 Ok(())
@@ -1858,6 +1929,9 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             Expr::Block(b) => self.gen_block(ctx, b, true),
+            Expr::Range { .. } => Err(codegen_error(
+                "outside the S0 subset: range expressions are only supported as `for ... in` iterables, and `for ... in` is not supported in the S0 subset",
+            )),
         }
     }
 
@@ -2958,6 +3032,9 @@ impl<'a> Compiler<'a> {
     fn infer(&self, ctx: &FnCtx, expr: &Expr) -> Result<TyKind> {
         match expr {
             Expr::Int(_) => Ok(TyKind::I64),
+            Expr::UInt(v) => Err(codegen_error(format!(
+                "outside the S0 subset: integer literal `{v}` exceeds `i64::MAX` (only valid for `u64`, and integer widths other than `i64` are rejected in the S0 subset)"
+            ))),
             Expr::Bool(_) => Ok(TyKind::Bool),
             Expr::Str(_) => Ok(TyKind::Str),
             Expr::Var(name) => match lookup(ctx, name) {
@@ -3319,6 +3396,9 @@ impl<'a> Compiler<'a> {
                 let sty = self.infer(ctx, scrutinee)?;
                 self.infer_match(ctx, &sty, arms)
             }
+            Expr::Range { .. } => Err(codegen_error(
+                "outside the S0 subset: range expressions are not supported in the S0 subset",
+            )),
         }
     }
 
@@ -3429,6 +3509,11 @@ impl<'a> Compiler<'a> {
 fn vty_name(t: &TyKind) -> String {
     match t {
         TyKind::I64 => "i64".to_string(),
+        // Diagnostic naming only: `resolve_ty` rejects `Ty::Int`, so
+        // this kind is unreachable in accepted programs.
+        TyKind::Int { signed, width } => {
+            format!("{}{width}", if *signed { "i" } else { "u" })
+        }
         TyKind::Bool => "Bool".to_string(),
         TyKind::Unit => "()".to_string(),
         TyKind::Str => "str".to_string(),

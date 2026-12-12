@@ -1,0 +1,293 @@
+// Stage 1a: tiny x86-64 encoder over Buffer, restricted to the
+// requested subset: mov (imm/reg), add/sub (reg/reg and imm),
+// call (by name hash, rel32 fixup), ret, syscall, push/pop.
+// Byte-identical encodings to src/s0seed/src/asm.rs for the forms it
+// shares (same REX/ModRM choices), but implemented with + - * / %
+// only, because s0seed has no &, |, <<, >> operators.
+//
+// Registers: RAX=0 RCX=1 RDX=2 RBX=3 RSP=4 RBP=5 RSI=6 RDI=7
+//            R8=8 R9=9 R10=10 R11=11 R12=12 R13=13 R14=14 R15=15
+// Labels/fixups are keyed by name_hash (u32) rather than by string:
+// label and fixup tables are Buffers of u32-le pairs
+// [hash, offset] / [patch_pos, hash], 8 bytes per entry.
+// Sticky error codes in `err` (0 = none, first error wins):
+//   1 = register out of range 0..15
+//   2 = immediate out of imm32 range
+//   3 = duplicate label
+//   4 = undefined label at finish
+//   10 = underlying Buffer failed (full / out of range)
+// Every emitter takes Asm and returns the updated Asm (rebind it).
+
+struct Asm { code: Buffer, labs: Buffer, fixes: Buffer, err: i64 }
+
+fn name_hash(s: str) -> i64 {
+    let mut h: i64 = 0;
+    let mut i: i64 = 0;
+    while i < len(s) {
+        h = (h * 31 + s[i]) % 4294967296;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn asm_new() -> Asm {
+    return Asm { code: buf_new(), labs: buf_new(), fixes: buf_new(), err: 0 };
+}
+
+fn asm_fail(a: Asm, code: i64) -> Asm {
+    let mut out: Asm = a;
+    if out.err == 0 {
+        out.err = code;
+    }
+    return out;
+}
+
+fn reg_ok(r: i64) -> Bool {
+    return r >= 0 && r <= 15;
+}
+
+fn rex_byte(want_r: Bool, want_b: Bool) -> i64 {
+    let mut r: i64 = 72;
+    if want_r {
+        r = r + 4;
+    }
+    if want_b {
+        r = r + 1;
+    }
+    return r;
+}
+
+fn modrm_rr(reg: i64, rm: i64) -> i64 {
+    return 192 + (reg % 8) * 8 + (rm % 8);
+}
+
+fn imm32_ok(v: i64) -> Bool {
+    return v >= 0 - 2147483648 && v < 2147483648;
+}
+
+fn asm_emit(a: Asm, byte: i64) -> Asm {
+    let mut out: Asm = a;
+    out.code = buf_push(out.code, byte);
+    if out.code.err != 0 {
+        out = asm_fail(out, 10);
+    }
+    return out;
+}
+
+fn asm_emit_u32(a: Asm, v: i64) -> Asm {
+    let mut out: Asm = a;
+    out.code = buf_push_u32_le(out.code, v);
+    if out.code.err != 0 {
+        out = asm_fail(out, 10);
+    }
+    return out;
+}
+
+fn asm_emit_u64(a: Asm, v: i64) -> Asm {
+    let mut out: Asm = a;
+    out.code = buf_push_u64_le(out.code, v);
+    if out.code.err != 0 {
+        out = asm_fail(out, 10);
+    }
+    return out;
+}
+
+fn asm_find_label(labs: Buffer, h: i64) -> i64 {
+    let mut i: i64 = 0;
+    while i + 8 <= labs.len {
+        if buf_u32_le(labs, i) == h {
+            return buf_u32_le(labs, i + 4);
+        }
+        i = i + 8;
+    }
+    return 0 - 1;
+}
+
+fn asm_put_pair(a: Asm, which: i64, first: i64, second: i64) -> Asm {
+    // which: 0 = labs, 1 = fixes
+    let mut out: Asm = a;
+    if which == 0 {
+        out.labs = buf_push_u32_le(out.labs, first);
+        out.labs = buf_push_u32_le(out.labs, second);
+        if out.labs.err != 0 {
+            out = asm_fail(out, 10);
+        }
+    } else {
+        out.fixes = buf_push_u32_le(out.fixes, first);
+        out.fixes = buf_push_u32_le(out.fixes, second);
+        if out.fixes.err != 0 {
+            out = asm_fail(out, 10);
+        }
+    }
+    return out;
+}
+
+// mov r64, imm32 (sign-extended C7 form when imm fits i32, matching
+// s0seed asm.rs; otherwise the imm64 B8+r movabs form).
+fn asm_mov_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(reg) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_byte(false, reg >= 8));
+    if imm32_ok(imm) {
+        out = asm_emit(out, 199);
+        out = asm_emit(out, modrm_rr(0, reg));
+        out = asm_emit_u32(out, imm);
+    } else {
+        out = asm_emit(out, 184 + (reg % 8));
+        out = asm_emit_u64(out, imm);
+    }
+    return out;
+}
+
+fn asm_mov_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(dst) || !reg_ok(src) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_byte(src >= 8, dst >= 8));
+    out = asm_emit(out, 137);
+    out = asm_emit(out, modrm_rr(src, dst));
+    return out;
+}
+
+fn asm_add_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(dst) || !reg_ok(src) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_byte(src >= 8, dst >= 8));
+    out = asm_emit(out, 1);
+    out = asm_emit(out, modrm_rr(src, dst));
+    return out;
+}
+
+fn asm_sub_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(dst) || !reg_ok(src) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_byte(src >= 8, dst >= 8));
+    out = asm_emit(out, 41);
+    out = asm_emit(out, modrm_rr(src, dst));
+    return out;
+}
+
+fn asm_alu_r64_imm(a: Asm, reg: i64, imm: i64, ext: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(reg) {
+        return asm_fail(out, 1);
+    }
+    if imm >= 0 - 128 && imm <= 127 {
+        out = asm_emit(out, rex_byte(false, reg >= 8));
+        out = asm_emit(out, 131);
+        out = asm_emit(out, modrm_rr(ext, reg));
+        out = asm_emit(out, byte_mod(imm));
+    } else if imm32_ok(imm) {
+        out = asm_emit(out, rex_byte(false, reg >= 8));
+        out = asm_emit(out, 129);
+        out = asm_emit(out, modrm_rr(ext, reg));
+        out = asm_emit_u32(out, imm);
+    } else {
+        out = asm_fail(out, 2);
+    }
+    return out;
+}
+
+fn asm_add_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
+    return asm_alu_r64_imm(a, reg, imm, 0);
+}
+
+fn asm_sub_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
+    return asm_alu_r64_imm(a, reg, imm, 5);
+}
+
+fn asm_push_r64(a: Asm, reg: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(reg) {
+        return asm_fail(out, 1);
+    }
+    if reg >= 8 {
+        out = asm_emit(out, 65);
+    }
+    out = asm_emit(out, 80 + (reg % 8));
+    return out;
+}
+
+fn asm_pop_r64(a: Asm, reg: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(reg) {
+        return asm_fail(out, 1);
+    }
+    if reg >= 8 {
+        out = asm_emit(out, 65);
+    }
+    out = asm_emit(out, 88 + (reg % 8));
+    return out;
+}
+
+fn asm_push_imm(a: Asm, imm: i64) -> Asm {
+    let mut out: Asm = a;
+    if imm >= 0 - 128 && imm <= 127 {
+        out = asm_emit(out, 106);
+        out = asm_emit(out, byte_mod(imm));
+    } else if imm32_ok(imm) {
+        out = asm_emit(out, 104);
+        out = asm_emit_u32(out, imm);
+    } else {
+        out = asm_fail(out, 2);
+    }
+    return out;
+}
+
+fn asm_label(a: Asm, h: i64) -> Asm {
+    let mut out: Asm = a;
+    if asm_find_label(out.labs, h) >= 0 {
+        return asm_fail(out, 3);
+    }
+    out = asm_put_pair(out, 0, h, buf_len(out.code));
+    return out;
+}
+
+// call rel32 to the label with hash h (patched by asm_finish).
+fn asm_call(a: Asm, h: i64) -> Asm {
+    let mut out: Asm = a;
+    let mut pos: i64 = buf_len(out.code) + 1;
+    out = asm_emit(out, 232);
+    out = asm_emit_u32(out, 0);
+    out = asm_put_pair(out, 1, pos, h);
+    return out;
+}
+
+fn asm_ret(a: Asm) -> Asm {
+    return asm_emit(a, 195);
+}
+
+fn asm_syscall(a: Asm) -> Asm {
+    let mut out: Asm = a;
+    out = asm_emit(out, 15);
+    out = asm_emit(out, 5);
+    return out;
+}
+
+// Patch all call fixups. Sets err=4 if any label is undefined.
+fn asm_finish(a: Asm) -> Asm {
+    let mut out: Asm = a;
+    let mut i: i64 = 0;
+    while i + 8 <= out.fixes.len {
+        let mut pos: i64 = buf_u32_le(out.fixes, i);
+        let mut h: i64 = buf_u32_le(out.fixes, i + 4);
+        let mut target: i64 = asm_find_label(out.labs, h);
+        if target < 0 {
+            out = asm_fail(out, 4);
+        } else {
+            out.code = buf_patch_u32_le(out.code, pos, target - (pos + 4));
+            if out.code.err != 0 {
+                out = asm_fail(out, 10);
+            }
+        }
+        i = i + 8;
+    }
+    return out;
+}

@@ -1712,7 +1712,10 @@ impl<'a> Lexer<'a> {
 
     /// Scan one `{expr}` hole; `pos` is at the opening `{`.
     /// The expression is brace-matched (honouring nested string / char /
-    /// byte-string literals) but not tokenised here — see [`lex_fragment`].
+    /// byte-string literals and `//` / `/* … */` comments, so braces
+    /// inside comments do not count) but not tokenised here — see
+    /// [`lex_fragment`]. A `b` that continues an identifier is not a
+    /// byte-string start (token-boundary rule, as in `next_token`).
     fn scan_hole(&mut self, depth: usize) -> Result<StrPart, LexError> {
         let open = self.pos;
         if depth >= MAX_INTERP_DEPTH {
@@ -1751,7 +1754,40 @@ impl<'a> Lexer<'a> {
                 '\'' => {
                     self.scan_char_literal()?;
                 }
-                'b' if self.peek2() == Some('"') => {
+                '/' if self.peek2() == Some('/') => {
+                    // Line comment to LF (excluded) or EOF: braces and
+                    // quotes inside it must not affect hole matching.
+                    self.pos += 2;
+                    while let Some(ch) = self.peek() {
+                        if ch == '\n' {
+                            break;
+                        }
+                        self.bump();
+                    }
+                }
+                '/' if self.peek2() == Some('*') => {
+                    // Block comment, first `*/` closes (non-nested, as
+                    // in `skip_trivia`).
+                    let cstart = self.pos;
+                    self.pos += 2;
+                    match self.src[self.pos..].find("*/") {
+                        Some(rel) => {
+                            self.pos += rel + 2;
+                        }
+                        None => {
+                            self.pos = self.src.len();
+                            return Err(self.err(
+                                LexCode::UnterminatedBlockComment,
+                                cstart,
+                                self.pos,
+                                "unterminated block comment (first */ closes; block comments do not nest)",
+                            ));
+                        }
+                    }
+                }
+                'b' if self.peek2() == Some('"')
+                    && !matches!(self.prev_char(), Some(p) if is_xid_continue(p)) =>
+                {
                     let bpos = self.pos;
                     self.bump(); // 'b'
                     self.scan_byte_string(bpos)?;

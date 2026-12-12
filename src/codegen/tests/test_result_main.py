@@ -80,6 +80,11 @@ class TestResultMain(unittest.TestCase):
             'fn main() -> Result<Unit, str> !{} { print("before"); '
             'fail "no"; }', b"before\n", 1)
 
+    def test_main_prints_str_value(self):
+        self.assert_run(
+            'fn main() -> Result<Unit, str> !{} { let s: str = "hi"; '
+            'print(s); Ok(()) }', b"hi\n", 0)
+
     def test_legacy_i64_main_unchanged(self):
         self.assert_run('fn main() -> i64 { print("bye"); return 3; }',
                         b"bye\n", 3)
@@ -198,11 +203,6 @@ class TestResultRejection(unittest.TestCase):
             'fn f() -> Result<i64, i64> !{} { Ok(1) } '
             'fn main() -> Result<Unit, str> !{} { let v = f()?; Ok(()) }',
             "Err type", "Result")
-
-    def test_print_str_variable_rejected(self):
-        self.assert_codegen_error(
-            'fn main() -> Result<Unit, str> !{} { let s: str = "hi"; '
-            'print(s); Ok(()) }', "print")
 
     def test_composite_non_result_main_still_rejected(self):
         self.assert_codegen_error(

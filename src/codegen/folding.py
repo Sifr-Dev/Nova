@@ -218,8 +218,9 @@ def fold_expr(expr):
         return _node(_A.If, expr, cond, expr.then_body, expr.else_body)
 
     if isinstance(expr, _A.Call):
-        return _node(_A.Call, expr, expr.callee,
-                     [fold_expr(a) for a in expr.args])
+        return _A.Call(expr.callee, [fold_expr(a) for a in expr.args],
+                       getattr(expr, "line", 0), getattr(expr, "col", 0),
+                       list(getattr(expr, "type_args", []) or []))
 
     return expr
 

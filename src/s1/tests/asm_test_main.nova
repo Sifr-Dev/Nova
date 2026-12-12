@@ -1,0 +1,97 @@
+// Stage 1 test driver (fragment, NOT a standalone program).
+//
+// s0seed accepts exactly one input file and has no modules/`use`,
+// so build the test program by concatenation in this order:
+//   cat buffer.nova asm.nova elf.nova tests/asm_test_main.nova > /tmp/s1_test.nova
+//   s0seed /tmp/s1_test.nova -o /tmp/s1_test && /tmp/s1_test
+//
+// Output layout (one value per line):
+//   a.err, len(code), "CODE", <code bytes decimal>
+//   elf.err, elf_validate(elf), "ELF", <elf bytes decimal>
+//   c.err, "ENC", <encoding-snippet bytes decimal>
+//   validate(corrupted elf)   (expect 12: e_type mutated at offset 16)
+//   buf err/len after pushing 256   (expect 1 then 0)
+//   buf_cap
+//   duplicate-label err, undefined-label err, bad-register err,
+//   bad-immediate err, code len after bad register
+//                                   (expect 3, 4, 1, 0, 2)
+
+fn print_bytes(b: Buffer) {
+    let mut i: i64 = 0;
+    while i < b.len {
+        print(buf_get(b, i));
+        i = i + 1;
+    }
+}
+
+fn main() {
+    // Seed asm.rs answer-42 vector:
+    // _start: call answer; mov rdi, rax; mov rax, 60; syscall
+    // answer: mov rax, 42; ret
+    let mut a: Asm = asm_new();
+    a = asm_label(a, name_hash("_start"));
+    a = asm_call(a, name_hash("answer"));
+    a = asm_mov_r64_r64(a, 7, 0);
+    a = asm_mov_r64_imm(a, 0, 60);
+    a = asm_syscall(a);
+    a = asm_label(a, name_hash("answer"));
+    a = asm_mov_r64_imm(a, 0, 42);
+    a = asm_ret(a);
+    a = asm_finish(a);
+    print(a.err);
+    print(buf_len(a.code));
+    print("CODE");
+    print_bytes(a.code);
+
+    let mut elf: Buffer = elf_wrap_checked(a.code, 0);
+    print(elf.err);
+    print(elf_validate(elf));
+    print("ELF");
+    print_bytes(elf);
+
+    // Encoding snippet for the rest of the subset (bytes only,
+    // never executed): push/pop reg, push imm, add/sub reg, add/sub
+    // imm (imm8 and imm32 forms), mov to/from extended registers.
+    let mut c: Asm = asm_new();
+    c = asm_push_r64(c, 5);
+    c = asm_pop_r64(c, 5);
+    c = asm_push_imm(c, 42);
+    c = asm_add_r64_r64(c, 0, 1);
+    c = asm_sub_r64_r64(c, 0, 1);
+    c = asm_add_r64_imm(c, 0, 1);
+    c = asm_sub_r64_imm(c, 0, 300);
+    c = asm_mov_r64_imm(c, 8, 42);
+    c = asm_mov_r64_r64(c, 8, 15);
+    print(c.err);
+    print("ENC");
+    print_bytes(c.code);
+
+    let mut bad: Buffer = elf;
+    bad = buf_set(bad, 16, 3);
+    print(elf_validate(bad));
+
+    let mut t: Buffer = buf_new();
+    t = buf_push(t, 256);
+    print(t.err);
+    print(buf_len(t));
+    print(buf_cap(t));
+
+    let mut d: Asm = asm_new();
+    d = asm_label(d, name_hash("x"));
+    d = asm_label(d, name_hash("x"));
+    print(d.err);
+
+    let mut e: Asm = asm_new();
+    e = asm_call(e, name_hash("nope"));
+    e = asm_finish(e);
+    print(e.err);
+
+    let mut f: Asm = asm_new();
+    f = asm_mov_r64_imm(f, 16, 1);
+    print(f.err);
+    print(buf_len(f.code));
+
+    let mut g: Asm = asm_new();
+    g = asm_add_r64_imm(g, 0, 3000000000);
+    print(g.err);
+}

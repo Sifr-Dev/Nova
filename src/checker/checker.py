@@ -1048,7 +1048,7 @@ class Checker:
                        f"fn {display_name!r} returns {sig.ret} but its body has no "
                        f"tail value and does not end in return/fail", decl.body)
         # A fn with no `!{...}` written has no declared set to check
-        # against (effects=None, as in mir/lower.py): inferred effects are
+        # against (has_effect_set=False): inferred effects are
         # recorded but not enforced. Corpus entry points (`fn main() {}`)
         # use this form; annotated fns keep inferred-subset-declared.
         if sig.has_effect_set:

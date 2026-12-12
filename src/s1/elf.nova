@@ -1,0 +1,220 @@
+// Stage 1a: strict-profile ELF64 wrap (base 0x400000), replicating
+// src/s0seed/src/elf.rs / tools/elf_emitter.py byte-for-byte:
+// ET_EXEC, EM_X86_64, e_phoff=64, two phdrs (one R+X PT_LOAD over
+// the whole file at 0x400000, one empty RW PT_GNU_STACK), no
+// sections/notes/interp, header+phdrs = 176 bytes, code follows.
+//
+// elf_wrap returns a Buffer whose `err` field is set instead of
+// failing (1 = empty code, 2 = entry_offset outside code or a
+// Buffer overflow propagated from buf_push, 22 = self-check failed
+// for the checked variant). elf_validate returns 0 on success, else
+// the distinct
+// check number that failed (see sequential returns below).
+
+fn elf_base() -> i64 {
+    return 4194304;
+}
+
+fn elf_wrap(code: Buffer, entry_offset: i64) -> Buffer {
+    let mut out: Buffer = buf_new();
+    if buf_len(code) == 0 {
+        out.err = 1;
+        return out;
+    }
+    if entry_offset < 0 || entry_offset >= buf_len(code) {
+        out.err = 2;
+        return out;
+    }
+    let mut total: i64 = 176 + buf_len(code);
+    let mut entry: i64 = elf_base() + 176 + entry_offset;
+    // e_ident
+    out = buf_push(out, 127);
+    out = buf_push(out, 69);
+    out = buf_push(out, 76);
+    out = buf_push(out, 70);
+    out = buf_push(out, 2);
+    out = buf_push(out, 1);
+    out = buf_push(out, 1);
+    out = buf_push(out, 0);
+    out = buf_push(out, 0);
+    out = buf_push(out, 0);
+    out = buf_push(out, 0);
+    out = buf_push(out, 0);
+    out = buf_push(out, 0);
+    out = buf_push(out, 0);
+    out = buf_push(out, 0);
+    out = buf_push(out, 0);
+    // rest of ehdr
+    out = buf_push_u16_le(out, 2);
+    out = buf_push_u16_le(out, 62);
+    out = buf_push_u32_le(out, 1);
+    out = buf_push_u64_le(out, entry);
+    out = buf_push_u64_le(out, 64);
+    out = buf_push_u64_le(out, 0);
+    out = buf_push_u32_le(out, 0);
+    out = buf_push_u16_le(out, 64);
+    out = buf_push_u16_le(out, 56);
+    out = buf_push_u16_le(out, 2);
+    out = buf_push_u16_le(out, 0);
+    out = buf_push_u16_le(out, 0);
+    out = buf_push_u16_le(out, 0);
+    // phdr[0]: PT_LOAD R+X whole file (type 1, flags R|X = 5)
+    out = buf_push_u32_le(out, 1);
+    out = buf_push_u32_le(out, 5);
+    out = buf_push_u64_le(out, 0);
+    out = buf_push_u64_le(out, elf_base());
+    out = buf_push_u64_le(out, elf_base());
+    out = buf_push_u64_le(out, total);
+    out = buf_push_u64_le(out, total);
+    out = buf_push_u64_le(out, 4096);
+    // phdr[1]: PT_GNU_STACK RW, empty (type 0x6474e551, flags R|W = 6)
+    out = buf_push_u32_le(out, 1685382481);
+    out = buf_push_u32_le(out, 6);
+    out = buf_push_u64_le(out, 0);
+    out = buf_push_u64_le(out, 0);
+    out = buf_push_u64_le(out, 0);
+    out = buf_push_u64_le(out, 0);
+    out = buf_push_u64_le(out, 0);
+    out = buf_push_u64_le(out, 16);
+    out = buf_append(out, code);
+    if out.err == 0 {
+        if buf_len(out) != 176 + buf_len(code) {
+            out.err = 3;
+        }
+    }
+    return out;
+}
+
+fn elf_wrap_checked(code: Buffer, entry_offset: i64) -> Buffer {
+    let mut out: Buffer = elf_wrap(code, entry_offset);
+    if out.err == 0 {
+        if elf_validate(out) != 0 {
+            out.err = 22;
+        }
+    }
+    return out;
+}
+
+fn elf_validate(b: Buffer) -> i64 {
+    if buf_len(b) < 176 {
+        return 1;
+    }
+    if buf_get(b, 0) != 127 {
+        return 2;
+    }
+    if buf_get(b, 1) != 69 {
+        return 3;
+    }
+    if buf_get(b, 2) != 76 {
+        return 4;
+    }
+    if buf_get(b, 3) != 70 {
+        return 5;
+    }
+    if buf_get(b, 4) != 2 {
+        return 6;
+    }
+    if buf_get(b, 5) != 1 {
+        return 7;
+    }
+    if buf_get(b, 6) != 1 {
+        return 8;
+    }
+    if buf_get(b, 7) != 0 {
+        return 9;
+    }
+    if buf_get(b, 8) != 0 {
+        return 10;
+    }
+    let mut i: i64 = 9;
+    while i < 16 {
+        if buf_get(b, i) != 0 {
+            return 11;
+        }
+        i = i + 1;
+    }
+    if buf_u16_le(b, 16) != 2 {
+        return 12;
+    }
+    if buf_u16_le(b, 18) != 62 {
+        return 13;
+    }
+    if buf_u32_le(b, 20) != 1 {
+        return 14;
+    }
+    let mut entry: i64 = buf_u64_le(b, 24);
+    if entry < elf_base() + 176 {
+        return 15;
+    }
+    if entry >= elf_base() + buf_len(b) {
+        return 16;
+    }
+    if buf_u64_le(b, 32) != 64 {
+        return 17;
+    }
+    if buf_u64_le(b, 40) != 0 {
+        return 18;
+    }
+    if buf_u32_le(b, 48) != 0 {
+        return 19;
+    }
+    if buf_u16_le(b, 52) != 64 {
+        return 20;
+    }
+    if buf_u16_le(b, 54) != 56 {
+        return 21;
+    }
+    if buf_u16_le(b, 56) != 2 {
+        return 22;
+    }
+    if buf_u16_le(b, 58) != 0 {
+        return 23;
+    }
+    if buf_u16_le(b, 60) != 0 {
+        return 24;
+    }
+    if buf_u16_le(b, 62) != 0 {
+        return 25;
+    }
+    if buf_u32_le(b, 64) != 1 {
+        return 26;
+    }
+    if buf_u32_le(b, 68) != 5 {
+        return 27;
+    }
+    if buf_u64_le(b, 72) != 0 {
+        return 28;
+    }
+    if buf_u64_le(b, 80) != elf_base() {
+        return 29;
+    }
+    if buf_u64_le(b, 88) != elf_base() {
+        return 30;
+    }
+    if buf_u64_le(b, 96) != buf_len(b) {
+        return 31;
+    }
+    if buf_u64_le(b, 104) != buf_len(b) {
+        return 32;
+    }
+    if buf_u64_le(b, 112) != 4096 {
+        return 33;
+    }
+    if buf_u32_le(b, 120) != 1685382481 {
+        return 34;
+    }
+    if buf_u32_le(b, 124) != 6 {
+        return 35;
+    }
+    let mut j: i64 = 128;
+    while j < 168 {
+        if buf_u64_le(b, j) != 0 {
+            return 36;
+        }
+        j = j + 8;
+    }
+    if buf_u64_le(b, 168) != 16 {
+        return 37;
+    }
+    return 0;
+}

@@ -1,5 +1,8 @@
-"""Codegen-local extended frontend additions: array literals,
-indexing, `Array[T, N]` types, ranges, and `for` loops.
+"""Codegen-local extended frontend: sequences, interpolation and loops.
+
+In addition to array literals/indexing, `Array[T, N]` types and ranges,
+this frontend preserves interpolation holes, char literals and Tensor
+multi-indices for the direct-ELF subset.
 
 Structs, enums, leading-dot constructors and `match` are parsed by
 the checker parser itself (``checker.parser`` / ``checker.ast_nodes``:
@@ -12,7 +15,7 @@ the forms below at its validation boundary. Range iterations
 (``for i in lo..hi``) are still outside the checker subset, so
 programs using them fail checker parsing and are retried here. This
 parser subclasses the checker parser (inheriting fn/block/statement
-parsing and SV201/SV203 termination) and overrides only
+parsing and SV201/SV203 termination) and overrides tokenization plus
 ``parse_type``, ``_parse_block_item``, ``_postfix_tail`` and
 ``_primary``.
 
@@ -32,12 +35,12 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from checker import ast_nodes as _A  # noqa: E402
-from checker.lexer import ParseError  # noqa: E402
+from checker.lexer import KEYWORDS, ParseError, Token  # noqa: E402
 from checker.parser import Parser as _CheckerParser  # noqa: E402
 
 __all__ = [
-    "ArrayLit", "ArrayType", "For", "Index", "RangeExpr",
-    "parse_extended",
+    "ArrayLit", "ArrayType", "CharLit", "For", "Index", "InterpStr",
+    "RangeExpr", "TensorIndex", "parse_extended",
 ]
 
 
@@ -65,6 +68,28 @@ class Index:
 
 
 @dataclass
+class TensorIndex:
+    base: object = None
+    indices: list = field(default_factory=list)
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
+class InterpStr:
+    parts: list = field(default_factory=list)  # StrLit segments + hole exprs
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
+class CharLit:
+    value: str = ""
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
 class RangeExpr:
     start: object = None
     end: object = None
@@ -83,6 +108,27 @@ class For:
 
 
 class _ExtendedParser(_CheckerParser):
+    def __init__(self, source: str):
+        # The checker lexer treats interpolation as plain text. Reuse the
+        # oracle's hole-aware lexer, adapting its tokens to the checker parser
+        # (and its ParseError type) without changing the shared frontends.
+        from oracle.lexer import ParseError as OracleParseError, tokenize
+        try:
+            raw = tokenize(source)
+        except OracleParseError as e:
+            raise ParseError(e.message, e.line, e.col, "SV205") from None
+        source_lines = source.splitlines()
+        self.toks = []
+        for tok in raw:
+            kind = tok.text if tok.text in KEYWORDS else tok.kind
+            if (kind == "STRING" and 0 < tok.line <= len(source_lines)
+                    and 0 < tok.col <= len(source_lines[tok.line - 1])
+                    and source_lines[tok.line - 1][tok.col - 1] == "'"):
+                kind = "CHAR"
+            self.toks.append(Token(kind, tok.text, tok.line, tok.col, tok.value))
+        self.pos = 0
+        self._ban_struct_lit_once = False
+
     def parse_type(self):
         t = self.peek()
         if (self.at("IDENT") and t.text == "Array"
@@ -137,7 +183,7 @@ class _ExtendedParser(_CheckerParser):
             return self._parse_for()
         expr = self.parse_expr()
         if self.eat("="):
-            if not (isinstance(expr, (_A.Var, _A.Field, Index))
+            if not (isinstance(expr, (_A.Var, _A.Field, Index, TensorIndex))
                     or (isinstance(expr, _A.Unary) and expr.op == "*")):
                 self.error("assignment place must be a variable, field, "
                            "index, or *place (subset)")
@@ -180,26 +226,40 @@ class _ExtendedParser(_CheckerParser):
     def _postfix_tail(self, expr):
         while True:
             if self.at("("):
-                t = self.peek(); self.pos += 1
-                args = []
-                if not self.at(")"):
-                    while True:
-                        args.append(self.parse_expr())
-                        if not self.eat(","):
-                            break
-                self.expect(")")
-                expr = _A.Call(expr, args, t.line, t.col)
+                t = self.peek()
+                args = self._parse_call_args()
+                expr = _A.Call(expr, args, t.line, t.col,
+                               list(getattr(expr, "type_args", []) or []))
             elif self.eat("."):
                 name = self.expect("IDENT")
                 expr = _A.Field(expr, name.text, name.line, name.col)
             elif self.at("["):
+                if isinstance(expr, _A.Var):
+                    if expr.name == "reshape_checked":
+                        t = self.expect("[")
+                        target = self._parse_type_arg()
+                        self.expect("]")
+                        args = self._parse_call_args()
+                        expr = _A.Call(expr, args, t.line, t.col, [target])
+                        continue
+                    call = self._try_square_generic_call(expr)
+                    if call is not None:
+                        expr = call
+                        continue
                 t = self.peek(); self.pos += 1
-                index = self.parse_expr()
-                if self.at("..") or self.at("..="):
-                    self.error("slices are outside the codegen subset "
-                               "(single index only)")
+                indices = []
+                if not self.at("]"):
+                    while True:
+                        indices.append(self.parse_expr())
+                        if not self.eat(","):
+                            break
+                        if self.at("]"):
+                            break
                 self.expect("]")
-                expr = Index(expr, index, t.line, t.col)
+                if len(indices) == 1:
+                    expr = Index(expr, indices[0], t.line, t.col)
+                else:
+                    expr = TensorIndex(expr, indices, t.line, t.col)
             elif self.at("?"):
                 t = self.peek(); self.pos += 1
                 expr = _A.Try(expr, t.line, t.col)
@@ -207,6 +267,27 @@ class _ExtendedParser(_CheckerParser):
                 return expr
 
     def _primary(self):
+        if self.at("CHAR"):
+            tok = self.expect("CHAR")
+            return CharLit(tok.value, tok.line, tok.col)
+        if self.at("STRING") and type(self.peek().value) is list:
+            tok = self.expect("STRING")
+            parts = []
+            for part in tok.value:
+                if type(part) is str:
+                    parts.append(_A.StrLit(part, tok.line, tok.col))
+                    continue
+                try:
+                    sub = _ExtendedParser(part[1])
+                    expr = sub.parse_expr()
+                    if not sub.at("EOF"):
+                        raise ParseError("unexpected tokens in interpolation hole",
+                                         tok.line, tok.col, "SV205")
+                except ParseError as e:
+                    raise ParseError(f"bad interpolation hole: {e.message}",
+                                     tok.line, tok.col, "SV205") from None
+                parts.append(expr)
+            return InterpStr(parts, tok.line, tok.col)
         if self.at("["):
             open_tok = self.expect("[")
             elems = []

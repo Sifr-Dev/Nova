@@ -24,7 +24,7 @@ p50 = median (`p50_ms` column).
 | file | generator | what it actually compares | generated |
 |---|---|---|---|
 | [`RESULTS.md`](RESULTS.md) | `python3 bench/compare.py` | Nova **oracle** (`src/oracle`, Python tree-walk interpreter) vs CPython vs Rust (compiled, batch-timed internally). Plus hand-assembled ELF hello startup. | 2026-12-11T01:15:34Z |
-| [`CODEGEN-RESULTS.md`](CODEGEN-RESULTS.md) | `python3 bench/compare_codegen.py` | Naive subset **codegen** (`src/codegen`, real x86-64 ELF) vs Rust `-O2`, batched compute rows (primary). Single-shot rows are startup-dominated (secondary). | 2026-12-11T02:33:58Z |
+| [`CODEGEN-RESULTS.md`](CODEGEN-RESULTS.md) | `python3 bench/compare_codegen.py` | Naive subset **codegen** (`src/codegen`, real x86-64 ELF) vs Rust `-O2`, batched compute rows (primary). Single-shot rows are startup-dominated (secondary). | 2026-12-12T05:43:33Z |
 | [`COMPILE-RESULTS.md`](COMPILE-RESULTS.md) | `python3 bench/compare_compile.py` | Compile time: Nova checker parse / parse+check / codegen (in-process, startup excluded) and subprocess walls (`python3 -m checker` / `-m codegen` / `rustc -O2`), vs startup floors. | 2026-12-11T03:48:19Z |
 | [`SCALING-RESULTS.md`](SCALING-RESULTS.md) | `python3 bench/scaling.py` | Parse / check / codegen vs program size (100 / 1k / 10k lines; in-process and subprocess-wall tables kept separate). | 2026-12-11T06:48:13Z |
 | [`INCREMENTAL-RESULTS.md`](INCREMENTAL-RESULTS.md) | `python3 bench/compare_incremental.py` | No-cache checker vs incremental cache (warm, and 1-file edit) over a 100-file corpus, in-process. | 2026-12-11T07:01:54Z |
@@ -93,31 +93,38 @@ invocation, one checksum print; p50 = wall/reps per workload).
 The codegen is naive by design: locals/params in `[rbp - slot]`
 stack slots, `push`/`pop` spill around every binary right-hand
 side, results through RAX/RCX, runtime itoa for `print`, no
-register allocation, no inlining, no optimisation. Rust is
-`rustc -C opt-level=2` with `black_box` per call.
+register allocation, no inlining. The `-O0` rows have no
+optimisation at all; the `-O1` rows add literal constant folding
+plus binary-op peepholes (immediate/simple RHS without the spill)
+only. Rust is `rustc -C opt-level=2` with `black_box` per call.
 
-| benchmark | p50_ms |
-|---|---:|
-| fib22 x200 - Nova codegen (naive ELF, per-workload) | 0.1181 |
-| fib22 x200 - Rust -O2 (per-workload, batch-averaged) | 0.0461 |
-| loopsum50k x1000 - Nova codegen (naive ELF, per-workload) | 0.0580 |
-| loopsum50k x1000 - Rust -O2 (per-workload, batch-averaged) | 0.0067 |
+| benchmark | p50_ms | p95_ms |
+|---|---:|---:|
+| fib22 x200 - Nova codegen -O0 (naive ELF, per-workload) | 0.1132 | 0.1160 |
+| fib22 x200 - Nova codegen -O1 (fold+peephole, per-workload) | 0.1112 | 0.1160 |
+| fib22 x200 - Rust -O2 (per-workload, batch-averaged) | 0.0454 | 0.0484 |
+| loopsum50k x1000 - Nova codegen -O0 (naive ELF, per-workload) | 0.0589 | 0.0625 |
+| loopsum50k x1000 - Nova codegen -O1 (fold+peephole, per-workload) | 0.0457 | 0.0473 |
+| loopsum50k x1000 - Rust -O2 (per-workload, batch-averaged) | 0.0067 | 0.0073 |
 
-File-quoted descriptive ratios: fib batched Nova codegen p50 was
-**2.56x** the Rust -O2 p50 (shorthand: ~2.6x slower); loopsum
-batched was **8.66x** the Rust -O2 p50 (shorthand: ~8.6x slower).
-These measure current codegen maturity against an optimising
-compiler, not Nova language performance.
+File-quoted descriptive ratios: fib batched Nova codegen -O0 p50
+was **2.49x** the Rust -O2 p50 (shorthand: ~2.5x slower); -O1 was
+**2.45x** and 1.02x faster than its own -O0 in the same run.
+Loopsum batched -O0 was **8.79x** the Rust -O2 p50 (shorthand:
+~8.8x slower); -O1 was **6.81x** and 1.29x faster than its own
+-O0. These measure current codegen maturity against an
+optimising compiler, not Nova language performance.
 
 Batched invocation walls (startup inspection; p50 = per-workload
-x reps): fib22 batch wall - Nova codegen 23.6282 ms, Rust -O2
-9.2126 ms; loopsum50k batch wall - Nova codegen 57.9891 ms,
-Rust -O2 6.6928 ms.
+x reps): fib22 batch wall - Nova codegen -O0 22.6329 ms, -O1
+22.2362 ms, Rust -O2 9.0843 ms; loopsum50k batch wall - Nova
+codegen -O0 58.9113 ms, -O1 45.6631 ms, Rust -O2 6.7033 ms.
 
-Single-shot rows exist in the file (fib22: Nova 0.3676 ms vs
-Rust 0.8728 ms; loopsum50k: Nova 0.2736 ms vs Rust 0.7778 ms) but
-are **startup-dominated** (static ~0.5 KB Nova ELF vs dynamically
-linked ~0.4 MB Rust PIE) and must not be quoted as compute ratios.
+Single-shot rows exist in the file (fib22: Nova -O0 0.3374 ms,
+-O1 0.3484 ms vs Rust 0.8041 ms; loopsum50k: Nova -O0 0.2652 ms,
+-O1 0.2419 ms vs Rust 0.7350 ms) but are **startup-dominated**
+(static ~0.5 KB Nova ELF vs dynamically linked ~0.4 MB Rust PIE)
+and must not be quoted as compute ratios.
 
 ### 3. `COMPILE-RESULTS.md` -- compile wall dominated by startup
 
@@ -276,7 +283,8 @@ sections are authoritative; this is a summary.
 - **Codegen != production compiler** (`CODEGEN-RESULTS.md`):
   naive i64-only subset (<= 6 params, direct calls/recursion),
   stack slots + spill-everywhere, no register allocation, no
-  inlining, no optimisation. Its arithmetic has **no
+  inlining; `-O0` has no optimisation and `-O1` adds only literal
+  constant folding + spill peepholes. Its arithmetic has **no
   checked-overflow traps** (unlike oracle/spec), so its numbers
   are optimistic relative to spec semantics; no workload here
   overflows i64, so checksums are unaffected.
@@ -321,8 +329,8 @@ need, at minimum:
    `[rbp - slot]` stack slot and every binary RHS pays a
    `push`/`pop` spill through RAX/RCX. Removing that memory
    traffic is the largest known gap vs `-O2` output; until it
-   exists, the 2.56x / 8.66x batched gaps above are expected,
-   not anomalous.
+   exists, the 2.49x / 8.79x batched (-O0) gaps above are
+   expected, not anomalous.
 3. **Inlining (and comparable optimisation).** Rust -O2 inlines
    small callees (e.g. the batched `loopsum` fn) and may
    strength-reduce/vectorise loops. A fair claim needs either
@@ -350,9 +358,10 @@ need, at minimum:
 
 Until then the honest summary of this directory is: the oracle
 is ~100-160x slower than CPython (it is an interpreter), the
-naive codegen is 2.56x (fib) and 8.66x (loopsum) slower than
-Rust -O2 per batched workload, and compile walls on trivial
-programs are dominated by toolchain startup on both sides. The
+naive codegen -O0 is 2.49x (fib) and 8.79x (loopsum) slower than
+Rust -O2 per batched workload (-O1: 2.45x / 6.81x), and compile
+walls on trivial programs are dominated by toolchain startup on
+both sides. The
 scaling file's ratios (section 4) are descriptive medians for its
 independent-function workload only, and the incremental file
 (section 5) documents a previous O(N^2) demand shape that
