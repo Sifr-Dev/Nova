@@ -107,9 +107,12 @@ pub struct Codegen { ck: Checked, a: Asm, locals: Buffer, loops: Buffer,
 
 // locals records, 24 bytes: +0 name start, +4 name end, +8 slot
 // (1-based [rbp-8*slot]), +12 type code, +16 aux (struct idx+1 /
-// enum idx+1000000 / 0, mirroring the checker), +20 stored
-// source-expr index+1 (0 = none; immutable lets and match binds
-// only, for scrutinee payload-type recovery in cg_unwrap_scrut).
+// enum idx+1000000 / 0, mirroring the checker; for Array lets
+// instead an element encoding 4000000+ety*3000000+eaux, sentinel
+// 4000000 = unknown element, hidden by cg_aux and read only by
+// cg_array_aux_of), +20 stored source-expr index+1 (0 = none;
+// immutable lets and match binds only, for scrutinee
+// payload-type recovery in cg_unwrap_scrut).
 // loops records, 24 bytes: +0 break hash, +4 continue hash,
 // +8/+12 zero, +16 defer-stack height (bytes) at loop entry.
 // defers records, 8 bytes: +0 body label hash.
@@ -477,6 +480,30 @@ fn cg_local_init(cg: Codegen, s: i64, e: i64) -> i64 {
     return 0 - 1;
 }
 
+// Invalidate a local's captured Array-element encoding (+16) to
+// the unknown sentinel: called on whole-variable assignment
+// (cg_assign) so a reassigned array cannot keep the element
+// type of its let initializer (the checker compares arrays at
+// flat-code level only). No-op for other locals.
+fn cg_invalidate_elem(cg: Codegen, s: i64, e: i64) -> Codegen {
+    let mut out: Codegen = cg;
+    let mut total_ie: i64 = out.locals.len / 24;
+    let mut i_ie: i64 = total_ie - 1;
+    while i_ie >= 0 {
+        let mut ls_ie: i64 = buf_u32_le(out.locals, i_ie * 24);
+        let mut le_ie: i64 = buf_u32_le(out.locals, i_ie * 24 + 4);
+        if ck_name_eq(out.ck, s, e, ls_ie, le_ie) {
+            if buf_u32_le(out.locals, i_ie * 24 + 16) >= 4000000 {
+                out.locals = buf_patch_u32_le(out.locals,
+                    i_ie * 24 + 16, 4000000,);
+            }
+            return out;
+        }
+        i_ie = i_ie - 1;
+    }
+    return out;
+}
+
 // Struct/enum record lookups over the checker's arenas (same
 // record layouts as checker.nova: structs/enums 16-byte records,
 // field/variant chains in the parser record arena).
@@ -837,8 +864,12 @@ fn cg_aux(cg: Codegen, idx: i64) -> i64 {
     }
     let mut tag: i64 = node_tag(cg.ck.p, idx);
     if tag == 10 {
-        return cg_local_aux(cg, node_a(cg.ck.p, idx),
+        let mut raw10: i64 = cg_local_aux(cg, node_a(cg.ck.p, idx),
             node_b(cg.ck.p, idx),);
+        if raw10 >= 4000000 {
+            return 0;
+        }
+        return raw10;
     }
     if tag == 30 {
         let mut si: i64 = cg_struct_lookup(cg, node_a(cg.ck.p, idx),
@@ -885,6 +916,14 @@ fn cg_aux(cg: Codegen, idx: i64) -> i64 {
             }
         }
         return 0;
+    }
+    if tag == 22 {
+        let mut base22a: i64 = ck_idx(node_c(cg.ck.p, idx));
+        let mut enc22a: i64 = cg_array_aux_of(cg, base22a);
+        if enc22a >= 4000000 {
+            return (enc22a - 4000000) % 3000000;
+        }
+        return cg_elem_aux(cg, base22a, 0);
     }
     if tag == 20 {
         return cg_aux(cg, ck_idx(node_c(cg.ck.p, idx)));
@@ -1015,7 +1054,28 @@ fn cg_ty(cg: Codegen, idx: i64) -> i64 {
         }
         return 0;
     }
-    if tag == 22 { return 4; }
+    if tag == 22 {
+        // Index result type mirrors the seed's infer
+        // (s0seed codegen.rs:6102): Array(e) -> e, Str -> i64
+        // (legacy byte value, not char: `w[1]` prints 98),
+        // Bytes -> u8. The parser discards Array<...> inners
+        // (flat 16), so e is cg_array_aux_of's recovered element
+        // type where visible, else 0 (unknown; binop arithmetic
+        // still falls through to the ALU path). Non-Array bases
+        // keep the legacy i64 result (unknown-base arithmetic).
+        let mut base22: i64 = ck_idx(node_c(cg.ck.p, idx));
+        let mut bt22: i64 = cg_ty(cg, base22);
+        if bt22 == 12 { return 4; }
+        if bt22 == 13 { return 6; }
+        if bt22 == 16 {
+            let mut enc22: i64 = cg_array_aux_of(cg, base22);
+            if enc22 >= 4000000 {
+                return (enc22 - 4000000) / 3000000;
+            }
+            return 0;
+        }
+        return 4;
+    }
     if tag == 23 { return cg_ty(cg, ck_idx(node_c(cg.ck.p, idx))); }
     if tag == 30 { return 19; }
     if tag == 33 {
@@ -2473,11 +2533,19 @@ fn cg_for_coll(cg: Codegen, idx: i64, iter: i64, ity: i64) -> Codegen {
     let mut out: Codegen = cg;
     let mut p: Parser = out.ck.p;
     let mut elem_ty: i64 = 0;
+    let mut elem_aux: i64 = 0;
     if ity == 13 {
         elem_ty = 6;
     }
     if ity == 12 {
         elem_ty = 14;
+    }
+    if ity == 16 || ity == 0 {
+        let mut enc_fc: i64 = cg_array_aux_of(out, iter);
+        if enc_fc >= 4000000 {
+            elem_ty = (enc_fc - 4000000) / 3000000;
+            elem_aux = (enc_fc - 4000000) % 3000000;
+        }
     }
     let mut ltop: i64 = 0;
     let mut lcont: i64 = 0;
@@ -2513,7 +2581,7 @@ fn cg_for_coll(cg: Codegen, idx: i64, iter: i64, ity: i64) -> Codegen {
     out = cg_push_loop(out, lend, lcont, node_span_s(p, idx));
     if out.err != 0 { return out; }
     out = cg_push_local(out, node_a(p, idx), node_b(p, idx), tvar,
-        elem_ty, 0,);
+        elem_ty, elem_aux,);
     if out.err != 0 { return out; }
     out.a = asm_label(out.a, ltop);
     out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * tptr);
@@ -3021,6 +3089,96 @@ fn cg_elem_aux(cg: Codegen, scrut: i64, pos: i64) -> i64 {
     return 0;
 }
 
+// Visible element encoding of an Array-typed expr: 0 when the
+// element type is not recoverable, else
+// 4000000 + elem_ty*3000000 + elem_aux (elem_aux < 3000000).
+// The parser discards Array<...> inners (flat 16 only), so the
+// sources are: an Array let/mut-let local's captured encoding
+// (cg_let/cg_scan_walk; sentinel 4000000 when captured unknown,
+// invalidated to the sentinel on whole-var assignment in
+// cg_assign), a visible array literal (first element with a
+// known cg_ty, via cg_elem_expr), a struct-field value of a
+// visible struct literal, and paren/block/slice of those.
+// Params, callee results and array fields without a visible
+// literal stay 0 (unknown), like cg_payload_ty. Var bases with
+// no captured encoding fall through to the literal path only
+// when a stored init exists (immutable lets mostly capture
+// above; match binds store their level expr there).
+fn cg_array_aux_of(cg: Codegen, expr: i64) -> i64 {
+    let mut cur_ao: i64 = expr;
+    let mut steps_ao: i64 = 0;
+    let mut done_ao: Bool = false;
+    while cur_ao >= 0 && steps_ao < 64 && done_ao == false {
+        let mut tag_ao: i64 = node_tag(cg.ck.p, cur_ao);
+        if tag_ao == 20 {
+            cur_ao = ck_idx(node_c(cg.ck.p, cur_ao));
+        } else if tag_ao == 3 {
+            let mut tail_ao: i64 = ck_idx(node_e(cg.ck.p, cur_ao));
+            if tail_ao < 0 {
+                return 0;
+            }
+            cur_ao = tail_ao;
+        } else {
+            done_ao = true;
+        }
+        steps_ao = steps_ao + 1;
+    }
+    if cur_ao < 0 {
+        return 0;
+    }
+    let mut tag2_ao: i64 = node_tag(cg.ck.p, cur_ao);
+    if tag2_ao == 10 {
+        let mut raw_ao: i64 = cg_local_aux(cg, node_a(cg.ck.p, cur_ao),
+            node_b(cg.ck.p, cur_ao),);
+        if raw_ao >= 4000000 {
+            return raw_ao;
+        }
+        if cg_local_init(cg, node_a(cg.ck.p, cur_ao),
+            node_b(cg.ck.p, cur_ao),) < 0 {
+            return 0;
+        }
+    }
+    if tag2_ao == 21 {
+        let mut lit_ao: i64 = cg_unwrap_scrut(cg,
+            ck_idx(node_c(cg.ck.p, cur_ao)),);
+        if lit_ao < 0 || node_tag(cg.ck.p, lit_ao) != 30 {
+            return 0;
+        }
+        let mut curv_ao: i64 = ck_idx(node_c(cg.ck.p, lit_ao));
+        let mut rcur_ao: i64 = ck_idx(node_pad(cg.ck.p, lit_ao));
+        while curv_ao >= 0 && rcur_ao >= 0 {
+            if ck_name_eq(cg.ck, node_a(cg.ck.p, cur_ao),
+                node_b(cg.ck.p, cur_ao), param_s(cg.ck.p, rcur_ao),
+                param_e(cg.ck.p, rcur_ao),) {
+                return cg_array_aux_of(cg, curv_ao);
+            }
+            curv_ao = ck_idx(node_next(cg.ck.p, curv_ao));
+            rcur_ao = ck_idx(param_next(cg.ck.p, rcur_ao));
+        }
+        return 0;
+    }
+    if tag2_ao == 23 {
+        return cg_array_aux_of(cg, ck_idx(node_c(cg.ck.p, cur_ao)));
+    }
+    let mut pos_ao: i64 = 0;
+    while pos_ao < 4096 {
+        let mut elem_ao: i64 = cg_elem_expr(cg, cur_ao, pos_ao);
+        if elem_ao < 0 {
+            return 0;
+        }
+        let mut et_ao: i64 = cg_ty(cg, elem_ao);
+        if et_ao != 0 {
+            let mut ea_ao: i64 = cg_aux(cg, elem_ao);
+            if ea_ao >= 3000000 {
+                ea_ao = 0;
+            }
+            return 4000000 + et_ao * 3000000 + ea_ao;
+        }
+        pos_ao = pos_ao + 1;
+    }
+    return 0;
+}
+
 // Preallocate match bind slots from one pattern (first
 // alternative, seed-style): locals are pushed and truncated by
 // the caller after the arm. Bind types propagate payload
@@ -3500,6 +3658,12 @@ fn cg_let(cg: Codegen, idx: i64) -> Codegen {
         ty = cg_ty(out, init);
     }
     let mut aux: i64 = cg_aux(out, init);
+    if ty == 16 {
+        aux = cg_array_aux_of(out, init);
+        if aux == 0 {
+            aux = 4000000;
+        }
+    }
     out = cg_expr(out, init);
     if out.err != 0 { return out; }
     out = cg_normalize_reg(out, 0, ty);
@@ -3539,6 +3703,8 @@ fn cg_assign(cg: Codegen, idx: i64) -> Codegen {
             out = cg_expr(out, val);
             if out.err != 0 { return out; }
             out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * slot, 0);
+            out = cg_invalidate_elem(out, node_a(p, place),
+                node_b(p, place),);
             return cg_check_asm(out);
         }
         if op < 40 || op > 44 {
@@ -3554,6 +3720,8 @@ fn cg_assign(cg: Codegen, idx: i64) -> Codegen {
             cg_local_ty(out, node_a(p, place), node_b(p, place)),);
         if out.err != 0 { return out; }
         out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * slot, 0);
+        out = cg_invalidate_elem(out, node_a(p, place),
+            node_b(p, place),);
         return cg_check_asm(out);
     }
     // Generic place (Field/Index/*r): address first, then the
@@ -3854,8 +4022,15 @@ fn cg_scan_walk(cg: Codegen, idx: i64) -> Codegen {
         } else {
             ty = cg_ty(out, init);
         }
+        let mut aux_sw: i64 = cg_aux(out, init);
+        if ty == 16 {
+            aux_sw = cg_array_aux_of(out, init);
+            if aux_sw == 0 {
+                aux_sw = 4000000;
+            }
+        }
         out = cg_push_local(out, node_a(out.ck.p, idx),
-            node_b(out.ck.p, idx), 1, ty, cg_aux(out, init),);
+            node_b(out.ck.p, idx), 1, ty, aux_sw,);
         return out;
     }
     if tag == 3 {

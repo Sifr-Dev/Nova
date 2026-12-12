@@ -2,21 +2,21 @@
 
 **Verdict (latest run): FAIL, exit 1 — provisional S0 (16 MiB
 arena; READ_CAP 65,536 → 4,194,304 lockstep in seed and S1) at
-`build/bootstrap/s0` unchanged (SHA-256 `7223ed76…0f9cb3`), S1
-built by it from the current eight sources and strict-clean
-(SHA-256 `1113a4c1…c30f`, 362,978 B). The match-bind payload-type
-fix below closes codegen 201 at `main.nova:216` (`s == "-o"` on
-the `.Ok(s)` bind from `argv_get`): direct match-bound str
-equality/concat/guards now compile and run, and mismatched
-comparisons on those binds still reject 201. S2 generation then
-exits 1 on the next codegen 201 at `main.nova:294`
-(`src = src + chunks[k]`, str concat with an `Array[str]` index
-operand typed i64), so no S2 file exists; S3 is not built. No
-fixpoint**
-(`SHA256(S1)==SHA256(S2)==SHA256(S3)` was NOT verified; S2/S3 do not
-exist). Detail in the last update of §0 below; the original
-audit that follows it (verdict then: NOT-READY, exit 2) is kept as
-history and is superseded by §0.
+`build/bootstrap/s0` unchanged (SHA-256 `7223ed76…0f9cb3`, fresh
+release rebuild byte-identical), S1 built by it from the current
+eight sources and strict-clean (SHA-256 `767a3ac9…af3`, 368,209 B).
+The Index element-type fix below closes codegen 201 at
+`main.nova:294` (`src = src + chunks[k]`): S2 now builds (strict-
+clean, SHA-256 `2a951778…891b`, 317,078 B) but `S1 != S2`, and S2
+exits 1 building S3 — it rejects every input (fib included) with
+lexer err 20 at pos 0 (`lex_text` packed-src overflow), the
+aux-unknown struct-field-offset divergence documented in the
+last §0 update. No fixpoint**
+(`SHA256(S1)==SHA256(S2)==SHA256(S3)` was NOT verified;
+`SHA256(S1)!=SHA256(S2)` and no S3 file exists). Detail in the
+last update of §0 below; the original audit that follows it
+(verdict then: NOT-READY, exit 2) is kept as history and is
+superseded by §0.
 
 **Original verdict: NOT-READY** (canonical `tools/bootstrap_fixpoint.py` run, exit 2).
 No S1/S2/S3 binary exists at the canonical locations, so no SHA-256
@@ -670,6 +670,99 @@ claim:** `SHA256(S1)==SHA256(S2)==SHA256(S3)` is unverified
 and false-by-absence (S2/S3 do not exist). Next blocker:
 codegen 201 on str concat with an Array-index operand
 (`main.nova:294`), not match-bind typing.
+
+Update 2026-12-13 (Index element types; codegen 201 at
+`main.nova:294` closed, S2 builds, S3 blocked by S2 lexer err 20):
+`src/s1/codegen.nova` (151,001 → 157,540 B) now types Index
+(tag 22) by the base's element type instead of always i64
+(`cg_ty`, was `:1018`), mirroring the seed's `infer`
+(`src/s0seed/src/codegen.rs:6102-6115`): `Array(e) -> e`,
+`Str -> i64` (legacy byte value — `w[1]` prints 98, not char),
+`Bytes -> u8` (6). The parser discards `Array<...>` inners
+(flat 16 only; `src/s1/parser.nova:508-527`, checker Index
+results are Unknown, `src/s1/checker.nova:1095-1111`), so the
+element type is recovered where visible by the new
+`cg_array_aux_of` (encoding `4000000 + elem_ty*3000000 +
+elem_aux` in a let's locals `+16` aux slot, sentinel `4000000`
+= captured-unknown; `cg_aux` hides encodings on Var reads,
+`cg_aux`(Index) decodes the element aux). Sources: an Array
+let's initializer (captured in `cg_let` and mirrored in the
+`cg_scan_walk` temp-slot scan — this is what types the mut
+`chunks` in `main.nova:198,294`), a visible array literal
+(first element with known `cg_ty`), a struct-field value of a
+visible struct literal (`obj.items[k]`), and paren/block/slice
+of those; whole-variable assignment invalidates the captured
+encoding to the sentinel (`cg_invalidate_elem` in `cg_assign`;
+element stores keep it). Unknown elements (Array params,
+callee results, array fields without a visible literal) type
+as 0 — the `cg_payload_ty` precedent — while non-Array bases
+keep the legacy i64 result so unknown-base arithmetic is
+unchanged. `cg_for_coll` now also takes its loop-var type/aux
+from the same encoding (was 0 for arrays). Field `cg_ty` needed
+no change: it already returns the declared `param_ty` via
+`cg_field_rec` (`codegen.nova:1049-1056`; probes
+`p.name + "!"`, `p.n + 1`, nested `o.inner.name + "!"` and
+`arr[i].name` passed before and after — the remaining Field
+gap is the pre-existing aux-unknown offset fallback, below).
+Evidence, probes compiled and run through the rebuilt S1
+binary (seed-built): mut-let `src + chunks[k]` concat prints
+`abcd` (was 201), immutable `a[1] + "!"` / `a[0] == "x"`, direct
+literal `["a","b"][1] + "!"`, field `p.items[1] + "!"` and
+`for v in ["a","b"]` str concat all pass (were 201); i64 index
+arithmetic (`a[1]+1`, `a[2]*2`, param `Array[i64]`), str-byte
+(`w[1]` = 98, `+1`) and Bytes index arithmetic unchanged;
+mismatches still reject 201 — `Array[str]` index `+ 1` (before:
+silently accepted, printed a pointer+1), `Array[i64]` index
+`+ "x"`, str-byte `+ "x"`, Bytes index `+ "x"`. Documented
+limitations, all still 201 by design: Array-typed params and
+struct params' array fields (inner discarded by the parser),
+and a mut array after whole-variable reassignment (encoding
+invalidated rather than trusted stale). Regression evidence:
+fib snippet via the rebuilt S1 driver is still 925 B / SHA-256
+`6ab5daa8…69d` byte-identical, `elf_check.py --strict` PASS,
+runs `fib:`/`55`/`true`/`1`/`5`; seed-built drivers unchanged
+(asm 274 lines …`3 4 1 0 2`, lexparse `0/91/0/46`, check
+`0/103/101`, codegen 935 lines with extracted ELF = the fib
+hash, checkwide 17-case sequence exact); all 13 codegenwide
+case outputs byte-identical to before the fix;
+`pytest tests/test_s1_readfile_parity.py
+tests/test_bootstrap_fixpoint.py` PASS (19 tests, 10 subtests).
+Canonical fixpoint rerun (`python3 tools/bootstrap_fixpoint.py
+--s0 build/bootstrap/s0` plus all eight
+`--source src/s1/*.nova`; the S0 release was rebuilt fresh in
+a temp cargo target and is byte-identical to
+`build/bootstrap/s0`): **FAIL, exit 1** — S0 PRESENT
+(`7223ed76…0f9cb3`, 1,258,760 B), S1 PRESENT (`767a3ac9…af3`,
+368,209 B, `elf_check.py --strict` PASS, byte-identical to the
+manual seed rebuild), **S2 PRESENT** (`2a951778…891b`, 317,078 B,
+strict-clean, built by S1 — the first S2 file to exist),
+S3 NOT-READY (S2 exited 1 building S3). `SHA256(S1) !=
+SHA256(S2)`, so there is no fixpoint regardless of S3.
+**No fixpoint claim.** Next blocker: S2 (S1-emitted code)
+rejects every input including the fib snippet with
+`s1: rejected: lexer err / 20 / 0`, exit 1, no output —
+`lex_text`'s packed-src `buf_push` overflow
+(`src/s1/lexer.nova:776-785`). Isolation: S1-built lexparse/
+check drivers print raw `0x7f…` arena addresses instead of
+`0/91/0/46` / `0/103/101`, while tiny S1-built struct-field
+(5-field) and packed-buffer probes print correctly; and a
+minimal reproducer proves the mechanism — with
+`struct A { x, v }` before `struct B { v, y }`,
+`fn getv(b: B) { return b.v; }` compiled by S1 prints `5`
+(A's `v` position) where the seed prints `77` (B's). Root
+class (pre-existing, untouched here): field access on
+aux-unknown bases (params and call results whose custom type
+name the parser discards) resolves name *and offset* by global
+first-match (`cg_field_rec`/`cg_field_offset`,
+`src/s1/codegen.nova:597-622`; checker `ck_field` fallback
+`src/s1/checker.nova:1250-1254`), which is unsound when
+same-named fields sit at different positions — in S2 that is
+`Buffer.len`/`err` reached through params/returns inside
+`buf_push`/`lex_text`. Own sources contain no `for` loops and
+no Bytes indexing, so neither the `cg_for_coll` nor the
+Bytes-u8 change can be the cause. Next unblock: struct
+identity for param/return-typed values (or a position-safe
+fallback) in checker/codegen, then re-measure S1 vs S2.
 
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS
