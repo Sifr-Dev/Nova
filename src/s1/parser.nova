@@ -21,16 +21,29 @@
 //   +32 next    u32le  (sibling chain: next stmt/arg/fn, or NONE)
 //   +36 pad     u32le  (0)
 //   +40 value   u64le  (IntLit magnitude / CharLit scalar, else 0)
+// Type codes retained for checker.nova (Parser.last_ty is the most
+// recent parse_ty result; Let pad / FnDecl value / param records copy
+// it): 0 none/unknown, 1 i8, 2 i16, 3 i32, 4 i64, 5 i128, 6 u8,
+// 7 u16, 8 u32, 9 u64, 10 u128, 11 Bool, 12 str, 13 Bytes, 14 char,
+// 15 Unit, 16 Array, 17 Result, 18 Option, 19 other/custom name.
+// Parameter records (Stage 3 retention): 16-byte records in
+// Parser.params (a buf_new() arena, 282 slots = 17 params max,
+// sized for the seed bump-arena budget), chained via next —
+// +0 name start, +4 name end, +8 type code, +12 next param index
+// or NONE. This arena is separate from `nodes`, so node counts
+// are unchanged from Stage 2.
 // NONE = 4294967295 marks absent children. Literal payloads for
 // Str/Char/ByteStr are resolved through token index in `a` plus the
 // lexer token/pool arenas (StrLit/ByteStrLit value slot stays 0).
 // Per-kind fields:
 //   Program    a=first FnDecl (chain via next)  b=fn count
 //   FnDecl     a=name span start  b=name span end  c=body Block
-//              d=param count  e=1 if `pub` else 0
+//              d=param count  e=1 if `pub` else 0  pad(+36)=first param
+//              record index in `params` arena (or NONE)
+//              value=return type code (0 = no `->` annotation)
 //   Let        a=name start  b=name end  c=value  d=1 if mut  e=1 if
-//              a type annotation was present (types are parsed and
-//              discarded in this skeleton; no Ty nodes yet)
+//              a type annotation was present; pad(+36)=annotation
+//              type code when e=1, else 0 (no Ty nodes yet)
 //   Block      c=first statement (chain via next)  e=tail expr/NONE
 //   Return     c=expr or NONE
 //   Assign     a=0 for `=`, else the compound operator token tag
@@ -85,22 +98,27 @@
 // are errors (1/12); for/defer/match/fail/try-`?`/leading-dot ctors/
 // tuple types & literals/struct literals are errors (12); dotted
 // calls (`m.f(x)`) parse as Field and then fail (3) -- only bare and
-// `::` calls become Call nodes; parameters are counted, not stored
-// as nodes; effect sets and types are parsed and discarded; no
-// recursion-depth cap yet (B16). Nodes arena is the fixed 4096-byte
-// arena_new() from lexer.nova, so at most 85 nodes fit (error 30).
+// `::` calls become Call nodes; parameters are retained only as
+// name-span/type-code records in the params arena (16 bytes each,
+// 17 max), and types only as the flat codes above (inner types of
+// Array/Result/Option are discarded); effect sets are parsed and
+// discarded; no recursion-depth cap yet (B16). Nodes arena is the
+// fixed 4096-byte arena_new() from lexer.nova, so at most 85 nodes
+// fit (error 30).
 
 enum AstTag { .Program, .FnDecl, .Let, .Block, .IntLit, .StrLit,
     .CharLit, .ByteStrLit, .BoolLit, .UnitLit, .Var, .Call, .BinOp,
     .UnaryOp, .If, .Return, .Assign, .While, .Break, .Continue,
     .ExprStmt, .Field, .Index, .Slice, .ArrayLit, }
 
-struct Parser { lx: Lexed, nodes: Buffer, pos: i64, err: i64,
-    err_pos: i64, count: i64, last: i64, last2: i64, tailflag: Bool, }
+struct Parser { lx: Lexed, nodes: Buffer, params: Buffer, pos: i64,
+    err: i64, err_pos: i64, count: i64, last: i64, last2: i64,
+    tailflag: Bool, last_ty: i64, }
 
 fn ps_new(lx: Lexed) -> Parser {
-    return Parser { lx: lx, nodes: arena_new(), pos: 0, err: 0,
-        err_pos: 0, count: 0, last: 0 - 1, last2: 0, tailflag: false, };
+    return Parser { lx: lx, nodes: arena_new(), params: buf_new(),
+        pos: 0, err: 0, err_pos: 0, count: 0, last: 0 - 1, last2: 0,
+        tailflag: false, last_ty: 0, };
 }
 
 fn ps_fail(p: Parser, code: i64, at: i64) -> Parser {
@@ -136,6 +154,38 @@ fn node_span_e(p: Parser, idx: i64) -> i64 {
     return node_u32(p, idx, 28);
 }
 fn node_next(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 32); }
+fn node_pad(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 36); }
+
+// Param-record accessors over the params arena (16 bytes/record).
+fn param_total(p: Parser) -> i64 { return p.params.len / 16; }
+
+fn param_s(p: Parser, idx: i64) -> i64 {
+    if idx < 0 || idx >= param_total(p) {
+        return 0 - 1;
+    }
+    return buf_u32_le(p.params, idx * 16);
+}
+
+fn param_e(p: Parser, idx: i64) -> i64 {
+    if idx < 0 || idx >= param_total(p) {
+        return 0 - 1;
+    }
+    return buf_u32_le(p.params, idx * 16 + 4);
+}
+
+fn param_ty(p: Parser, idx: i64) -> i64 {
+    if idx < 0 || idx >= param_total(p) {
+        return 0;
+    }
+    return buf_u32_le(p.params, idx * 16 + 8);
+}
+
+fn param_next(p: Parser, idx: i64) -> i64 {
+    if idx < 0 || idx >= param_total(p) {
+        return 4294967295;
+    }
+    return buf_u32_le(p.params, idx * 16 + 12);
+}
 
 fn node_value(p: Parser, idx: i64) -> i64 {
     if idx < 0 || idx >= p.count {
@@ -247,12 +297,37 @@ fn ps_span_eq(p: Parser, s: i64, e: i64, word: str) -> Bool {
     return true;
 }
 
-// Consume a type spelling for shape only (result discarded).
+// Flat type code for an exact type-name span (see header codes);
+// paths (`a::b`, `a.b`) and unknown names are 19 (other/custom).
+fn ty_code_of(p: Parser, s: i64, e: i64) -> i64 {
+    if ps_span_eq(p, s, e, "i8") { return 1; }
+    if ps_span_eq(p, s, e, "i16") { return 2; }
+    if ps_span_eq(p, s, e, "i32") { return 3; }
+    if ps_span_eq(p, s, e, "i64") { return 4; }
+    if ps_span_eq(p, s, e, "i128") { return 5; }
+    if ps_span_eq(p, s, e, "u8") { return 6; }
+    if ps_span_eq(p, s, e, "u16") { return 7; }
+    if ps_span_eq(p, s, e, "u32") { return 8; }
+    if ps_span_eq(p, s, e, "u64") { return 9; }
+    if ps_span_eq(p, s, e, "u128") { return 10; }
+    if ps_span_eq(p, s, e, "Bool") { return 11; }
+    if ps_span_eq(p, s, e, "bool") { return 11; }
+    if ps_span_eq(p, s, e, "str") { return 12; }
+    if ps_span_eq(p, s, e, "String") { return 12; }
+    if ps_span_eq(p, s, e, "Bytes") { return 13; }
+    if ps_span_eq(p, s, e, "char") { return 14; }
+    if ps_span_eq(p, s, e, "Unit") { return 15; }
+    return 19;
+}
+
+// Consume a type spelling; sets last_ty to its flat code (inner
+// types of Array/Result/Option are consumed but not retained).
 fn parse_ty(p: Parser) -> Parser {
     let mut out: Parser = p;
     if ps_tag(out) == 28 {
         out = ps_adv(out);
         if ps_tag(out) == 29 {
+            out.last_ty = 15;
             return ps_adv(out);
         }
         return ps_fail(out, 12, ps_start(out));
@@ -308,6 +383,9 @@ fn parse_ty(p: Parser) -> Parser {
         } else if out.err == 0 {
             out = ps_adv(out);
         }
+        if out.err == 0 {
+            out.last_ty = 16;
+        }
         return out;
     }
     if ps_span_eq(out, ns, ne, "Result") && ps_tag(out) == 49 {
@@ -325,6 +403,9 @@ fn parse_ty(p: Parser) -> Parser {
         } else if out.err == 0 {
             out = ps_adv(out);
         }
+        if out.err == 0 {
+            out.last_ty = 17;
+        }
         return out;
     }
     if ps_span_eq(out, ns, ne, "Option") && ps_tag(out) == 49 {
@@ -335,11 +416,15 @@ fn parse_ty(p: Parser) -> Parser {
         } else if out.err == 0 {
             out = ps_adv(out);
         }
+        if out.err == 0 {
+            out.last_ty = 18;
+        }
         return out;
     }
     if ps_tag(out) == 49 {
         return ps_fail(out, 12, ps_start(out));
     }
+    out.last_ty = ty_code_of(out, ns, ne);
     return out;
 }
 
@@ -359,6 +444,7 @@ fn parse_let(p: Parser) -> Parser {
     let mut ne: i64 = ps_end(out);
     out = ps_adv(out);
     let mut has_ty: i64 = 0;
+    let mut aty: i64 = 0;
     if ps_tag(out) == 36 {
         has_ty = 1;
         out = ps_adv(out);
@@ -366,6 +452,7 @@ fn parse_let(p: Parser) -> Parser {
         if out.err != 0 {
             return out;
         }
+        aty = out.last_ty;
     }
     if ps_tag(out) != 45 {
         return ps_fail(out, 7, ps_start(out));
@@ -386,6 +473,7 @@ fn parse_let(p: Parser) -> Parser {
     out = ast_put(out, out.last, 12, val);
     out = ast_put(out, out.last, 16, mutable);
     out = ast_put(out, out.last, 20, has_ty);
+    out = ast_put(out, out.last, 36, aty);
     return out;
 }
 
@@ -966,6 +1054,9 @@ fn parse_fn_decl(p: Parser, is_pub: Bool) -> Parser {
     }
     out = ps_adv(out);
     let mut pcount: i64 = 0;
+    let mut phead: i64 = 0 - 1;
+    let mut ptail: i64 = 0 - 1;
+    let mut retty: i64 = 0;
     let mut done: Bool = false;
     while done == false && out.err == 0 {
         if ps_tag(out) == 29 {
@@ -975,6 +1066,8 @@ fn parse_fn_decl(p: Parser, is_pub: Bool) -> Parser {
         } else if ps_tag(out) != 1 {
             out = ps_fail(out, 2, ps_start(out));
         } else {
+            let mut pns: i64 = ps_start(out);
+            let mut pne: i64 = ps_end(out);
             out = ps_adv(out);
             if ps_tag(out) != 36 {
                 out = ps_fail(out, 6, ps_start(out));
@@ -982,6 +1075,23 @@ fn parse_fn_decl(p: Parser, is_pub: Bool) -> Parser {
                 out = ps_adv(out);
                 out = parse_ty(out);
                 if out.err == 0 {
+                    let mut pentry: i64 = out.params.len / 16;
+                    out.params = buf_push_u32_le(out.params, pns);
+                    out.params = buf_push_u32_le(out.params, pne);
+                    out.params = buf_push_u32_le(out.params, out.last_ty);
+                    out.params = buf_push_u32_le(out.params, 4294967295);
+                    if out.params.err != 0 {
+                        out = ps_fail(out, 30, pns);
+                    } else if phead == 0 - 1 {
+                        phead = pentry;
+                    } else {
+                        out.params = buf_patch_u32_le(out.params,
+                            ptail * 16 + 12, pentry,);
+                        if out.params.err != 0 {
+                            out = ps_fail(out, 30, pns);
+                        }
+                    }
+                    ptail = pentry;
                     pcount = pcount + 1;
                     if ps_tag(out) == 34 {
                         out = ps_adv(out);
@@ -1005,6 +1115,7 @@ fn parse_fn_decl(p: Parser, is_pub: Bool) -> Parser {
         if out.err != 0 {
             return out;
         }
+        retty = out.last_ty;
     }
     if ps_tag(out) == 47 {
         out = ps_adv(out);
@@ -1046,6 +1157,12 @@ fn parse_fn_decl(p: Parser, is_pub: Bool) -> Parser {
     if is_pub {
         out = ast_put(out, out.last, 20, 1);
     }
+    let mut phead_enc: i64 = phead;
+    if phead == 0 - 1 {
+        phead_enc = 4294967295;
+    }
+    out = ast_put(out, out.last, 36, phead_enc);
+    out = ast_put_value(out, out.last, retty);
     return out;
 }
 

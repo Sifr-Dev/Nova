@@ -1,6 +1,6 @@
-# S1 — self-hosted compiler (plan; Stage 1 + Stage 2 skeleton fragments, no S1 binary yet)
+# S1 — self-hosted compiler (plan; Stage 1 + Stage 2 + Stage 3 checker skeleton fragments, no S1 binary yet)
 
-**Status: plan + hello/Stage 1/Stage 2 skeleton fragments. There is no S1 compiler.**
+**Status: plan + hello/Stage 1/Stage 2/Stage 3-checker skeleton fragments. There is no S1 compiler.**
 `main.nova` in this directory began as the full extent of S1 code: the
 hello program of the oracle/Python-codegen/pre-freeze seed
 (`src/s0seed/examples/hello.nova`), plus the explicit `!{IoWrite}` the
@@ -9,19 +9,32 @@ compiles and checks under all four current references — narrowed seed,
 oracle, Python codegen, Python checker — runs identically, and passes
 the strict ELF profile (verified at creation; see §8).
 
-Stage 1 (`buffer.nova`/`asm.nova`/`elf.nova`) and a Stage 2 skeleton
-(`lexer.nova` + `parser.nova` + `tests/lexparse_main.nova`, 2026-12-12)
-now exist as concatenated fragments in the s0seed subset: the driver
-lexes and parses an embedded snippet (91 tokens incl. EOF, 46 AST
-nodes, both errors 0) and the emitted binary passes
-`elf_check.py --strict`. This is **not** a Stage 2 exit and not an S1
-binary: there is no file/argv driver (B3), no checker/codegen,
-multi-file `pub`/`use` compilation is blocked SV205 until the Stage 1
-fragments gain `pub`, arenas are fixed 4096-byte literals (error
-20/30 on overflow), and the lexer/parser gaps are listed in their
+Stage 1 (`buffer.nova`/`asm.nova`/`elf.nova`), a Stage 2 skeleton
+(`lexer.nova` + `parser.nova` + `tests/lexparse_main.nova`, 2026-12-12),
+and a Stage 3 checker skeleton (`checker.nova` +
+`tests/check_main.nova`, 2026-12-12) now exist as concatenated
+fragments in the s0seed subset: the Stage 2 driver lexes and parses
+an embedded snippet (91 tokens incl. EOF, 46 AST nodes, both errors
+0), and the Stage 3 driver lexes/parses/checks three embedded
+snippets (valid → checker err 0, duplicate fn → 103, undefined name
+→ 101; see `checker.nova` header for codes 101–108 and limits);
+both emitted binaries pass `elf_check.py --strict` (Stage 3 driver
+re-verified 2026-12-12, 234434 B). The parser now also retains fn
+parameter records and flat type codes (let annotations, param and
+return types) in its arena records so the checker can resolve
+names — node counts are unchanged. This is **not** a Stage 2 or
+Stage 3 exit and not an S1 binary: there is no file/argv driver
+(B3), no codegen, multi-file `pub`/`use` compilation is blocked
+SV205 until the Stage 1 fragments gain `pub`, arenas are fixed
+literals sized per purpose for the seed's 256 KiB bump-arena budget
+(src 1024 slots, tokens 3072 = 128 tokens, pool/params/checker
+282-slot buffers, nodes 4096 = 85 nodes; errors 20/30/108 on
+overflow), and the lexer/parser/checker gaps are listed in their
 file headers (interpolation holes, u32 int cap, ASCII idents;
 struct/enum/use decls, `for`/`defer`/`match`, struct literals and
-dotted calls unsupported). Everything else
+dotted calls unsupported; checker has no effects/borrows/
+exhaustiveness/struct-enum resolution and several permissive
+Unknown-typed corners). Everything else
 in this document is the staged plan for growing
 it into `S1` per `spec/BOOTSTRAP.md` §5 — a compiler written in the Nova
 F0 subset, compiled by S0, which then compiles itself:
@@ -164,7 +177,7 @@ src/s1/
   elf.nova         strict-profile wrap + self-check (BS-E10)             [Stage 1]
   lexer.nova       bytes -> tokens + LEX diagnostics                     [Stage 2 skeleton]
   parser.nova      tokens -> arena AST + SV/PARSE diagnostics            [Stage 2/3 skeleton]
-  checker.nova     types/effects/borrows/exhaustiveness + NOVA-* codes   [Stage 4]
+  checker.nova     name resolution + simple types (skeleton)        [Stage 3 skeleton; full types/effects/borrows Stage 4]
   codegen.nova     AST -> asm bytes; target-runtime emission             [Stage 5]
   diag.nova        diagnostic record + rendering (stderr, BS-*/NOVA-*)   [Stage 2+]
   tests/           .nova fixtures + expected stdout/exit, harness spec §7 [per stage]
@@ -338,6 +351,19 @@ surface), seed parser (narrowed subset must agree), checker parser
 corpus; every GRAMMAR §9 row has a reject fixture. *Exit:* legal corpus
 (47 legal + 3 panic-verdict files) parses; illegal corpus (63) rejects
 with pinned primary codes or allowlisted deltas (shrinking list).
+*Status 2026-12-12 (skeleton fragment only, not this exit):*
+`checker.nova` walks the parser arena — fn registration with
+duplicate-fn detection (103), sequential let/param binding with
+shadowing (undefined name 101 / fn 102), duplicate params (104),
+annotation/param/return type assignment for i64/Bool/str/Bytes/
+char/Unit and int widths incl. literal ranges (105), immutable
+assignment (106), arity (107) — driven by `tests/check_main.nova`
+(valid 0 / duplicate fn 103 / undefined name 101, strict-ELF clean).
+The parser was extended to retain parameter records and flat type
+codes for this (node counts unchanged). Still open for the Stage 3
+exit: the full F0 surface above, the canonical dump printer, the
+SV/NOVA-PARSE code mapping, and all corpus differentials; checker
+effects/borrows/exhaustiveness remain Stage 4.
 
 **Stage 4 — checker (port of `src/checker/checker.py` behaviour, Nova).**
 4a: narrowed-core parity — fn/call arity, `let` mutability, i64/Bool/

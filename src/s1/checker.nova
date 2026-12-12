@@ -1,0 +1,900 @@
+// Stage 3 (skeleton, feeds Stage 4): checker walking the parser.nova
+// AST arena records. Written only in the s0seed-accepted subset (same
+// rules as lexer.nova's header); concatenated after buffer.nova +
+// lexer.nova + parser.nova (see tests/check_main.nova for the build
+// recipe and why, as in tests/lexparse_main.nova).
+//
+// Entry point: `check_program(p) -> Checked`. If the parser already
+// failed (p.err != 0, incl. lexer error 90), that error is propagated
+// unchanged. Otherwise two passes over the Program fn chain:
+//   pass 1 registers fn names (for forward refs / recursion) and
+//     rejects duplicate fn declarations;
+//   pass 2 binds each fn's parameters, then walks its body block.
+// Locals are sequential: a `let` binds AFTER its initializer is
+// walked (an outer shadowed name still resolves in the initializer),
+// a later `let` in the same block shadows an earlier one (SC-SH1),
+// and lookup scans newest-first. Block exit truncates the locals
+// arena back to its entry length, so inner lets never leak. Params
+// and annotated lets take their type from the flat type codes the
+// parser now retains (parser.nova header: 0 unknown, 1..5 i8..i128,
+// 6..10 u8..u128, 11 Bool, 12 str, 13 Bytes, 14 char, 15 Unit,
+// 16 Array, 17 Result, 18 Option, 19 other/custom). Unannotated
+// lets take the checker's inferred type; 0 (unknown) and 19
+// (custom) are compatible with everything — this skeleton has no
+// struct/enum declarations to resolve them against.
+//
+// Checked: undefined Var (101) and undefined Call target (102),
+// duplicate fn (103), duplicate param (104), type mismatch (105:
+// annotation/param/return vs value, non-Bool condition, bad binop/
+// unary operands, out-of-range int literal for an annotated width),
+// assignment to an immutable let/param (106, incl. through a
+// Field/Index place root), call arity (107), checker arena overflow
+// (108). Inferred types: IntLit->i64, StrLit->str, ByteStrLit->Bytes,
+// CharLit->char, BoolLit->Bool, UnitLit->Unit; `+` on two strs ->
+// str; comparisons/equality/&&/|| -> Bool; calls -> the callee's
+// retained return code (builtins print->Unit, len->i64, Ok/Err->
+// Result, Some->Option, int-width names->that width); ArrayLit->
+// Array; If->then-tail type (else-tail when then is Unit/unknown);
+// Block->tail type (Unit when absent); a bare `None` Var->Option.
+// First error wins (err/err_pos sticky, like the lexer/parser).
+//
+// Skeleton limits (honest Stage 3 status, README §Stage 3): no
+// effect/borrow/exhaustiveness checking (Stage 4), no struct/enum/
+// use resolution (parser rejects those decls), Field access and
+// Index results are Unknown, Array inner types are discarded by the
+// parser so element types beyond literal shapes are unchecked,
+// `::`-qualified call names match by their last path segment only
+// (no module resolution), print accepts any argument type, string/
+// Bytes ordering comparisons are accepted by the same-type rule
+// above, break/continue outside loops are not diagnosed, and there
+// is no recursion-depth cap. Int-width literal ranges use the
+// lexer-capped magnitudes (u32::MAX), so i64/i128/u64/u128 literal
+// range errors are not reachable from this lexer yet.
+
+struct Checked { p: Parser, fns: Buffer, locals: Buffer, err: i64,
+    err_pos: i64, last_ty: i64, ret_ty: i64, }
+
+// The checker arenas are buf_new() buffers (282 slots: at most 14
+// fn records, 11 live local records — sized for the seed bump-arena
+// budget alongside the lexer/parser arenas, see lexer.nova).
+// Record layouts in the checker arenas (u32le fields):
+//   fns    20 bytes: +0 name start, +4 name end, +8 param count,
+//          +12 return type code, +16 param-head record index/NONE
+//   locals 24 bytes: +0 name start, +4 name end, +8 type code,
+//          +12 mutable (1/0), +16/+20 unused (0)
+
+fn ck_fail(ck: Checked, code: i64, at: i64) -> Checked {
+    let mut out: Checked = ck;
+    if out.err == 0 {
+        out.err = code;
+        out.err_pos = at;
+    }
+    return out;
+}
+
+fn ck_idx(v: i64) -> i64 {
+    if v == 4294967295 {
+        return 0 - 1;
+    }
+    return v;
+}
+
+fn ck_buf_trunc(b: Buffer, n: i64) -> Buffer {
+    let mut out: Buffer = b;
+    out.len = n;
+    out.err = 0;
+    return out;
+}
+
+fn ck_trunc_locals(ck: Checked, n: i64) -> Checked {
+    let mut out: Checked = ck;
+    out.locals = ck_buf_trunc(out.locals, n);
+    return out;
+}
+
+fn ck_name_eq(ck: Checked, s1: i64, e1: i64, s2: i64, e2: i64) -> Bool {
+    if e1 - s1 != e2 - s2 {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < e1 - s1 {
+        if buf_get(ck.p.lx.src, s1 + i) != buf_get(ck.p.lx.src, s2 + i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ck_word_eq(ck: Checked, s: i64, e: i64, word: str) -> Bool {
+    if len(word) != e - s {
+        return false;
+    }
+    let mut i: i64 = 0;
+    while i < len(word) {
+        if buf_get(ck.p.lx.src, s + i) != word[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Offset just past the last `::` in src[s..e], or s if there is none.
+fn ck_suffix_start(ck: Checked, s: i64, e: i64) -> i64 {
+    let mut out: i64 = s;
+    let mut i: i64 = s;
+    while i + 1 < e {
+        if buf_get(ck.p.lx.src, i) == 58 &&
+            buf_get(ck.p.lx.src, i + 1) == 58 {
+            out = i + 2;
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn ck_push_fn(ck: Checked, s: i64, e: i64, pcount: i64, retty: i64,
+    phead: i64,) -> Checked {
+    let mut out: Checked = ck;
+    out.fns = buf_push_u32_le(out.fns, s);
+    out.fns = buf_push_u32_le(out.fns, e);
+    out.fns = buf_push_u32_le(out.fns, pcount);
+    out.fns = buf_push_u32_le(out.fns, retty);
+    out.fns = buf_push_u32_le(out.fns, phead);
+    if out.fns.err != 0 {
+        out = ck_fail(out, 108, s);
+    }
+    return out;
+}
+
+fn ck_push_local(ck: Checked, s: i64, e: i64, ty: i64,
+    mutable: i64,) -> Checked {
+    let mut out: Checked = ck;
+    out.locals = buf_push_u32_le(out.locals, s);
+    out.locals = buf_push_u32_le(out.locals, e);
+    out.locals = buf_push_u32_le(out.locals, ty);
+    out.locals = buf_push_u32_le(out.locals, mutable);
+    out.locals = buf_push_u32_le(out.locals, 0);
+    out.locals = buf_push_u32_le(out.locals, 0);
+    if out.locals.err != 0 {
+        out = ck_fail(out, 108, s);
+    }
+    return out;
+}
+
+fn ck_local_count(ck: Checked) -> i64 {
+    return ck.locals.len / 24;
+}
+
+fn ck_local_lookup(ck: Checked, s: i64, e: i64) -> i64 {
+    let mut i: i64 = ck_local_count(ck) - 1;
+    let mut out: i64 = 0 - 1;
+    while i >= 0 && out == 0 - 1 {
+        let mut ls: i64 = buf_u32_le(ck.locals, i * 24);
+        let mut le: i64 = buf_u32_le(ck.locals, i * 24 + 4);
+        if ck_name_eq(ck, s, e, ls, le) {
+            out = i;
+        }
+        i = i - 1;
+    }
+    return out;
+}
+
+fn ck_local_ty(ck: Checked, idx: i64) -> i64 {
+    return buf_u32_le(ck.locals, idx * 24 + 8);
+}
+
+fn ck_local_mut(ck: Checked, idx: i64) -> i64 {
+    return buf_u32_le(ck.locals, idx * 24 + 12);
+}
+
+// Fn record index for a (possibly `::`-qualified) call name, or -1.
+fn ck_fn_lookup(ck: Checked, s: i64, e: i64) -> i64 {
+    let mut total: i64 = ck.fns.len / 20;
+    let mut i: i64 = 0;
+    while i < total {
+        let mut fs: i64 = buf_u32_le(ck.fns, i * 20);
+        let mut fe: i64 = buf_u32_le(ck.fns, i * 20 + 4);
+        if ck_name_eq(ck, s, e, fs, fe) {
+            return i;
+        }
+        i = i + 1;
+    }
+    let mut ss: i64 = ck_suffix_start(ck, s, e);
+    if ss == s {
+        return 0 - 1;
+    }
+    i = 0;
+    while i < total {
+        let mut fs2: i64 = buf_u32_le(ck.fns, i * 20);
+        let mut fe2: i64 = buf_u32_le(ck.fns, i * 20 + 4);
+        if ck_name_eq(ck, ss, e, fs2, fe2) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn ck_is_int_ty(t: i64) -> Bool {
+    return t >= 1 && t <= 10;
+}
+
+// Unknown (0) and custom/other (19) are wildcards; int widths are
+// mutually compatible; everything else must match exactly.
+fn ck_ty_compat(a: i64, b: i64) -> Bool {
+    if a == 0 || b == 0 || a == 19 || b == 19 {
+        return true;
+    }
+    if ck_is_int_ty(a) && ck_is_int_ty(b) {
+        return true;
+    }
+    return a == b;
+}
+
+fn ck_lit_in_range(ty: i64, v: i64) -> Bool {
+    if ty == 1 {
+        return v >= 0 - 128 && v <= 127;
+    }
+    if ty == 2 {
+        return v >= 0 - 32768 && v <= 32767;
+    }
+    if ty == 3 {
+        return v >= 0 - 2147483648 && v <= 2147483647;
+    }
+    if ty == 6 {
+        return v >= 0 && v <= 255;
+    }
+    if ty == 7 {
+        return v >= 0 && v <= 65535;
+    }
+    if ty == 8 {
+        return v >= 0 && v <= 4294967295;
+    }
+    if ty == 4 || ty == 5 || ty == 9 || ty == 10 {
+        return true;
+    }
+    return false;
+}
+
+// True for an IntLit node, or unary-minus applied to one (tag 13,
+// operator token tag 41 = Minus).
+fn ck_is_int_lit(p: Parser, idx: i64) -> Bool {
+    if idx < 0 {
+        return false;
+    }
+    if node_tag(p, idx) == 4 {
+        return true;
+    }
+    if node_tag(p, idx) == 13 && node_a(p, idx) == 41 {
+        let mut inner: i64 = ck_idx(node_c(p, idx));
+        return inner >= 0 && node_tag(p, inner) == 4;
+    }
+    return false;
+}
+
+fn ck_lit_value(p: Parser, idx: i64) -> i64 {
+    if node_tag(p, idx) == 13 {
+        return 0 - node_value(p, ck_idx(node_c(p, idx)));
+    }
+    return node_value(p, idx);
+}
+
+// Check an inferred value against an expected (annotated) type.
+// Int literals adapt to any int width whose range they fit.
+fn ck_check_annot(ck: Checked, annot: i64, val_idx: i64, val_ty: i64,
+    at: i64,) -> Checked {
+    if ck.err != 0 || annot == 0 || annot == 19 {
+        return ck;
+    }
+    if ck_is_int_lit(ck.p, val_idx) {
+        if ck_is_int_ty(annot) {
+            if ck_lit_in_range(annot, ck_lit_value(ck.p, val_idx)) {
+                return ck;
+            }
+            return ck_fail(ck, 105, at);
+        }
+        return ck_fail(ck, 105, at);
+    }
+    if ck_ty_compat(annot, val_ty) {
+        return ck;
+    }
+    return ck_fail(ck, 105, at);
+}
+
+fn ck_var(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    let mut s: i64 = node_a(out.p, idx);
+    let mut e: i64 = node_b(out.p, idx);
+    let mut li: i64 = ck_local_lookup(out, s, e);
+    if li == 0 - 1 {
+        if ck_word_eq(out, s, e, "None") {
+            out.last_ty = 18;
+            return out;
+        }
+        out.last_ty = 0;
+        return ck_fail(out, 101, s);
+    }
+    out.last_ty = ck_local_ty(out, li);
+    return out;
+}
+
+fn ck_binop(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck_expr(ck, ck_idx(node_c(ck.p, idx)));
+    if out.err != 0 {
+        return out;
+    }
+    let mut lt: i64 = out.last_ty;
+    out = ck_expr(out, ck_idx(node_d(out.p, idx)));
+    if out.err != 0 {
+        return out;
+    }
+    let mut rt: i64 = out.last_ty;
+    let mut op: i64 = node_a(out.p, idx);
+    let mut at: i64 = node_span_s(out.p, idx);
+    if op == 53 || op == 54 {
+        if (lt == 0 || lt == 11 || lt == 19) &&
+            (rt == 0 || rt == 11 || rt == 19) {
+            out.last_ty = 11;
+            return out;
+        }
+        out.last_ty = 11;
+        return ck_fail(out, 105, at);
+    }
+    if op == 46 || op == 48 {
+        out.last_ty = 11;
+        if ck_ty_compat(lt, rt) {
+            return out;
+        }
+        return ck_fail(out, 105, at);
+    }
+    if op >= 49 && op <= 52 {
+        out.last_ty = 11;
+        if ck_ty_compat(lt, rt) {
+            return out;
+        }
+        return ck_fail(out, 105, at);
+    }
+    if op == 40 && lt == 12 && rt == 12 {
+        out.last_ty = 12;
+        return out;
+    }
+    let mut lok: Bool = ck_is_int_ty(lt) || lt == 0 || lt == 19;
+    let mut rok: Bool = ck_is_int_ty(rt) || rt == 0 || rt == 19;
+    if lok && rok {
+        if ck_is_int_ty(lt) {
+            out.last_ty = lt;
+        } else if ck_is_int_ty(rt) {
+            out.last_ty = rt;
+        } else {
+            out.last_ty = 4;
+        }
+        return out;
+    }
+    out.last_ty = 4;
+    return ck_fail(out, 105, at);
+}
+
+fn ck_unary(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck_expr(ck, ck_idx(node_c(ck.p, idx)));
+    if out.err != 0 {
+        return out;
+    }
+    let mut ot: i64 = out.last_ty;
+    let mut op: i64 = node_a(out.p, idx);
+    if op == 41 {
+        if ck_is_int_ty(ot) {
+            out.last_ty = ot;
+            return out;
+        }
+        if ot == 0 || ot == 19 {
+            out.last_ty = 4;
+            return out;
+        }
+        out.last_ty = 4;
+        return ck_fail(out, 105, node_span_s(out.p, idx));
+    }
+    if ot == 0 || ot == 11 || ot == 19 {
+        out.last_ty = 11;
+        return out;
+    }
+    out.last_ty = 11;
+    return ck_fail(out, 105, node_span_s(out.p, idx));
+}
+
+fn ck_call(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    let mut s: i64 = node_a(out.p, idx);
+    let mut e: i64 = node_b(out.p, idx);
+    let mut argc: i64 = node_d(out.p, idx);
+    let mut head: i64 = ck_idx(node_c(out.p, idx));
+    let mut fi: i64 = ck_fn_lookup(out, s, e);
+    if fi >= 0 {
+        let mut pcount: i64 = buf_u32_le(out.fns, fi * 20 + 8);
+        let mut retty: i64 = buf_u32_le(out.fns, fi * 20 + 12);
+        let mut phead: i64 = ck_idx(buf_u32_le(out.fns, fi * 20 + 16));
+        if argc != pcount {
+            return ck_fail(out, 107, s);
+        }
+        let mut aidx: i64 = head;
+        let mut pidx: i64 = phead;
+        while aidx >= 0 && out.err == 0 {
+            let mut cur: i64 = aidx;
+            out = ck_expr(out, cur);
+            if out.err == 0 && pidx >= 0 {
+                let mut pty: i64 = param_ty(out.p, pidx);
+                out = ck_check_annot(out, pty, cur, out.last_ty,
+                    node_span_s(out.p, cur),);
+                pidx = ck_idx(param_next(out.p, pidx));
+            }
+            if out.err == 0 {
+                aidx = ck_idx(node_next(out.p, cur));
+            }
+        }
+        out.last_ty = retty;
+        return out;
+    }
+    if ck_word_eq(out, s, e, "print") {
+        if argc != 1 {
+            return ck_fail(out, 107, s);
+        }
+        if head >= 0 {
+            out = ck_expr(out, head);
+        }
+        out.last_ty = 15;
+        return out;
+    }
+    if ck_word_eq(out, s, e, "len") {
+        if argc != 1 {
+            return ck_fail(out, 107, s);
+        }
+        if head >= 0 {
+            out = ck_expr(out, head);
+        }
+        if out.err == 0 {
+            let mut aty: i64 = out.last_ty;
+            if ck_is_int_ty(aty) || aty == 11 || aty == 14 ||
+                aty == 15 {
+                return ck_fail(out, 105, s);
+            }
+        }
+        out.last_ty = 4;
+        return out;
+    }
+    if ck_word_eq(out, s, e, "Ok") || ck_word_eq(out, s, e, "Err") {
+        if argc != 1 {
+            return ck_fail(out, 107, s);
+        }
+        if head >= 0 {
+            out = ck_expr(out, head);
+        }
+        out.last_ty = 17;
+        return out;
+    }
+    if ck_word_eq(out, s, e, "Some") {
+        if argc != 1 {
+            return ck_fail(out, 107, s);
+        }
+        if head >= 0 {
+            out = ck_expr(out, head);
+        }
+        out.last_ty = 18;
+        return out;
+    }
+    let mut wty: i64 = ty_code_of(out.p, s, e);
+    if ck_is_int_ty(wty) {
+        if argc != 1 {
+            return ck_fail(out, 107, s);
+        }
+        if head >= 0 {
+            out = ck_expr(out, head);
+        }
+        out.last_ty = wty;
+        return out;
+    }
+    return ck_fail(out, 102, s);
+}
+
+fn ck_if(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck_expr(ck, ck_idx(node_c(ck.p, idx)));
+    if out.err != 0 {
+        return out;
+    }
+    let mut ct: i64 = out.last_ty;
+    if ct != 0 && ct != 11 && ct != 19 {
+        return ck_fail(out, 105, node_span_s(out.p, idx));
+    }
+    out = ck_block(out, ck_idx(node_d(out.p, idx)));
+    if out.err != 0 {
+        return out;
+    }
+    let mut tt: i64 = out.last_ty;
+    let mut els: i64 = ck_idx(node_e(out.p, idx));
+    if els == 0 - 1 {
+        out.last_ty = 15;
+        return out;
+    }
+    if node_tag(out.p, els) == 3 {
+        out = ck_block(out, els);
+    } else {
+        out = ck_expr(out, els);
+    }
+    if out.err != 0 {
+        return out;
+    }
+    let mut et: i64 = out.last_ty;
+    if tt != 15 && et != 15 && ck_ty_compat(tt, et) == false {
+        return ck_fail(out, 105, node_span_s(out.p, idx));
+    }
+    if tt != 0 && tt != 15 {
+        out.last_ty = tt;
+    } else {
+        out.last_ty = et;
+    }
+    return out;
+}
+
+fn ck_whcond(ck: Checked, cond_ty: i64, at: i64) -> Checked {
+    if cond_ty == 0 || cond_ty == 11 || cond_ty == 19 {
+        return ck;
+    }
+    return ck_fail(ck, 105, at);
+}
+
+fn ck_expr(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    if idx < 0 || out.err != 0 {
+        out.last_ty = 0;
+        return out;
+    }
+    let mut tag: i64 = node_tag(out.p, idx);
+    if tag == 4 {
+        out.last_ty = 4;
+        return out;
+    }
+    if tag == 5 {
+        out.last_ty = 12;
+        return out;
+    }
+    if tag == 6 {
+        out.last_ty = 14;
+        return out;
+    }
+    if tag == 7 {
+        out.last_ty = 13;
+        return out;
+    }
+    if tag == 8 {
+        out.last_ty = 11;
+        return out;
+    }
+    if tag == 9 {
+        out.last_ty = 15;
+        return out;
+    }
+    if tag == 10 {
+        return ck_var(out, idx);
+    }
+    if tag == 11 {
+        return ck_call(out, idx);
+    }
+    if tag == 12 {
+        return ck_binop(out, idx);
+    }
+    if tag == 13 {
+        return ck_unary(out, idx);
+    }
+    if tag == 14 {
+        return ck_if(out, idx);
+    }
+    if tag == 3 {
+        return ck_block(out, idx);
+    }
+    if tag == 17 {
+        out = ck_expr(out, ck_idx(node_c(out.p, idx)));
+        if out.err != 0 {
+            return out;
+        }
+        out = ck_whcond(out, out.last_ty, node_span_s(out.p, idx));
+        if out.err != 0 {
+            return out;
+        }
+        out = ck_block(out, ck_idx(node_d(out.p, idx)));
+        out.last_ty = 15;
+        return out;
+    }
+    if tag == 21 {
+        out = ck_expr(out, ck_idx(node_c(out.p, idx)));
+        out.last_ty = 0;
+        return out;
+    }
+    if tag == 22 {
+        out = ck_expr(out, ck_idx(node_c(out.p, idx)));
+        if out.err != 0 {
+            return out;
+        }
+        out = ck_expr(out, ck_idx(node_d(out.p, idx)));
+        if out.err != 0 {
+            return out;
+        }
+        let mut it: i64 = out.last_ty;
+        if ck_is_int_ty(it) || it == 0 || it == 19 {
+            out.last_ty = 0;
+            return out;
+        }
+        out.last_ty = 0;
+        return ck_fail(out, 105, node_span_s(out.p, idx));
+    }
+    if tag == 23 {
+        out = ck_expr(out, ck_idx(node_c(out.p, idx)));
+        if out.err != 0 {
+            return out;
+        }
+        let mut bt: i64 = out.last_ty;
+        let mut lo: i64 = ck_idx(node_d(out.p, idx));
+        if lo >= 0 {
+            out = ck_expr(out, lo);
+            if out.err != 0 {
+                return out;
+            }
+            out = ck_whcond(out, out.last_ty, node_span_s(out.p, lo));
+        }
+        let mut hi: i64 = ck_idx(node_e(out.p, idx));
+        if out.err == 0 && hi >= 0 {
+            out = ck_expr(out, hi);
+            if out.err == 0 {
+                out = ck_whcond(out, out.last_ty,
+                    node_span_s(out.p, hi),);
+            }
+        }
+        if bt == 12 || bt == 13 || bt == 16 {
+            out.last_ty = bt;
+        } else {
+            out.last_ty = 0;
+        }
+        return out;
+    }
+    if tag == 24 {
+        let mut first_ty: i64 = 0;
+        let mut cur2: i64 = ck_idx(node_c(out.p, idx));
+        while cur2 >= 0 && out.err == 0 {
+            let mut en: i64 = cur2;
+            out = ck_expr(out, en);
+            if out.err == 0 {
+                let mut et2: i64 = out.last_ty;
+                if et2 != 0 && et2 != 19 {
+                    if first_ty == 0 {
+                        first_ty = et2;
+                    } else if ck_ty_compat(first_ty, et2) == false {
+                        out = ck_fail(out, 105,
+                            node_span_s(out.p, en),);
+                    }
+                }
+                cur2 = ck_idx(node_next(out.p, en));
+            }
+        }
+        out.last_ty = 16;
+        return out;
+    }
+    if tag == 20 {
+        return ck_expr(out, ck_idx(node_c(out.p, idx)));
+    }
+    out.last_ty = 0;
+    return out;
+}
+
+fn ck_let(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck_expr(ck, ck_idx(node_c(ck.p, idx)));
+    if out.err != 0 {
+        return out;
+    }
+    let mut vt: i64 = out.last_ty;
+    let mut val_idx: i64 = ck_idx(node_c(out.p, idx));
+    let mut annot: i64 = 0;
+    if node_e(out.p, idx) == 1 {
+        annot = node_pad(out.p, idx);
+    }
+    out = ck_check_annot(out, annot, val_idx, vt,
+        node_span_s(out.p, idx),);
+    if out.err != 0 {
+        return out;
+    }
+    let mut bind_ty: i64 = vt;
+    if annot != 0 {
+        bind_ty = annot;
+    }
+    out = ck_push_local(out, node_a(out.p, idx), node_b(out.p, idx),
+        bind_ty, node_d(out.p, idx),);
+    out.last_ty = 15;
+    return out;
+}
+
+fn ck_assign(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    let mut place: i64 = ck_idx(node_c(out.p, idx));
+    let mut val_idx: i64 = ck_idx(node_d(out.p, idx));
+    out = ck_expr(out, place);
+    if out.err != 0 {
+        return out;
+    }
+    let mut root: i64 = place;
+    let mut rtag: i64 = node_tag(out.p, root);
+    while rtag == 21 || rtag == 22 || rtag == 23 {
+        root = ck_idx(node_c(out.p, root));
+        if root < 0 {
+            rtag = 0;
+        } else {
+            rtag = node_tag(out.p, root);
+        }
+    }
+    let mut bind_ty: i64 = 0;
+    if root >= 0 && node_tag(out.p, root) == 10 {
+        let mut li: i64 = ck_local_lookup(out, node_a(out.p, root),
+            node_b(out.p, root),);
+        if li >= 0 {
+            bind_ty = ck_local_ty(out, li);
+            if ck_local_mut(out, li) == 0 {
+                return ck_fail(out, 106, node_span_s(out.p, root));
+            }
+        }
+    }
+    out = ck_expr(out, val_idx);
+    if out.err != 0 {
+        return out;
+    }
+    if node_tag(out.p, place) == 10 {
+        out = ck_check_annot(out, bind_ty, val_idx, out.last_ty,
+            node_span_s(out.p, idx),);
+        if out.err != 0 {
+            return out;
+        }
+    }
+    out.last_ty = 15;
+    return out;
+}
+
+fn ck_return(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    let mut eidx: i64 = ck_idx(node_c(out.p, idx));
+    if eidx == 0 - 1 {
+        if out.ret_ty != 0 && out.ret_ty != 15 && out.ret_ty != 19 {
+            return ck_fail(out, 105, node_span_s(out.p, idx));
+        }
+        out.last_ty = 15;
+        return out;
+    }
+    out = ck_expr(out, eidx);
+    if out.err != 0 {
+        return out;
+    }
+    out = ck_check_annot(out, out.ret_ty, eidx, out.last_ty,
+        node_span_s(out.p, idx),);
+    out.last_ty = 15;
+    return out;
+}
+
+fn ck_stmt(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    if idx < 0 || out.err != 0 {
+        return out;
+    }
+    let mut tag: i64 = node_tag(out.p, idx);
+    if tag == 2 {
+        return ck_let(out, idx);
+    }
+    if tag == 15 {
+        return ck_return(out, idx);
+    }
+    if tag == 16 {
+        return ck_assign(out, idx);
+    }
+    if tag == 18 || tag == 19 {
+        out.last_ty = 15;
+        return out;
+    }
+    return ck_expr(out, idx);
+}
+
+fn ck_block(ck: Checked, idx: i64) -> Checked {
+    let mut out: Checked = ck;
+    if idx < 0 || out.err != 0 {
+        out.last_ty = 15;
+        return out;
+    }
+    let mut saved: i64 = out.locals.len;
+    let mut cur: i64 = ck_idx(node_c(out.p, idx));
+    while cur >= 0 && out.err == 0 {
+        let mut nxt: i64 = ck_idx(node_next(out.p, cur));
+        out = ck_stmt(out, cur);
+        cur = nxt;
+    }
+    let mut tail_ty: i64 = 15;
+    if out.err == 0 {
+        let mut tail: i64 = ck_idx(node_e(out.p, idx));
+        if tail >= 0 {
+            out = ck_expr(out, tail);
+            tail_ty = out.last_ty;
+        }
+    }
+    out = ck_trunc_locals(out, saved);
+    if out.err == 0 {
+        out.last_ty = tail_ty;
+    }
+    return out;
+}
+
+fn check_program(p: Parser) -> Checked {
+    let mut ck: Checked = Checked { p: p, fns: buf_new(),
+        locals: buf_new(), err: 0, err_pos: 0, last_ty: 0,
+        ret_ty: 0, };
+    if p.err != 0 {
+        ck.err = p.err;
+        ck.err_pos = p.err_pos;
+        return ck;
+    }
+    let mut prog: i64 = 0 - 1;
+    let mut i: i64 = 0;
+    while i < p.count {
+        if node_tag(p, i) == 0 {
+            prog = i;
+        }
+        i = i + 1;
+    }
+    if prog == 0 - 1 {
+        return ck_fail(ck, 105, 0);
+    }
+    let mut head: i64 = ck_idx(node_a(p, prog));
+    // Pass 1: register fn names, rejecting duplicates.
+    let mut cur: i64 = head;
+    while cur >= 0 && ck.err == 0 {
+        if node_tag(ck.p, cur) == 1 {
+            let mut ns: i64 = node_a(ck.p, cur);
+            let mut ne: i64 = node_b(ck.p, cur);
+            if ck_fn_lookup(ck, ns, ne) >= 0 {
+                let mut dup: Checked = ck_fail(ck, 103, ns);
+                return dup;
+            }
+            let mut phead2: i64 = ck_idx(node_pad(ck.p, cur));
+            let mut phead_enc: i64 = phead2;
+            if phead2 == 0 - 1 {
+                phead_enc = 4294967295;
+            }
+            ck = ck_push_fn(ck, ns, ne, node_d(ck.p, cur),
+                node_value(ck.p, cur), phead_enc,);
+        }
+        cur = ck_idx(node_next(ck.p, cur));
+    }
+    if ck.err != 0 {
+        return ck;
+    }
+    // Pass 2: bind params, walk bodies.
+    cur = head;
+    while cur >= 0 && ck.err == 0 {
+        if node_tag(ck.p, cur) == 1 {
+            ck = ck_trunc_locals(ck, 0);
+            ck.ret_ty = node_value(ck.p, cur);
+            let mut pidx: i64 = ck_idx(node_pad(ck.p, cur));
+            while pidx >= 0 && ck.err == 0 {
+                let mut pns: i64 = param_s(ck.p, pidx);
+                let mut pne: i64 = param_e(ck.p, pidx);
+                if ck_local_lookup(ck, pns, pne) >= 0 {
+                    ck = ck_fail(ck, 104, pns);
+                } else {
+                    ck = ck_push_local(ck, pns, pne,
+                        param_ty(ck.p, pidx), 0,);
+                }
+                pidx = ck_idx(param_next(ck.p, pidx));
+            }
+            if ck.err == 0 {
+                ck = ck_block(ck, ck_idx(node_c(ck.p, cur)));
+            }
+        }
+        cur = ck_idx(node_next(ck.p, cur));
+    }
+    ck = ck_trunc_locals(ck, 0);
+    ck.ret_ty = 0;
+    return ck;
+}

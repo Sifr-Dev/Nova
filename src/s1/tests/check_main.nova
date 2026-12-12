@@ -1,0 +1,39 @@
+// Stage 3 test driver: lex + parse + check three tiny embedded
+// snippets and print the checker error code for each:
+//   valid snippet (params, annotated lets incl. u8, call, if/else,
+//     while, print)                      -> 0
+//   duplicate fn name                    -> 103 (duplicate fn)
+//   undefined variable in a let init     -> 101 (undefined name)
+//
+// s0seed multi-file compilation rejects cross-module references to
+// non-`pub` items (SV205) and the Stage 1-3 fragments carry no `pub`
+// yet, so build by concatenation (Stage 1/2 precedent):
+//   cat buffer.nova lexer.nova parser.nova checker.nova tests/check_main.nova > /tmp/s1stage3.nova
+//   s0seed /tmp/s1stage3.nova -o /tmp/s1stage3 && /tmp/s1stage3
+// Expected output:
+//   0
+//   103
+//   101
+//
+// The snippets are Nova string literals, so their braces are doubled
+// (`{{`/`}}`) for s0seed's interpolation lexer and inner quotes are
+// escaped. `check_program` propagates a parse/lex error unchanged
+// when p.err != 0; all three snippets parse cleanly, so the printed
+// codes are checker codes (see checker.nova header for the table).
+
+fn check_snippet(s: str) -> i64 {
+    let lx: Lexed = lex_text(s);
+    let p: Parser = parse_lexed(lx);
+    let ck: Checked = check_program(p);
+    return ck.err;
+}
+
+fn main() {
+    let valid: str =
+        "fn add(a: i64, b: i64) -> i64 {{ return a + b; }} fn main() {{ let mut x: i64 = 40; let p: u8 = 200; let ok: Bool = true; let s: str = \"hi\"; x = add(x, p); if ok {{ print(s); }} else {{ print(x); }} while x > 100 {{ x = x - 1; }} }}";
+    let dup: str = "fn dup() -> i64 {{ return 1; }} fn dup() -> i64 {{ return 2; }}";
+    let undef: str = "fn main() {{ let x: i64 = missing + 1; }}";
+    print(check_snippet(valid));
+    print(check_snippet(dup));
+    print(check_snippet(undef));
+}
