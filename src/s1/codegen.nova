@@ -1,6 +1,7 @@
 // Stage 5 (widened): codegen walking the checker/parser AST arena
 // records and emitting x86-64 bytes into a Buffer arena (the
-// `code` field of asm.nova's Asm, a buf_big() buffer). Written
+// `code` field of asm.nova's Asm; whole-program buffers are
+// input-sized packed buffers, see Limits below). Written
 // only in the s0seed subset (no bitwise/shift ops, no >6-arg
 // calls in this source: the installed seed rejects both).
 // Multi-file module `codegen` (`use buffer; use lexer; use
@@ -66,7 +67,15 @@
 // 209 assembler error; 210 arena/temp-slot overflow; 211 no
 // main; 212 retired (>6 args now stack-passed).
 //
-// Limits: struct-payload ctors/patterns lose payloads in the
+// Limits: whole-program arenas are input-sized packed buffers
+// (floors = the old buf_big()/buf_new() caps so snippet arena
+// budgets are unchanged): code cap 2*src.len+16384 (own emitted
+// code is ~352 KiB, over the old 16 KiB buf_big cap), labs/fixes
+// src.len/4+4096 each, lits src.len/16+4096, data src.len/8+4096;
+// overflow stays explicit (asm err 10 -> 209 for code/labs/fixes,
+// lit/data err -> 210). Per-fn arenas (locals/loops/defers) keep
+// their old caps: own fns peak at ~35 lets. struct-payload
+// ctors/patterns lose payloads in the
 // parser (count 0 recorded; codegen zero-fills); field access on
 // aux-unknown bases uses global field-name search (first match);
 // return/break/continue/`?`/`fail` inside a defer body are 201;
@@ -3732,11 +3741,15 @@ fn cg_once(probe: Codegen, prog: i64, main_decl: i64, maxp: i64,
 }
 
 pub fn cg_compile(ck: Checked) -> Codegen {
+    let mut slen: i64 = ck.p.lx.src.len;
     let mut probe: Codegen = Codegen { ck: ck,
-        a: Asm { code: buf_big(), labs: buf_new(), fixes: buf_new(),
-            err: 0, },
-        locals: arena_in(), loops: buf_new(), lits: buf_new(),
-        data: buf_new(), err: 0, err_pos: 0, nextid: 0, tmp_hash: 0,
+        a: Asm { code: buf_packed(slen * 2 + 16384),
+            labs: buf_packed(slen / 4 + 4096),
+            fixes: buf_packed(slen / 4 + 4096), err: 0, },
+        locals: arena_in(), loops: buf_new(),
+        lits: buf_packed(slen / 16 + 4096),
+        data: buf_packed(slen / 8 + 4096), err: 0, err_pos: 0,
+        nextid: 0, tmp_hash: 0,
         trap: 0, ret_hash: 0, printint: 0, frame_bytes: 0,
         scratch_end: 0,
         next_slot: 1, defers: buf_new(), heap: 0,
@@ -3790,8 +3803,9 @@ pub fn cg_compile(ck: Checked) -> Codegen {
     if cg.err != 0 {
         return cg;
     }
-    let mut ma: Asm = Asm { code: buf_big(), labs: buf_new(),
-        fixes: buf_new(), err: 0, };
+    let mut ma: Asm = Asm { code: buf_packed(slen * 2 + 16384),
+        labs: buf_packed(slen / 4 + 4096),
+        fixes: buf_packed(slen / 4 + 4096), err: 0, };
     let mut main_ret: i64 = node_value(ck.p, main_decl);
     if cg.heap == 1 {
         ma = asm_mov_r64_load(ma, 13, 4, 0);

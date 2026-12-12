@@ -22,7 +22,12 @@ fn elf_base() -> i64 {
 }
 
 fn elf_wrap(code: Buffer, entry_offset: i64) -> Buffer {
-    let mut out: Buffer = buf_big();
+    // Exact-sized packed output (176 header bytes + code): the
+    // old buf_big() capped the ELF at 16384 B, far below the
+    // ~352 KiB ELF emitted for the S1 sources themselves.
+    // Overflow still surfaces as Buffer err (2 propagated, 3 on
+    // length mismatch below).
+    let mut out: Buffer = buf_packed(176 + buf_len(code));
     if buf_len(code) == 0 {
         out.err = 1;
         return out;

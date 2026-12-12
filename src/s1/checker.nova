@@ -83,11 +83,15 @@ pub struct Checked { p: Parser, fns: Buffer, locals: Buffer, err: i64,
     enums: Buffer, consts: Buffer, aliases: Buffer, tol: i64,
     laux: i64, }
 
-// The checker arenas are buf_new() buffers (4096 logical bytes
-// since the front-end widening: at most 204 fn records, 170 live
-// local records, 256 struct/enum/alias records per check -- chunk
-// checks hold one declaration, whole-program checks of snippet
-// size are far below these caps; overflow is error 108).
+// Checker arenas: `fns` is a whole-program input-sized packed
+// buffer (cap src.len/2 + 4096 logical bytes, floor = the old
+// buf_new() 4096: the 348 own-source fns need 6960 B, over the old
+// 204-record cap); overflow is error 108. The other arenas stay
+// buf_new() (4096 logical bytes): `locals` holds only live locals
+// (truncated to 0 between fns, so at most 170 records -- own fns
+// peak at ~35 lets) and structs/enums/consts/aliases are
+// whole-program but tiny in own sources (9 structs, 2 enums, 0
+// consts, 18 use-aliases); overflow is error 108 for all.
 // Record layouts in the checker arenas (u32le fields):
 //   fns     20 bytes: +0 name start, +4 name end, +8 param count,
 //           +12 return type code, +16 param-head record index/NONE
@@ -1843,7 +1847,8 @@ pub fn check_program_chunk(p: Parser) -> Checked {
 }
 
 fn ck_check(p: Parser, tol: i64) -> Checked {
-    let mut ck: Checked = Checked { p: p, fns: buf_new(),
+    let mut ck: Checked = Checked { p: p,
+        fns: buf_packed(p.lx.src.len / 2 + 4096),
         locals: buf_new(), err: 0, err_pos: 0, last_ty: 0,
         ret_ty: 0, structs: buf_new(), enums: buf_new(),
         consts: buf_new(), aliases: buf_new(), tol: tol, laux: 0, };

@@ -1,7 +1,9 @@
 # Bootstrap status — fixpoint audit (2026-12-12, updated for the B3 driver)
 
-**Verdict (latest run): FAIL, exit 1 — S1 is now built by S0, S2 is
-rejected by S1, S3 is not built. No fixpoint**
+**Verdict (latest run): FAIL, exit 1 — S1 is built by a freshly built
+S0 and is strict-clean, S2 traps 101 inside S1 (seed 256 KiB arena
+still in place; driver/codegen/checker caps raised in place, below),
+S3 is not built. No fixpoint**
 (`SHA256(S1)==SHA256(S2)==SHA256(S3)` was NOT verified; S2/S3 do not
 exist). Detail in the update section directly below; the original
 audit that follows it (verdict then: NOT-READY, exit 2) is kept as
@@ -297,6 +299,63 @@ order is (1) seed-arena/driver-cap relief for single-process
 whole-TU compilation, (2) codegen/checker arena growth
 (16 KiB code buffer, 512-entry label/fixup tables, checker
 caps) toward whole-program emission sizes.
+
+Update 2026-12-12 (cap raise; seed arena relief checked and absent):
+s0seed's entry arena is still `ARENA_SIZE = 262144`
+(`src/s0seed/src/codegen.rs:80`, mmap at `:3116`) with
+`READ_CAP = 65536` (`:84`) — no arena relief is present, so per the
+brief the cap raise below is in place and S2 remains arena-blocked
+(manual S2 generation traps 101 with no output, at the 4th sorted
+read: three read charges of 65,545 B = 196,635 B, the fourth exceeds
+262,144 B; `codegen.nova` 136,726 B and `parser.nova` 76,758 B also
+each exceed the 65,536 B per-file read cap, which traps
+independently). Changes (all in `src/s1/`, explicit overflow errors
+kept): driver combined-source cap 49,152 → 1,048,576 (1 MiB, fits the
+8-file set at 345,141 B; message now "source exceeds driver cap";
+the clean exit-1 path is reachable only once seed reads succeed).
+Checker: `fns` arena is now input-sized packed
+`buf_packed(src.len/2 + 4096)` (348 own fns × 20 B = 6,960 B exceeded
+the old 4,096 B / 204-record cap; overflow still 108); `locals` stays
+`buf_new()` (live-only, truncated per fn; own fns peak ~35 lets),
+structs/enums/consts/aliases stay `buf_new()` (own counts 9/2/0/18,
+all far below 256 records). Codegen: whole-program buffers are now
+input-sized packed buffers with the old caps as floors —
+code `2*src.len + 16384` (was the 16 KiB `buf_big()` cap; own emitted
+code is ~352 KiB: the S1 ELF below is 352,023 B incl. 176 B header),
+labs/fixes `src.len/4 + 4096` each, lits `src.len/16 + 4096`, data
+`src.len/8 + 4096`, applied to both the body Asm and the merged entry
+Asm (overflow still asm err 10 → codegen 209 for code/labs/fixes and
+lit/data err → 210; per-fn locals/loops/defers keep old caps). Elf:
+output is exact-sized `buf_packed(176 + len(code))` (was `buf_big()`,
+16,384 B cap; overflow still Buffer err 2/3). Driver write path:
+`drv_write_elf` bump-allocates exact slots `ceil(total/8)` (was a
+128-slot literal = 1,024 B) and `drv_str_view`'s branch flag is now
+size-independent (`len(a) < 0`; the old `len > 2048` test would have
+selected the `"x"` branch for any ELF over 16 KiB). Evidence (fresh
+S0 built in a temp cargo target: 9,725,640 B, SHA-256
+`ce7602bf…5220`, byte-identical to in-tree
+`src/s0seed/target/debug/s0seed`; `build/bootstrap/s0` `88cd130b…` is
+an older build and was not used): S1 rebuilt by S0 (352,023 B,
+SHA-256 `852e7d9d…1cf5`, `elf_check.py --strict` PASS); fib snippet
+via the B3 driver byte-identical (925 B, SHA-256 `6ab5daa8…69d`, runs
+`fib:`/`55`/`true`/`1`/`5`); pinned drivers unchanged (asm 274 lines
+…`3 4 1 0 2`, lexparse `0/91/0/46`, check `0/103/101`, codegen 935
+lines with extracted ELF == fib ELF, checkwide 17-case sequence
+exact, codegenwide 13 cases strict-clean with runs matching,
+case 13 trap 101). Canonical fixpoint rerun
+(`tools/bootstrap_fixpoint.py --s0 <fresh s0seed>` + all eight
+`src/s1/*.nova`): **FAIL, exit 1** — S0 PRESENT (`ce7602bf…5220`),
+S1 PRESENT (`852e7d9d…1cf5`, 352,023 B), S2 NOT-READY (S1 exited 101
+building S2), S3 NOT-BUILT. **No fixpoint claim:**
+`SHA256(S1)==SHA256(S2)==SHA256(S3)` is unverified and
+false-by-absence (S2/S3 do not exist). Remaining lockstep sites for
+when seed relief lands (values must match the seed exactly or
+S1≠S2): s0seed `ARENA_SIZE`/`READ_CAP` and the mirror constants in
+`src/s1/codegen.nova` (read_file subroutine caps 65545/65536 at
+`:1708/:1727`, bump-base `sub 262144` at `:1943/:2084`, entry-stub
+mmap `262144` at `:3815/:3829`); whole-TU lex/parse/check/codegen
+bump needs are multi-MB (input-sized packed arenas alone:
+toks ~2.8 MB, nodes ~3.9 MB at 345 KiB source).
 
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS
