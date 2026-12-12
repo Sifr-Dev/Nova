@@ -107,7 +107,9 @@ pub struct Codegen { ck: Checked, a: Asm, locals: Buffer, loops: Buffer,
 
 // locals records, 24 bytes: +0 name start, +4 name end, +8 slot
 // (1-based [rbp-8*slot]), +12 type code, +16 aux (struct idx+1 /
-// enum idx+1000000 / 0, mirroring the checker), +20 zero.
+// enum idx+1000000 / 0, mirroring the checker), +20 stored
+// source-expr index+1 (0 = none; immutable lets and match binds
+// only, for scrutinee payload-type recovery in cg_unwrap_scrut).
 // loops records, 24 bytes: +0 break hash, +4 continue hash,
 // +8/+12 zero, +16 defer-stack height (bytes) at loop entry.
 // defers records, 8 bytes: +0 body label hash.
@@ -453,6 +455,26 @@ fn cg_local_aux(cg: Codegen, s: i64, e: i64) -> i64 {
         i = i - 1;
     }
     return 0;
+}
+
+// Stored source-expr index for a local (+20 slot, value-1), or
+// -1 when none was stored (params, for vars, mutable lets).
+fn cg_local_init(cg: Codegen, s: i64, e: i64) -> i64 {
+    let mut total_li: i64 = cg.locals.len / 24;
+    let mut i_li: i64 = total_li - 1;
+    while i_li >= 0 {
+        let mut ls_li: i64 = buf_u32_le(cg.locals, i_li * 24);
+        let mut le_li: i64 = buf_u32_le(cg.locals, i_li * 24 + 4);
+        if ck_name_eq(cg.ck, s, e, ls_li, le_li) {
+            let mut stored_li: i64 = buf_u32_le(cg.locals, i_li * 24 + 20);
+            if stored_li == 0 {
+                return 0 - 1;
+            }
+            return stored_li - 1;
+        }
+        i_li = i_li - 1;
+    }
+    return 0 - 1;
 }
 
 // Struct/enum record lookups over the checker's arenas (same
@@ -1019,6 +1041,19 @@ fn cg_ty(cg: Codegen, idx: i64) -> i64 {
     }
     if tag == 37 { return 15; }
     if tag == 38 { return 15; }
+    if tag == 34 {
+        // `expr?`: payload type of the Ok/Some operand payload
+        // (vs<0 sentinel in cg_payload_ty = primary payload).
+        let mut inner34: i64 = ck_idx(node_c(cg.ck.p, idx));
+        let mut ity34: i64 = cg_ty(cg, inner34);
+        if ity34 == 17 || ity34 == 18 {
+            let mut pty34: i64 = cg_payload_ty(cg, inner34, 0 - 1, 0 - 1, 0);
+            if pty34 != 0 {
+                return pty34;
+            }
+        }
+        return 0;
+    }
     return 0;
 }
 
@@ -2805,10 +2840,196 @@ fn cg_structlit(cg: Codegen, idx: i64) -> Codegen {
     return cg_check_asm(out);
 }
 
+// Resolve a scrutinee-shaped expression to its construction
+// source: peel parens (tag 20) and block tails (tag 3), and
+// follow Vars to the stored expr of immutable lets / match
+// binds (locals +20 via cg_local_init). A Var with no stored
+// expr (param, for var, mutable let) resolves to itself, so
+// callers fall back to its flat type/aux. Depth-capped: a
+// same-name shadow cycle yields -1 (unknown), never a loop.
+fn cg_unwrap_scrut(cg: Codegen, idx: i64) -> i64 {
+    let mut cur_us: i64 = idx;
+    let mut steps_us: i64 = 0;
+    while cur_us >= 0 && steps_us < 64 {
+        let mut tag_us: i64 = node_tag(cg.ck.p, cur_us);
+        if tag_us == 20 {
+            cur_us = ck_idx(node_c(cg.ck.p, cur_us));
+        } else if tag_us == 3 {
+            let mut tail_us: i64 = ck_idx(node_e(cg.ck.p, cur_us));
+            if tail_us < 0 {
+                return cur_us;
+            }
+            cur_us = tail_us;
+        } else if tag_us == 10 {
+            let mut init_us: i64 = cg_local_init(cg,
+                node_a(cg.ck.p, cur_us), node_b(cg.ck.p, cur_us),);
+            if init_us < 0 {
+                return cur_us;
+            }
+            cur_us = init_us;
+        } else {
+            return cur_us;
+        }
+        steps_us = steps_us + 1;
+    }
+    return 0 - 1;
+}
+
+// True when `idx` (after scrutinee resolution) is an argv_get
+// call: the one intrinsic whose Result payload types are known
+// in this compiler (Ok = str 12; Err = the index i64 4, the
+// shape cg_argv_get emits).
+fn cg_is_argv_get(cg: Codegen, idx: i64) -> Bool {
+    let mut cur_ag: i64 = cg_unwrap_scrut(cg, idx);
+    if cur_ag < 0 {
+        return false;
+    }
+    if node_tag(cg.ck.p, cur_ag) != 11 {
+        return false;
+    }
+    let mut s_ag: i64 = node_a(cg.ck.p, cur_ag);
+    let mut e_ag: i64 = node_b(cg.ck.p, cur_ag);
+    let mut ts_ag: i64 = cg_tail_start(cg, s_ag, e_ag);
+    return ck_word_eq(cg.ck, ts_ag, e_ag, "argv_get");
+}
+
+// Payload-arg expr at position `pos` when the resolved
+// scrutinee is a ctor construction of variant vs..ve (leading-
+// dot tag 33 or call-form tag 11 that is not a declared fn),
+// else -1. vs<0 means the primary payload (Ok/Some only).
+fn cg_ctor_arg(cg: Codegen, scrut: i64, vs: i64, ve: i64, pos: i64) -> i64 {
+    let mut cur_ca: i64 = cg_unwrap_scrut(cg, scrut);
+    if cur_ca < 0 {
+        return 0 - 1;
+    }
+    let mut tag_ca: i64 = node_tag(cg.ck.p, cur_ca);
+    if tag_ca != 33 && tag_ca != 11 {
+        return 0 - 1;
+    }
+    let mut s_ca: i64 = node_a(cg.ck.p, cur_ca);
+    let mut e_ca: i64 = node_b(cg.ck.p, cur_ca);
+    if tag_ca == 11 {
+        if cg_find_fn(cg, s_ca, e_ca) >= 0 {
+            return 0 - 1;
+        }
+        s_ca = cg_tail_start(cg, s_ca, e_ca);
+    }
+    if vs >= 0 {
+        if ck_name_eq(cg.ck, s_ca, e_ca, vs, ve) == false {
+            return 0 - 1;
+        }
+    } else if ck_word_eq(cg.ck, s_ca, e_ca, "Ok") == false &&
+        ck_word_eq(cg.ck, s_ca, e_ca, "Some") == false {
+        return 0 - 1;
+    }
+    let mut cur2_ca: i64 = ck_idx(node_c(cg.ck.p, cur_ca));
+    let mut i_ca: i64 = 0;
+    while cur2_ca >= 0 && i_ca < pos {
+        cur2_ca = ck_idx(node_next(cg.ck.p, cur2_ca));
+        i_ca = i_ca + 1;
+    }
+    return cur2_ca;
+}
+
+// Flat type of payload `pos` of variant vs..ve of `scrut`:
+// the ctor arg's cg_ty when the scrutinee construction is
+// visible, else the argv_get intrinsic payload types, else 0
+// (unknown: inner generic types are discarded by the parser,
+// and enum variant records carry only payload counts).
+fn cg_payload_ty(cg: Codegen, scrut: i64, vs: i64, ve: i64, pos: i64) -> i64 {
+    let mut arg_pt: i64 = cg_ctor_arg(cg, scrut, vs, ve, pos);
+    if arg_pt >= 0 {
+        return cg_ty(cg, arg_pt);
+    }
+    if pos == 0 && cg_is_argv_get(cg, scrut) {
+        if vs < 0 {
+            return 12;
+        }
+        if ck_word_eq(cg.ck, vs, ve, "Ok") {
+            return 12;
+        }
+        if ck_word_eq(cg.ck, vs, ve, "Err") {
+            return 4;
+        }
+    }
+    return 0;
+}
+
+// Aux (struct/enum identity) of payload `pos`: cg_aux of the
+// visible ctor arg, else 0.
+fn cg_payload_aux(cg: Codegen, scrut: i64, vs: i64, ve: i64, pos: i64) -> i64 {
+    let mut arg_pa: i64 = cg_ctor_arg(cg, scrut, vs, ve, pos);
+    if arg_pa >= 0 {
+        return cg_aux(cg, arg_pa);
+    }
+    return 0;
+}
+
+// Element expr at `pos` when the resolved scrutinee is a
+// tuple/array literal (tags 35/24), else -1. Struct values
+// resolve element types from the declaration instead (aux in
+// cg_elem_ty); their literal-arg exprs are not positionally
+// chased here.
+fn cg_elem_expr(cg: Codegen, scrut: i64, pos: i64) -> i64 {
+    let mut cur_ee: i64 = cg_unwrap_scrut(cg, scrut);
+    if cur_ee < 0 {
+        return 0 - 1;
+    }
+    let mut tag_ee: i64 = node_tag(cg.ck.p, cur_ee);
+    if tag_ee != 35 && tag_ee != 24 {
+        return 0 - 1;
+    }
+    let mut cur2_ee: i64 = ck_idx(node_c(cg.ck.p, cur_ee));
+    let mut i_ee: i64 = 0;
+    while cur2_ee >= 0 && i_ee < pos {
+        cur2_ee = ck_idx(node_next(cg.ck.p, cur2_ee));
+        i_ee = i_ee + 1;
+    }
+    return cur2_ee;
+}
+
+// Flat type of tuple/struct/array element `pos`: the literal
+// element's cg_ty when visible, else the declared struct
+// field type at that position (saux = struct idx+1), else 0.
+fn cg_elem_ty(cg: Codegen, scrut: i64, saux: i64, pos: i64) -> i64 {
+    let mut elem_et: i64 = cg_elem_expr(cg, scrut, pos);
+    if elem_et >= 0 {
+        return cg_ty(cg, elem_et);
+    }
+    if saux >= 1 && saux < 1000000 {
+        let mut rec_et: i64 =
+            ck_idx(buf_u32_le(cg.ck.structs, (saux - 1) * 16 + 12));
+        let mut steps_et: i64 = 0;
+        while rec_et >= 0 && steps_et < pos {
+            rec_et = ck_idx(param_next(cg.ck.p, rec_et));
+            steps_et = steps_et + 1;
+        }
+        if rec_et >= 0 {
+            return param_ty(cg.ck.p, rec_et);
+        }
+    }
+    return 0;
+}
+
+// Aux of element `pos`: cg_aux of the visible literal
+// element, else 0 (declared field types carry no aux).
+fn cg_elem_aux(cg: Codegen, scrut: i64, pos: i64) -> i64 {
+    let mut elem_ea: i64 = cg_elem_expr(cg, scrut, pos);
+    if elem_ea >= 0 {
+        return cg_aux(cg, elem_ea);
+    }
+    return 0;
+}
+
 // Preallocate match bind slots from one pattern (first
 // alternative, seed-style): locals are pushed and truncated by
-// the caller after the arm.
-fn cg_pat_collect(cg: Codegen, pat: i64, ty: i64, aux: i64) -> Codegen {
+// the caller after the arm. Bind types propagate payload
+// types: ctor payloads via cg_payload_ty/aux over the
+// scrutinee expr `expr`, tuple/struct elements via
+// cg_elem_ty/aux; whole-value binds keep the level ty/aux.
+// Binds also store `expr` in locals +20 (see cg_local_init)
+// so a nested match on a bind can re-resolve its source.
+fn cg_pat_collect(cg: Codegen, pat: i64, ty: i64, aux: i64, expr: i64) -> Codegen {
     let mut out: Codegen = cg;
     if pat < 0 || out.err != 0 {
         return out;
@@ -2820,18 +3041,43 @@ fn cg_pat_collect(cg: Codegen, pat: i64, ty: i64, aux: i64) -> Codegen {
         out = cg_note_slot(out);
         out = cg_push_local(out, node_a(out.ck.p, pat),
             node_b(out.ck.p, pat), slot, ty, aux,);
+        if out.err == 0 && expr >= 0 {
+            out.locals = buf_patch_u32_le(out.locals,
+                out.locals.len - 4, expr + 1,);
+        }
         if out.err == 0 && node_d(out.ck.p, pat) == 1 {
             out = cg_pat_collect(out, ck_idx(node_c(out.ck.p, pat)),
-                ty, aux,);
+                ty, aux, expr,);
         }
         return out;
     }
-    if kind == 2 || kind == 3 || kind == 6 {
-        let mut cur: i64 = ck_idx(node_c(out.ck.p, pat));
-        while cur >= 0 && out.err == 0 {
-            let mut nxt: i64 = ck_idx(node_next(out.ck.p, cur));
-            out = cg_pat_collect(out, cur, 0, 0);
-            cur = nxt;
+    if kind == 2 || kind == 3 {
+        let mut vs_pc: i64 = node_a(out.ck.p, pat);
+        let mut ve_pc: i64 = node_b(out.ck.p, pat);
+        let mut i_pc: i64 = 0;
+        let mut cur_pc: i64 = ck_idx(node_c(out.ck.p, pat));
+        while cur_pc >= 0 && out.err == 0 {
+            let mut nxt_pc: i64 = ck_idx(node_next(out.ck.p, cur_pc));
+            let mut cexpr_pc: i64 = cg_ctor_arg(out, expr, vs_pc, ve_pc, i_pc);
+            let mut cty_pc: i64 = cg_payload_ty(out, expr, vs_pc, ve_pc, i_pc);
+            let mut caux_pc: i64 = cg_payload_aux(out, expr, vs_pc, ve_pc, i_pc);
+            out = cg_pat_collect(out, cur_pc, cty_pc, caux_pc, cexpr_pc);
+            i_pc = i_pc + 1;
+            cur_pc = nxt_pc;
+        }
+        return out;
+    }
+    if kind == 6 {
+        let mut i6_pc: i64 = 0;
+        let mut cur6_pc: i64 = ck_idx(node_c(out.ck.p, pat));
+        while cur6_pc >= 0 && out.err == 0 {
+            let mut nxt6_pc: i64 = ck_idx(node_next(out.ck.p, cur6_pc));
+            let mut cexpr6_pc: i64 = cg_elem_expr(out, expr, i6_pc);
+            let mut cty6_pc: i64 = cg_elem_ty(out, expr, aux, i6_pc);
+            let mut caux6_pc: i64 = cg_elem_aux(out, expr, i6_pc);
+            out = cg_pat_collect(out, cur6_pc, cty6_pc, caux6_pc, cexpr6_pc);
+            i6_pc = i6_pc + 1;
+            cur6_pc = nxt6_pc;
         }
         return out;
     }
@@ -2840,9 +3086,14 @@ fn cg_pat_collect(cg: Codegen, pat: i64, ty: i64, aux: i64) -> Codegen {
 
 // Test pattern `pat` against the value in slot; jump to `fail`
 // on mismatch. Payloads are materialised into temp slots.
+// `ctx` packs the level type/aux (ctx = saux*64 + sty, both
+// small) alongside the level scrutinee expr, so payload
+// propagation matches cg_pat_collect within the 6-arg limit.
 fn cg_pat_test(cg: Codegen, pat: i64, slot: i64, ff: i64,
-    sty: i64, saux: i64,) -> Codegen {
+    ctx: i64, expr: i64,) -> Codegen {
     let mut out: Codegen = cg;
+    let mut sty: i64 = ctx % 64;
+    let mut saux: i64 = ctx / 64;
     if pat < 0 || out.err != 0 {
         return out;
     }
@@ -2861,7 +3112,7 @@ fn cg_pat_test(cg: Codegen, pat: i64, slot: i64, ff: i64,
         out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * bslot, 0);
         if node_d(p, pat) == 1 {
             out = cg_pat_test(out, ck_idx(node_c(p, pat)), slot, ff,
-                sty, saux,);
+                ctx, expr,);
         }
         return cg_check_asm(out);
     }
@@ -2947,7 +3198,11 @@ fn cg_pat_test(cg: Codegen, pat: i64, slot: i64, ff: i64,
             out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
             out.a = asm_mov_r64_load(out.a, 0, 0, 8 + 8 * i);
             out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tsub, 0);
-            out = cg_pat_test(out, cur, tsub, ff, 0, 0);
+            let mut cexpr_pt: i64 = cg_ctor_arg(out, expr, s, e, i);
+            let mut cty_pt: i64 = cg_payload_ty(out, expr, s, e, i);
+            let mut caux_pt: i64 = cg_payload_aux(out, expr, s, e, i);
+            out = cg_pat_test(out, cur, tsub, ff,
+                caux_pt * 64 + cty_pt, cexpr_pt,);
             out.next_slot = saved_slot;
             i = i + 1;
             cur = nxt;
@@ -2970,7 +3225,11 @@ fn cg_pat_test(cg: Codegen, pat: i64, slot: i64, ff: i64,
             out.a = asm_mov_r64_load(out.a, 0, 5, 0 - 8 * slot);
             out.a = asm_mov_r64_load(out.a, 0, 0, base_off + 8 * i2);
             out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * tsub2, 0);
-            out = cg_pat_test(out, cur2, tsub2, ff, 0, 0);
+            let mut cexpr_t6: i64 = cg_elem_expr(out, expr, i2);
+            let mut cty_t6: i64 = cg_elem_ty(out, expr, saux, i2);
+            let mut caux_t6: i64 = cg_elem_aux(out, expr, i2);
+            out = cg_pat_test(out, cur2, tsub2, ff,
+                caux_t6 * 64 + cty_t6, cexpr_t6,);
             out.next_slot = saved_slot2;
             i2 = i2 + 1;
             cur2 = nxt2;
@@ -2986,6 +3245,7 @@ fn cg_match(cg: Codegen, idx: i64) -> Codegen {
     let mut scrut: i64 = ck_idx(node_c(p, idx));
     let mut sty: i64 = cg_ty(out, scrut);
     let mut saux: i64 = cg_aux(out, scrut);
+    let mut sexpr: i64 = cg_unwrap_scrut(out, scrut);
     let mut saved_slot: i64 = out.next_slot;
     out = cg_temp(out);
     if out.err != 0 { return out; }
@@ -3001,7 +3261,7 @@ fn cg_match(cg: Codegen, idx: i64) -> Codegen {
         let mut saved_locals: i64 = out.locals.len;
         let mut saved_slot2: i64 = out.next_slot;
         let mut head: i64 = ck_idx(node_c(p, arm));
-        out = cg_pat_collect(out, head, sty, saux);
+        out = cg_pat_collect(out, head, sty, saux, sexpr);
         if out.err != 0 { return out; }
         out = cg_fresh(out);
         let mut lwin: i64 = out.tmp_hash;
@@ -3012,7 +3272,7 @@ fn cg_match(cg: Codegen, idx: i64) -> Codegen {
             let mut anxt2: i64 = ck_idx(node_next(p, alt));
             out = cg_fresh(out);
             let mut lfail: i64 = out.tmp_hash;
-            out = cg_pat_test(out, alt, tscr, lfail, sty, saux);
+            out = cg_pat_test(out, alt, tscr, lfail, saux * 64 + sty, sexpr);
             if out.err != 0 { return out; }
             out.a = asm_jmp_label(out.a, lwin);
             out.a = asm_label(out.a, lfail);
@@ -3249,6 +3509,13 @@ fn cg_let(cg: Codegen, idx: i64) -> Codegen {
     out = cg_push_local(out, node_a(p, idx), node_b(p, idx), slot, ty,
         aux,);
     if out.err != 0 { return out; }
+    // Immutable lets only: remember the init expr (+20 slot) so
+    // a later match on this Var can recover payload types from
+    // its construction (cg_unwrap_scrut). Mutable lets may be
+    // reassigned, so their stored source would go stale.
+    if node_d(p, idx) == 0 && init >= 0 {
+        out.locals = buf_patch_u32_le(out.locals, out.locals.len - 4, init + 1);
+    }
     out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * slot, 0);
     return cg_check_asm(out);
 }

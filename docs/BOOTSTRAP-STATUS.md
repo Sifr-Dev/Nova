@@ -1,14 +1,18 @@
 # Bootstrap status — fixpoint audit (2026-12-12, updated for the B3 driver)
 
-**Verdict (latest run): FAIL, exit 1 — provisional S0 rebuilt from
-s0seed (16 MiB arena; READ_CAP raised 65,536 → 4,194,304 in
-lockstep in seed and S1), S1 built by it and strict-clean
-(SHA-256 `8d23aad0…77b`, 354,854 B). The single own-source
-checker-106 site is fixed, so S1's checker now accepts all
-eight inputs and the driver reaches codegen; S2 generation
-then exits 1 on codegen 201 at `main.nova:216` (str equality
-on a match-bound value), so no S2 file exists; S3 is not
-built. No fixpoint**
+**Verdict (latest run): FAIL, exit 1 — provisional S0 (16 MiB
+arena; READ_CAP 65,536 → 4,194,304 lockstep in seed and S1) at
+`build/bootstrap/s0` unchanged (SHA-256 `7223ed76…0f9cb3`), S1
+built by it from the current eight sources and strict-clean
+(SHA-256 `1113a4c1…c30f`, 362,978 B). The match-bind payload-type
+fix below closes codegen 201 at `main.nova:216` (`s == "-o"` on
+the `.Ok(s)` bind from `argv_get`): direct match-bound str
+equality/concat/guards now compile and run, and mismatched
+comparisons on those binds still reject 201. S2 generation then
+exits 1 on the next codegen 201 at `main.nova:294`
+(`src = src + chunks[k]`, str concat with an `Array[str]` index
+operand typed i64), so no S2 file exists; S3 is not built. No
+fixpoint**
 (`SHA256(S1)==SHA256(S2)==SHA256(S3)` was NOT verified; S2/S3 do not
 exist). Detail in the last update of §0 below; the original
 audit that follows it (verdict then: NOT-READY, exit 2) is kept as
@@ -579,6 +583,93 @@ claim:** `SHA256(S1)==SHA256(S2)==SHA256(S3)` is unverified
 and false-by-absence (S2/S3 do not exist). Next blocker:
 codegen 201 on match-bound `str` equality in the driver
 (`main.nova:216`), not checker acceptance.
+
+Update 2026-12-12 (match-bind payload types; codegen 201 at
+`main.nova:216` closed, 201 at `main.nova:294` next):
+`src/s1/codegen.nova` (151,001 B) now propagates payload types
+to pattern binds instead of pushing every nested bind at type
+0. `cg_pat_collect` (`:3032`) and `cg_pat_test` (`:3092`, level
+type/aux packed as `saux*64+sty` to stay within the seed's
+6-arg limit) take the scrutinee expr alongside ty/aux and, per
+ctor payload / tuple-struct-array element, install
+`cg_payload_ty`/`cg_payload_aux` (`:2939`/`:2960`, over
+`cg_ctor_arg` `:2900`) resp. `cg_elem_ty`/`cg_elem_aux`
+(`:2994`/`:3016`, over `cg_elem_expr` `:2973`) on the bind
+local. Sources, in order: a visible ctor construction
+(leading-dot tag 33 or non-fn call-form tag 11; payload =
+`cg_ty`/`cg_aux` of the matching arg expr, `Ok`/`Some`/`Err`
+and user enums alike), a visible tuple/array literal
+(element exprs), a known struct aux (declared field type
+`param_ty` at the pattern position, for Var and literal
+scrutinees alike), and the `argv_get` intrinsic
+(`cg_is_argv_get` `:2882`: Ok payload str 12, Err payload i64
+4 — the index shape `cg_argv_get` itself emits). Scrutinee
+Vars additionally resolve through `cg_unwrap_scrut` (`:2850`)
+to the expr stored at locals `+20` (`cg_local_init` `:462`):
+immutable lets store their init in `cg_let`, match binds store
+their level expr in `cg_pat_collect` (mutable lets store
+nothing, so reassignment cannot stale the source; depth-capped
+at 64). `cg_ty` tag 34 (`?`) likewise returns the operand's
+Ok/Some payload type when known. Unknown payloads still
+install type 0 — the fallthrough is unchanged, never guessed:
+inner generic types are discarded by the parser (Result/
+Option/Array flat codes only; enum variant records carry
+payload counts, not types), so payloads of param-, fn-return-
+and field-scrutineed Result/Option/enum values whose
+construction is not visible remain unknown (probed:
+`fn f(r: Result<str,str>)` and `fn f(e: E)` with a str enum
+payload still reject 201), and `.Some`/`.None` patterns remain
+checker-rejected 110 in strict mode before codegen (the
+pre-existing documented gap; codegen-side Some propagation is
+implemented but unreachable there). Evidence, probes compiled
+and run through the rebuilt S1 driver binary (seed-built, then
+the fixpoint tool's S1 — identical SHA-256): let-bound and
+parameter `str` equality pass before and after (unchanged);
+direct `match argv_get(1) { .Ok(s) => s == "-o" }` was codegen
+201 at joined offset 50 before and now compiles and runs
+`true`/`false` for `==`/`!=`, `print(s)` now prints `-o` (was
+the raw pointer word treated as int), `len(s)`, `s + "!"`,
+a `when s == "-o"` guard, and `let t: str = s; t == "-o"` all
+run correctly; `Ok("-o")`/enum `.A("-o")`/tuple/struct-field
+ctor and Var scrutinees (incl. `let r = argv_get(1); match r`,
+`let e = .A("-o"); match e`, `let t = ("-o", 3); match t`,
+direct struct literal) now compile and run `true`; mismatches
+still reject codegen 201 — argv Ok bind `s == 42` (was silently
+accepted as a pointer/int compare before), `Ok(42)` bind
+`s == "-o"`, tuple/struct str field `s == 3`, and let-tuple
+`s == 3`. One gate-semantics note, pre-existing and untouched:
+mixed str/Bytes equality (`Ok(b"hi")` bind `== "hi"`) is
+accepted by the `cg_binop` gate (`:1277`, either operand
+12/13 on both sides) and runs the streq subroutine. Regression
+evidence: fib snippet via the rebuilt S1 driver is still
+925 B, SHA-256 `6ab5daa8df372d39d3cc7d4d6564d59a1ae2b84676f32e56d69c9edeb122869d`
+— byte-identical, `elf_check.py --strict` PASS, runs
+`fib:`/`55`/`true`/`1`/`5`; seed-built codegen driver stdout
+unchanged (935 lines, extracted ELF = the same fib hash) and
+all 13 codegenwide cases strict-clean with runs matching
+expectations exactly (case 5 exit 1 after printing `1`, case 13
+trap 101 after printing `1`); `pytest tests/test_s1_readfile_parity.py
+tests/test_bootstrap_fixpoint.py` PASS (19 tests, 10 subtests).
+Canonical fixpoint rerun (`python3 tools/bootstrap_fixpoint.py
+--s0 build/bootstrap/s0` plus all eight
+`--source src/s1/*.nova`): **FAIL, exit 1** — S0 PRESENT
+(`7223ed76…0f9cb3`, 1,258,760 B), S1 PRESENT
+(`1113a4c1…c30f`, 362,978 B, `elf_check.py --strict` PASS,
+byte-identical to the manual seed rebuild), S2 NOT-READY
+(S1 exited 1 building S2), S3 NOT-BUILT; there are no S2/S3
+hashes. Manual S2-generation run shows the rejection the tool
+does not surface (driver diagnostics go to stdout):
+`s1: rejected: codegen err` / `201` / `281129`, exit 1, no
+output file. Joined-source offset 281,129 is `main.nova:294`
+col 15, `src = src + chunks[k];` in the driver's join loop:
+`chunks` is `Array[str]` (flat code 16, inner discarded) and
+`cg_ty` types every Index (tag 22) as i64 (`:1018`), so the
+binop gate at `:1277` sees str + i64 and rejects the concat
+before any codegen/arena question is reached. **No fixpoint
+claim:** `SHA256(S1)==SHA256(S2)==SHA256(S3)` is unverified
+and false-by-absence (S2/S3 do not exist). Next blocker:
+codegen 201 on str concat with an Array-index operand
+(`main.nova:294`), not match-bind typing.
 
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS
