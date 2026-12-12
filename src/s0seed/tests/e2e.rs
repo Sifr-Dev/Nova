@@ -570,8 +570,8 @@ fn file_write_and_read_intrinsics() {
     // No oracle coverage (oracle has no file surface); pinned from
     // this seed's documented intrinsic contract (README.md):
     // write_file truncates/creates 0644 and returns byte count,
-    // read_file returns whole content capped at 65536 bytes, any
-    // IO failure traps 101.
+    // read_file returns whole content capped at 4194304 bytes
+    // (4 MiB), any IO failure traps 101.
     // write_file: returns bytes written; file content is exact.
     {
         // Program runs with cwd = temp dir, so relative paths land
@@ -601,15 +601,17 @@ fn file_write_and_read_intrinsics() {
         assert_eq!(std::fs::read(dir.join("rt.txt")).unwrap(), b"xyz-123");
         let _ = std::fs::remove_dir_all(&dir);
     }
-    // Cap boundary: exactly 65536 bytes reads fine; 65537 traps.
+    // Cap boundary: exactly 4194304 bytes reads fine; 4194305 traps.
+    // (Parity: the same boundary through an S1-emitted program is
+    // pinned in tests/test_s1_readfile_parity.py.)
     {
-        let exact = vec![b'a'; 65_536];
+        let exact = vec![b'a'; 4_194_304];
         let src = "fn main() { print(len(read_file(\"big.txt\"))); }";
         let (out, code, dir) = run_in_tempdir(src, &[("big.txt", exact.as_slice())]);
-        assert_eq!(out, b"65536\n");
+        assert_eq!(out, b"4194304\n");
         assert_eq!(code, 0);
         let _ = std::fs::remove_dir_all(&dir);
-        let over = vec![b'a'; 65_537];
+        let over = vec![b'a'; 4_194_305];
         let (out, code, dir) = run_in_tempdir(src, &[("big.txt", over.as_slice())]);
         assert_eq!(out, b"");
         assert_eq!(code, 101);
@@ -639,7 +641,7 @@ fn read_file_exact_charge_and_large_arena_totals() {
     // trapped 101 on arena exhaustion.
     //
     // Several files in one process totalling > 256 KiB of content
-    // (5 x 60000 = 300000 bytes; each under the 65536 read cap).
+    // (5 x 60000 = 300000 bytes; each under the 4194304 read cap).
     {
         let chunk = vec![b'a'; 60_000];
         let src = "fn main() { let a = read_file(\"f1.txt\"); let b = read_file(\"f2.txt\"); let c = read_file(\"f3.txt\"); let d = read_file(\"f4.txt\"); let e = read_file(\"f5.txt\"); print(len(a) + len(b) + len(c) + len(d) + len(e)); print(len(a)); }";

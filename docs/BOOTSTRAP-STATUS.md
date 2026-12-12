@@ -1,10 +1,12 @@
 # Bootstrap status — fixpoint audit (2026-12-12, updated for the B3 driver)
 
 **Verdict (latest run): FAIL, exit 1 — provisional S0 rebuilt from
-s0seed (16 MiB arena), S1 built by it and strict-clean
-(SHA-256 `aa2500d4…e20f`), S2 traps 101 inside S1 at its fourth
-sorted read (`src/s1/codegen.nova` 140,514 B exceeds READ_CAP
-65,536), S3 is not built. No fixpoint**
+s0seed (16 MiB arena; READ_CAP raised 65,536 → 4,194,304 in
+lockstep in seed and S1), S1 built by it and strict-clean
+(SHA-256 `1ea6b905…a92e70`, 354,846 B), S2 NOT-READY: S1 now
+reads/lexes/parses all eight inputs but exits 1 rejecting its
+own source (checker 106 at `codegen.nova:521`), so no S2 file
+exists; S3 is not built. No fixpoint**
 (`SHA256(S1)==SHA256(S2)==SHA256(S3)` was NOT verified; S2/S3 do not
 exist). Detail in the last update of §0 below; the original
 audit that follows it (verdict then: NOT-READY, exit 2) is kept as
@@ -428,6 +430,89 @@ or a lockstep READ_CAP relief in both compilers with
 another mirror round); whether whole-TU
 lex/parse/check/codegen then fits the 16 MiB arena was not
 reached and is unknown from this run.
+
+Update 2026-12-12 (READ_CAP 65,536 → 4,194,304 lockstep; reads
+unblocked, checker 106 next): `READ_CAP` is now
+`4_194_304` (`src/s0seed/src/codegen.rs:94`; oversize compare
+`:5796`), mirrored in `cg_readfile_sub`
+(`src/s1/codegen.nova:1757` cmp 4194304). The fallback for
+non-regular/zero-size/`fstat`-failure files scales with the
+constant on both sides — buffer `READ_CAP + 9` = 4194313
+(seed `:5816`; S1 `:1782`) and limit `buf + 8 + READ_CAP` =
+`buf + 4194312` (seed `:5822`; S1 `:1789`) — so it covers
+files up to the full cap (the allocation's spare bytes take
+the 1-byte limit probe and the NUL), with the transient
+`READ_CAP + 9` bump charge rewound to `align8(len + 16)` after
+close (documented at seed `:5745-5750` / S1 header `:1702-1709`).
+The unrelated `65536` compare at `codegen.nova:1593` (UTF-8
+scalar-width threshold in `cg_printchar_sub`) is unchanged.
+`src/s1/main.nova` header/inline comments were updated to the
+new regime (no behaviour change; the driver combined-source
+cap stays 1,048,576 B). Boundary/parity tests: seed e2e
+exactly-cap/cap+1 updated to 4194304/4194305
+(`src/s0seed/tests/e2e.rs:604`); new
+`tests/test_s1_readfile_parity.py` builds S1 fresh from the
+current sources, compiles one `len(read_file(...))` snippet
+with both seed and S1, and pins parity for a regular file at
+exactly the cap (succeeds, prints `4194304`) and cap+1 (traps
+101, no stdout), a FIFO at exactly the cap and cap+1
+(non-regular: exercises the fallback buffer end-to-end), and
+`/proc/version` length parity (zero-size fallback). Results:
+`cargo test --manifest-path src/s0seed/Cargo.toml` PASS
+(52 tests: 12 unit + 40 e2e, 0 failed); parity suite PASS
+(3 tests, 10 subtests). Rebuilds: `cargo build --release` of
+s0seed copied to `build/bootstrap/s0` (1,258,760 B, SHA-256
+`7223ed76d501bc55e6fc657cd368668ce01b3da37e01fcc8b899e1c0050f9cb3`,
+byte-identical to `src/s0seed/target/release/s0seed`); S1
+rebuilt by it from all eight `src/s1/*.nova` (348,864 B total;
+`codegen.nova` now 140,719 B, `main.nova` 13,269 B — comment
+edits only) is 354,846 B, SHA-256
+`1ea6b905a41250f03a36c9198b9f0518033e1bc727c4885cb636995151a92e70`,
+`elf_check.py --strict` PASS. Size is unchanged from the
+previous S1 (`aa2500d4…e20f`, also 354,846 B): all three
+changed immediates were imm32-form before and remain
+imm32-form, so no encoding length moves; the hash changes
+because the new immediates sit inside S1's own
+`cg_readfile_sub` emission code (and the seed's `READ_CAP`).
+Fib check: the 285 B fib snippet compiled by the new S1
+driver is still 925 B, SHA-256
+`6ab5daa8df372d39d3cc7d4d6564d59a1ae2b84676f32e56d69c9edeb122869d`
+— byte-identical to before, `elf_check.py --strict` PASS,
+runs `fib:`/`55`/`true`/`1`/`5`, exit 0. That is expected:
+the fib snippet never calls `read_file`, so
+`cg_readfile_sub` is not emitted into its ELF at all
+(`want_readfile = 0`); the cap change alters only programs
+that read files. (The seed-emitted fib ELF is a different
+artifact, 1,271 B / `9fb77f7e…b834b`, as before.) Canonical
+fixpoint rerun (`python3 tools/bootstrap_fixpoint.py
+--s0 build/bootstrap/s0` plus all eight
+`--source src/s1/*.nova`): **FAIL, exit 1** — S0 PRESENT
+(`7223ed76…0f9cb3`), S1 PRESENT (`1ea6b905…a92e70`,
+354,846 B), S2 NOT-READY (S1 exited 1 building S2), S3
+NOT-BUILT; there are no S2/S3 hashes. Manual S2-generation
+run shows the rejection the tool does not surface (driver
+diagnostics go to stdout): `s1: rejected: checker err` /
+`106` / `103810`, exit 1, no output file. Joined-source
+offset 103,810 is `codegen.nova` offset 17,372 =
+`cg.tmp_hash = pos;` at `src/s1/codegen.nova:521`, inside
+`cg_field_in_struct(cg: Codegen, ...)` (`:514`), whose `cg`
+parameter is not `mut`: checker 106 is "assign to immutable
+(Field roots included)" (`src/s1/checker.nova:39-40`). This
+is pre-existing and untouched by this change (neither
+`checker.nova` nor that line changed; the seed accepts the
+assignment, chunk-mode selfcheck did not surface it) — it
+was simply masked before, when the run died at the fourth
+read. Progress honestly stated: the lockstep cap raise
+unblocks all eight reads, and whole-TU lex+parse of the
+348,864 B joined source now completes inside the S1 process
+(the checker runs only after a successful parse) — the run
+stops at the first strict-checker rejection in codegen
+pass 2, before any codegen/arena question is reached.
+**No fixpoint claim:** `SHA256(S1)==SHA256(S2)==SHA256(S3)`
+is unverified and false-by-absence (S2/S3 do not exist).
+Next blocker: checker 106 own-source acceptance (immutable
+param field assignment in `cg_field_in_struct`, and any
+further 106s behind it), not the read cap.
 
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS

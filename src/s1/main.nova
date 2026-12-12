@@ -47,20 +47,18 @@
 // whole-program arenas are now likewise input-sized packed
 // buffers (see those files' headers; overflow stays an explicit
 // checker 108 / codegen 209-210 / elf 2-3). The cap raise is in
-// place, but S2 is still arena-blocked under the current seed:
-// s0seed still mmaps a 256 KiB bump arena (ARENA_SIZE 262144,
-// src/s0seed/src/codegen.rs) and charges 65,545 B per read_file
-// (READ_CAP+9), so reading the eight files exhausts the arena and
-// traps 101 inside read_file before the cap is ever reached; two
-// own files (codegen.nova, parser.nova) also exceed the seed's
-// per-file READ_CAP 65,536 B, which read_file traps on
-// independently of the arena size. Even single-file chunks of a
-// few KiB trap 101 inside this process on the 256 KiB arena
-// (read charge plus input-sized packed lex/parse arenas;
-// measured 2026-12-12, see README). The checker/codegen accept
-// struct/enum/match/Result/str/>6-arg forms
-// (tests/codegenwide_main.nova); seed arena + read-cap relief is
-// the remaining S2 blocker.
+// place. Per-file reads now fit the seed limits: the seed mmaps
+// a 16 MiB bump arena (ARENA_SIZE, src/s0seed/src/codegen.rs),
+// read_file charges the exact rounded size (len+16 aligned) for
+// regular files, and the per-file READ_CAP is 4,194,304 B
+// (mirrored in codegen.nova cg_readfile_sub; the non-regular/
+// zero-size fallback buffer is READ_CAP+9), so every own file
+// (largest: codegen.nova) reads within the cap and the eight
+// files together fit the arena. Whether single-process whole-TU
+// lex/parse/check/codegen then fits the arena is what the
+// bootstrap fixpoint run measures (docs/BOOTSTRAP-STATUS.md).
+// The checker/codegen accept struct/enum/match/Result/str/
+// >6-arg forms (tests/codegenwide_main.nova).
 //
 // Publish limits: write_file opens O_WRONLY|O_CREAT|O_TRUNC with
 // mode 0644 (codegen.rs gen_write_file:5784-5795 HEAD) -- there is
@@ -268,17 +266,15 @@ fn main() -> i64 !{IoWrite, FsRead, FsWrite, alloc} {
     // error under the seed; see header exit-code note). The
     // 1 MiB (1048576-byte) driver cap is checked after EACH read
     // and rejects immediately: spec SS7.3 reads every input
-    // before checking, but each seed read_file bump-allocates a
-    // full READ_CAP+9 = 65545 bytes (codegen.rs gen_read_file
-    // HEAD), so under the current 256 KiB seed arena reading
-    // more than three files traps 101 inside read_file before
-    // any diagnostic (and a single file over READ_CAP 65536 B
-    // traps there too) -- the oversize-input clean exit 1 below
-    // is reachable only once the seed arena/read cap are
-    // relieved, whereupon the cap admits the combined S1 sources
-    // (345,141 B). The only other observable deviation is that a
-    // missing file sorted AFTER the cap-crossing file is never
-    // read (its trap is masked by the earlier rejection).
+    // before checking, but checking per read keeps the clean
+    // exit-1 rejection reachable without lexing an oversize
+    // joined source. A single file over the seed/S1 per-file
+    // READ_CAP (4,194,304 B) still traps 101 inside read_file
+    // (before this cap is reached); the combined S1 sources
+    // (8 files, ~350 KiB) fit both caps. The other observable
+    // deviation is that a missing file sorted AFTER the
+    // cap-crossing file is never read (its trap is masked by
+    // the earlier rejection).
     let mut total: i64 = 0;
     k = 0;
     while k < n_in {

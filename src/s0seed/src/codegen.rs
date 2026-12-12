@@ -87,7 +87,11 @@ const RESERVED_PREFIX: &str = "__s0_";
 /// `R12 - ARENA_SIZE` — every use must go through this constant.
 const ARENA_SIZE: i64 = 16 * 1024 * 1024;
 /// Hard cap on `read_file` content bytes (narrowed subset).
-const READ_CAP: i64 = 65_536;
+/// Mirrored exactly in src/s1/codegen.nova `cg_readfile_sub`
+/// (cmp/mov/add immediates 4194304 / 4194313 / 4194312); the two
+/// must change in lockstep or S1-emitted programs diverge from
+/// seed-emitted ones at the cap boundary.
+const READ_CAP: i64 = 4_194_304;
 
 /// Builtin expression/statement names user fns may not redefine.
 const BUILTIN_NAMES: &[&str] = &[
@@ -5738,10 +5742,16 @@ impl<'a> Compiler<'a> {
     /// zero-size regular files (a truly empty file or a size-less
     /// pseudo-file such as procfs, whose reported size cannot be
     /// trusted), and `fstat` failures fall back to the old
-    /// max-size buffer; on that path (and if a regular file shrank
-    /// since the `fstat`) the bump cursor is rewound at the end to
-    /// `buf + align8(len + 16)`, so the net arena charge is the
-    /// exact rounded size either way. The read loop is bounded by
+    /// max-size buffer; that fallback buffer is `READ_CAP + 9`
+    /// bytes with limit `buf + 8 + READ_CAP`, so it too covers
+    /// files up to the full cap (the allocation's spare bytes
+    /// take the 1-byte limit probe and the NUL), at a transient
+    /// `READ_CAP + 9` bump charge that the end-of-read rewind
+    /// below reduces to the exact rounded size. On that path
+    /// (and if a regular file shrank since the `fstat`) the bump
+    /// cursor is rewound at the end to `buf + align8(len + 16)`,
+    /// so the net arena charge is the exact rounded size either
+    /// way. The read loop is bounded by
     /// a limit pointer in R9 (preserved by `gen_bump_alloc_inplace`
     /// and by syscalls): `buf + alloc - 1` on the exact path
     /// (reserving the NUL), `buf + 8 + READ_CAP` on the fallback
