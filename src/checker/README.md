@@ -42,7 +42,8 @@ agree and the known gaps (`alloc[...]`, `*r` dereference).
   `impl [Trait<Args> for] Type { items }` (inherent and trait impls;
   methods take `self` / `&self` / `&mut self` receivers).
 - Types: integers (all `i*`/`u*` spellings form the one `i64` kind —
-  width/range checking deferred), `Bool`, `str`, `char`, floats (names
+  width/range checking deferred), `Bool`, `str`/`Str`/`String` (one
+  `str` kind), `char`, floats (names
   only), `Unit`, tuples, `Result<T,E>`, `Option<T>`, `&T` / `&mut T`,
   `Handle<T>`, `Chan<T>` (name only), user struct/enum types with type
   arguments, generic parameters, and associated-type projections
@@ -52,7 +53,8 @@ agree and the known gaps (`alloc[...]`, `*r` dereference).
   heap wrappers `Shared<T>`/`Sealed<T>`/`SendOwner<T>`/`AllocError`.
   Unknown/error recovery uses a wildcard type that unifies with anything,
   so one bad node yields one diagnostic, not a cascade.
-- Expressions: literals (incl. list literals `[..]` and byte strings
+- Expressions: literals (incl. char literals `'x'` (one scalar or
+  escape) and list literals `[..]` and byte strings
   `b".."`, heterogeneous/ragged literals diagnosed), vars,
   `+ - * / % << >>`, comparisons, `&&`/`||`, unary `- ! *`, borrows
   `&x`/`&mut x`/`&x.f`, calls and method calls `v.m(..)` — call arguments
@@ -104,7 +106,7 @@ The checker proper assumes a well-terminated AST.
   own parser and type-checked in the enclosing scope (TX-INTERP subset);
   a `Bytes` hole -- or a direct `print(b)` of `Bytes`/`&Bytes` -- is
   `TX-DISP` (`Bytes` has no `Display`; spec/text.md TX-DISP). Holes
-  outside the subset (char literals, slices) are skipped, not fatal.
+  outside the subset (e.g. slices) are skipped, not fatal.
 - Reserved erasure names (spec/dynamic.md DY-BAN): `dynamic`/`Any`/`any`
   in type position is `E-DYN001`; a user `struct`/`enum`/`trait` named
   `Any`/`dynamic`/`Erased`/`TypeId` is `E-DYN002` (other builtin type
@@ -116,6 +118,8 @@ The checker proper assumes a well-terminated AST.
   `Result<T,E1>` (error types must match — the skeleton implements the
   direct-`From` rule as equality; no transitive closure), result is `T`.
 - `fail e;`: enclosing fn must return `Result<_,E>` and `e : E`.
+- A `Result<Unit, E>` fn whose body has no tail value (fall-off-end),
+  a `()` tail, or a bare `return;` is an implicit `Ok(())`.
 - Discarding a `Result` as an expression statement is `MUST_USE_RESULT`.
 
 ## Structs, enums, `match` (GRAMMAR.md §3.4/§5.1)
@@ -283,8 +287,8 @@ Parse-level (raised, not returned): `SV201` missing `;`, `SV202` empty
   call sites. Orphan locality of the `Self` head means a *bare* local
   struct/enum name; `&Local`, tuple, and projection heads are non-local.
 - **Match:** `|` alternatives only at arm level (nested or-patterns in
-  payloads are a parse error), no range patterns, float/char literal
-  patterns unsupported (no lexer literals for them), `inout`/`move`
+  payloads are a parse error), no range patterns, float literal
+  patterns unsupported (no lexer literal for them), `inout`/`move`
   modes parsed but semantically ignored, coverage skipped for
   `unknown`/generic-parameter scrutinees, and the witness names one
   missing pattern, not every missing case.

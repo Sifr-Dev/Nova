@@ -38,7 +38,7 @@ class ParseError(Exception):
 
 @dataclass
 class Token:
-    kind: str  # 'INT'|'STRING'|'IDENT'|'EOF', a keyword, or the literal symbol
+    kind: str  # 'INT'|'STRING'|'CHAR'|'IDENT'|'EOF', a keyword, or the literal symbol
     text: str
     line: int
     col: int
@@ -368,6 +368,34 @@ def tokenize(source: str) -> list[Token]:
                 col += 1
             i += 1
 
+    def decode_escape(ln, cl):
+        """At '\\': consume one escape, return its decoded text
+        (mirrors src/oracle/lexer.py decode_escape)."""
+        advance()  # backslash
+        if i >= n:
+            err("unterminated escape", ln, cl)
+        e = source[i]; advance()
+        simple = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"',
+                  "0": "\0", "'": "'"}
+        if e in simple:
+            return simple[e]
+        if e == "u":
+            if i >= n or source[i] != "{":
+                err("expected '{' after \\u", ln, cl)
+            advance(); hexd = ""
+            while i < n and source[i] != "}":
+                hexd += source[i]; advance()
+            if i >= n:
+                err("unterminated \\u{...}", ln, cl)
+            advance()
+            if not (1 <= len(hexd) <= 6):
+                err("\\u{...} needs 1..6 hex digits", ln, cl)
+            try:
+                return chr(int(hexd, 16))
+            except (ValueError, OverflowError):
+                err(f"bad code point \\u{{{hexd}}}", ln, cl)
+        err(f"unknown escape \\{e}", ln, cl)
+
     while i < n:
         ch = source[i]
         if ch in " \t\r\n":
@@ -432,7 +460,7 @@ def tokenize(source: str) -> list[Token]:
                     if i >= n:
                         err("unterminated escape", ln, cl)
                     e = source[i]; advance()
-                    simple = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "0": "\0"}
+                    simple = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "0": "\0", "'": "'"}
                     if e in simple:
                         out.append(simple[e])
                     elif e == "u":
@@ -455,6 +483,21 @@ def tokenize(source: str) -> list[Token]:
                     continue
                 out.append(c); advance()
             toks.append(Token("STRING", "", ln, cl, "".join(out)))
+            continue
+        if ch == "'":  # char literal: exactly one scalar (or escape)
+            advance()
+            if i >= n or source[i] == "\n":
+                err("unterminated char literal", ln, cl)
+            if source[i] == "'":
+                err("empty char literal ''", ln, cl)
+            if source[i] == "\\":
+                scalar = decode_escape(ln, cl)
+            else:
+                scalar = source[i]; advance()
+            if i >= n or source[i] != "'":
+                err("char literal must contain exactly one scalar", ln, cl)
+            advance()
+            toks.append(Token("CHAR", "", ln, cl, scalar))
             continue
         if source[i:i + 3] == "..=":
             toks.append(Token("..=", "..=", ln, cl)); advance(3); continue

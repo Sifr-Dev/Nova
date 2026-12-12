@@ -29,14 +29,14 @@ Supported subset (mirrors the Python parser's subset):
   the binary ops the Python parser knows, postfix ``?``, ``if``,
   ``match`` (incl. ``fail`` arms and block arms), ``scope``/``spawn``,
   bare blocks, and grouping (unwrapped).
-* patterns: wildcard/binding/int/str/bool literals, dotted ctors,
+* patterns: wildcard/binding/int/str/char/bool literals, dotted ctors,
   struct patterns, tuples, ``name @ pat``, ``&``/``inout``/``move`` modes.
 
 Everything else raises :class:`UnsupportedCstNodeError` (a ``ParseError``
 subclass naming the CST ``kind``) instead of silently producing a wrong
 AST: ``use``/``type``/``const``/``mod`` declarations, fn types, ``dyn``
 types, ``Fn(...)`` trait refs, closures, ``select``/``shield``, casts,
-ranges, slices, ``defer``, float/char literals, bitwise ``| ^ &`` binary
+ranges, slices, ``defer``, float literals, bitwise ``| ^ &`` binary
 ops, compound assignments (``+=`` ...), ``Succ(..)`` and non-int index
 consts, and method type arguments. That is the documented fallback:
 callers see a clear "unsupported CST node <kind>" parse-level error,
@@ -211,7 +211,7 @@ class _Converter:
             raise ParseError("unterminated string literal", line, col)
         out: list[str] = []
         i = 0
-        simple = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "0": "\0"}
+        simple = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "0": "\0", "'": "'"}
         while i < len(body):
             c = body[i]
             if c != "\\":
@@ -242,6 +242,27 @@ class _Converter:
             else:
                 raise ParseError(f"unknown escape \\{e}", line, col)
         return "".join(out)
+
+    def decode_char(self, node, text: str) -> str:
+        """Decode a char-literal token text (`'x'`, `'\\n'`, `'\\u{...}'`)
+        to its single scalar (mirrors lexer.py CHAR rules)."""
+        line, col = self.lc(node)
+        if len(text) < 2 or not text.startswith("'") or not text.endswith("'"):
+            raise ParseError(f"malformed char literal {text!r}", line, col)
+        body = text[1:-1]
+        if not body:
+            raise ParseError("empty char literal ''", line, col)
+        if body.startswith("\\"):
+            # Reuse the string decoder on a quoted rendering of the escape.
+            scalar = self.decode_string(node, '"' + body.replace('"', '\\"') + '"')
+            if len(scalar) != 1:
+                raise ParseError("char literal must contain exactly one scalar",
+                                 line, col)
+            return scalar
+        if len(body) != 1:
+            raise ParseError("char literal must contain exactly one scalar",
+                             line, col)
+        return body
 
     def int_literal(self, node, text, *, check_overflow: bool) -> int:
         v = _parse_int_text(text)
@@ -537,6 +558,9 @@ class _Converter:
             if tk == "Str":
                 return A.LiteralPat("str", self.decode_string(node, text),
                                     line, col)
+            if tk == "CharLit":
+                return A.LiteralPat("char", self.decode_char(node, text),
+                                    line, col)
             if tk == "True":
                 return A.LiteralPat("bool", True, line, col)
             if tk == "False":
@@ -671,6 +695,8 @@ class _Converter:
                     line, col)
             if tk == "Str":
                 return A.StrLit(self.decode_string(node, text), line, col)
+            if tk == "CharLit":
+                return A.CharLit(self.decode_char(node, text), line, col)
             if tk == "ByteStr":
                 raw = text.removeprefix("b")
                 return A.BytesLit(self.decode_string(node, raw), line, col)
@@ -679,7 +705,7 @@ class _Converter:
             if tk == "False":
                 return A.BoolLit(False, line, col)
             self.unsupported(
-                node, f"literal token {tk!r} (float/char) is outside the "
+                node, f"literal token {tk!r} (float) is outside the "
                       f"checker subset")
 
         if k == "Path":

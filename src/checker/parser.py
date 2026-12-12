@@ -740,6 +740,9 @@ class Parser:
         if t.kind == "STRING":
             self.pos += 1
             return A.StrLit(t.value, t.line, t.col)
+        if t.kind == "CHAR":
+            self.pos += 1
+            return A.CharLit(t.value, t.line, t.col)
         if t.kind == "true":
             self.pos += 1
             return A.BoolLit(True, t.line, t.col)
@@ -973,6 +976,9 @@ class Parser:
         if t.kind == "STRING":
             self.pos += 1
             return A.LiteralPat("str", t.value, t.line, t.col)
+        if t.kind == "CHAR":
+            self.pos += 1
+            return A.LiteralPat("char", t.value, t.line, t.col)
         if t.kind == "true":
             self.pos += 1
             return A.LiteralPat("bool", True, t.line, t.col)

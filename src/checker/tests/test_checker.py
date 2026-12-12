@@ -261,6 +261,66 @@ class TestTypes(unittest.TestCase):
         self.assertIn("ARITY", codes(src))
 
 
+class TestCharLiteralsAndResultUnit(unittest.TestCase):
+    """Char literals (checker lexer CHAR token -> `char` type, incl.
+    patterns), the `String` type alias (str kind), and implicit `Ok(())`
+    for `Result<Unit, E>` fall-off-end / bare return."""
+
+    def test_char_literal_typed_and_patterns(self):
+        src = """
+        fn main() -> i64 !{} {
+            let c: char = 'é';
+            let q: char = '\\'';
+            let n: char = '\\u{1F600}';
+            match c {
+                'é' => 1,
+                _ => 0,
+            }
+        }
+        """
+        self.assertEqual(diags(src), [])
+
+    def test_char_literal_lexical_rejects(self):
+        for bad in ("fn main() !{} { let c: char = ''; }",
+                    "fn main() !{} { let c: char = 'ab'; }",
+                    "fn main() !{} { let c: char = 'a; }"):
+            with self.assertRaises(ParseError):
+                check_source(bad)
+
+    def test_char_type_mismatch(self):
+        src = "fn main() !{} { let c: char = \"x\"; }"
+        self.assertIn("TYPE_MISMATCH", codes(src))
+        src = "fn main() !{} { let s: str = 'x'; }"
+        self.assertIn("TYPE_MISMATCH", codes(src))
+
+    def test_string_alias_is_str_kind_but_bytes_still_mismatch(self):
+        self.assertEqual(
+            diags('fn main() !{IoWrite} { let s: String = "hi"; print(s); }'),
+            [])
+        src = 'fn main() !{} { let b: Bytes = b"hi"; let s: String = b; }'
+        self.assertIn("TYPE_MISMATCH", codes(src))
+
+    def test_result_unit_implicit_ok(self):
+        for src in (
+            "fn main() -> Result<Unit, str> !{} { let x: i64 = 1; }",
+            "fn main() -> Result<Unit, str> !{} { return; }",
+            "fn main() -> Result<Unit, str> !{} { return (); }",
+            'fn main() -> Result<Unit, str> !{} { fail "x"; }',
+        ):
+            self.assertEqual(diags(src), [], src)
+
+    def test_non_unit_result_still_requires_value(self):
+        src = "fn main() -> Result<i64, str> !{} { let x: i64 = 1; }"
+        self.assertIn("RETURN_MISMATCH", codes(src))
+        src = "fn main() -> i64 !{} { let x: i64 = 1; }"
+        self.assertIn("RETURN_MISMATCH", codes(src))
+
+    def test_char_token_values(self):
+        toks = tokenize("'é' '\\'' '\\u{41}'")
+        self.assertEqual([(t.kind, t.value) for t in toks[:3]],
+                         [("CHAR", "é"), ("CHAR", "'"), ("CHAR", "A")])
+
+
 class TestRedeclaredBuiltinErasureNames(unittest.TestCase):
     """spec/dynamic.md DY-BAN: Any/dynamic/Erased/TypeId are reserved
     builtin erasure names. Redeclaring one as a user struct/enum/trait

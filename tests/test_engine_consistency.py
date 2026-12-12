@@ -142,9 +142,10 @@ def probe_oracle(src: str) -> dict:
 # Probed both-accept on the current engines: `alloc[Domain] T(...)`
 # heap-domain syntax, labelled call args (`capacity:`/`on:`/`budget:`/
 # `init:`), square-bracket indexed types/indexing and generic fn params
-# (`fn flatten_row<T, N: Nat>(...)`, `reshape[Array[T, N]](t)`), and Option
-# refinement methods (.isSome/.isNone/.unwrap...) are all now accepted by
-# the checker and parsed by the oracle.
+# (`fn flatten_row<T, N: Nat>(...)`, `reshape[Array[T, N]](t)`), Option
+# refinement methods (.isSome/.isNone/.unwrap...), char literals (checker
+# lexer CHAR token -> `char` type) with the `String` type alias, and
+# `Result<Unit, E>` mains that fall off the end (implicit `Ok(())`).
 LEGAL_SUPPORTED: frozenset[str] = frozenset({
     "ALLOC-legal-03-explicit-heap",
     "ALLOC-legal-05-shared-handles",
@@ -158,28 +159,23 @@ LEGAL_SUPPORTED: frozenset[str] = frozenset({
     "indexed_reshape",
     "indexed_reshape_checked",
     "indexed_tensor_shape",
+    "par-map-budget-order",
+    "par-map-lowest-index-error",
+    "par-reduce-canonical-tree",
+    "par-reduce-init-empty",
+    "par-reduce-lowest-index-error",
+    "text_interpolation_display",
 })
 
 # Checker rejects, oracle parses (checker-subset gaps), grouped by the
 # actual diagnostic/parse error that blocks the checker (probed; where
 # removing the cited construct makes check_source return [], it is the
-# sole blocker):
-LEGAL_KNOWN_MISMATCHES: dict[str, str] = {
-    # sole diagnostic RETURN_MISMATCH: `main -> Result<Unit, str>` with
-    # no tail value / return / fail. List literals and labelled
-    # `on:`/`budget:`/`init:` args now parse (appending
-    # `return Ok(());` makes the checker accept all five fixtures).
-    "par-map-budget-order": "checker-result-unit-return-mismatch",
-    "par-map-lowest-index-error": "checker-result-unit-return-mismatch",
-    "par-reduce-canonical-tree": "checker-result-unit-return-mismatch",
-    "par-reduce-init-empty": "checker-result-unit-return-mismatch",
-    "par-reduce-lowest-index-error": "checker-result-unit-return-mismatch",
-    # char literal: lexer SV205 unexpected character "'" at 10:19
-    # (`'é'`); behind that parse error the checker also rejects the
-    # `String` type name (UNKNOWN_TYPE at 8:15 once the literal is
-    # removed). The oracle parses the fixture.
-    "text_interpolation_display": "checker-char-literal-parse",
-}
+# sole blocker). Empty today: the former pins landed -- char literals
+# (checker lexer CHAR token, `char` patterns, `String` alias) and
+# `Result<Unit, E>` fall-off-end (implicit `Ok(())`, incl. bare
+# `return;`/`return ();`) moved the par-* and text_interpolation_display
+# fixtures to LEGAL_SUPPORTED.
+LEGAL_KNOWN_MISMATCHES: dict[str, str] = {}
 
 # Both engines reject (checker also rejects, so this is not a
 # checker-vs-oracle *mismatch*, but the fixture is legal and outside the

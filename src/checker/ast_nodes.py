@@ -69,6 +69,13 @@ class StrLit:
 
 
 @dataclass
+class CharLit:
+    value: str                    # exactly one Unicode scalar
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
 class BoolLit:
     value: bool
     line: int = 0
@@ -283,7 +290,7 @@ class BindingPat:
 
 @dataclass
 class LiteralPat:
-    kind: str = ""                  # 'int' | 'str' | 'bool'
+    kind: str = ""                  # 'int' | 'str' | 'char' | 'bool'
     value: object = None
     line: int = 0
     col: int = 0

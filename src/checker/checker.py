@@ -158,6 +158,19 @@ def _unifies(a: Ty, b: Ty) -> bool:
     return all(_unifies(x, y) for x, y in zip(a.args, b.args))
 
 
+def _is_result_unit(ty: Ty) -> bool:
+    """`Result<Unit, E>`: a Unit body value (no tail, `()` tail, or bare
+    `return;`) is an implicit `Ok(())` for this return type."""
+    return (ty.kind == "result" and len(ty.args) == 2
+            and ty.args[0].kind == "unit")
+
+
+def _return_unifies(actual: Ty, ret: Ty) -> bool:
+    if _unifies(actual, ret):
+        return True
+    return actual.kind == "unit" and _is_result_unit(ret)
+
+
 def _named(name: str, args=()) -> Ty:
     return Ty("named", tuple(args), False, name)
 
@@ -544,7 +557,7 @@ class Checker:
                     pref = self._current_trait if head == "Self" else None
                     return self._resolve_projection(shorthand_ty, pref, name, texpr)
                 if head in self.structs or head in self.enums or head in _INT_NAMES \
-                        or head in ("Bool", "bool", "str", "Str", "char", "Unit",
+                        or head in ("Bool", "bool", "str", "Str", "String", "char", "Unit",
                                     "Result", "Option", "Handle", "Chan") \
                         or head in _FLOAT_NAMES:
                     shorthand_ty = self._ty_of(A.PathType(head, [], texpr.line, texpr.col), genv)
@@ -595,7 +608,7 @@ class Checker:
                 return INT
             if name in ("Bool", "bool"):
                 return BOOL
-            if name in ("str", "Str"):
+            if name in ("str", "Str", "String"):
                 return STR
             if name == "char":
                 return CHAR
@@ -715,7 +728,7 @@ class Checker:
         {"Any", "Dynamic", "Erased", "Result", "Option", "Handle", "Chan",
          "Vec", "Cell", "Bytes", "Array", "Tensor", "AllocError",
          "ExplicitHeap", "Shared", "Sealed", "SendOwner", "Bool", "bool",
-         "str", "Str", "char", "Unit"} | _INT_NAMES | _FLOAT_NAMES)
+         "str", "Str", "String", "char", "Unit"} | _INT_NAMES | _FLOAT_NAMES)
 
     def _register_types(self, decls):
         """Pass 0: collect struct/enum/trait shells so field/payload types
@@ -1038,12 +1051,13 @@ class Checker:
         self._spawn_depth = 0
         body_ty = self._check_block(decl.body, expected=sig.ret)
         if decl.body is not None and decl.body.tail is not None:
-            if not _unifies(body_ty, sig.ret) \
+            if not _return_unifies(body_ty, sig.ret) \
                     and not self._block_diverges(decl.body):
                 self._diag("RETURN_MISMATCH",
                            f"fn {display_name!r} tail has type {body_ty}, expected {sig.ret}",
                            decl.body)
-        elif sig.ret.kind != "unit" and not self._block_diverges(decl.body):
+        elif sig.ret.kind != "unit" and not _is_result_unit(sig.ret) \
+                and not self._block_diverges(decl.body):
             self._diag("RETURN_MISMATCH",
                        f"fn {display_name!r} returns {sig.ret} but its body has no "
                        f"tail value and does not end in return/fail", decl.body)
@@ -1169,7 +1183,7 @@ class Checker:
                 self.scopes.pop()
         elif isinstance(stmt, A.Return):
             ty = self._check_expr(stmt.value, self._ret_ty) if stmt.value is not None else UNIT
-            if not _unifies(ty, self._ret_ty):
+            if not _return_unifies(ty, self._ret_ty):
                 self._diag("RETURN_MISMATCH",
                            f"return type {ty} does not match {self._ret_ty} "
                            f"in fn {self._fn_name!r}", stmt)
@@ -1817,8 +1831,8 @@ class Checker:
         package's own parser and checked in the current scope; effects
         and statement-temporary borrows from hole checking are rolled
         back (the literal's own type/effects are unchanged in this
-        subset). Holes outside the subset (char literals, slices)
-        fail to re-parse and are skipped, never fatal."""
+        subset). Holes outside the subset (e.g. slices) fail to
+        re-parse and are skipped, never fatal."""
         holes = _interpolation_holes(expr.value)
         if not holes:
             return
@@ -1852,6 +1866,8 @@ class Checker:
         if isinstance(expr, A.StrLit):
             self._check_str_interp(expr)
             return STR
+        if isinstance(expr, A.CharLit):
+            return CHAR
         if isinstance(expr, A.BoolLit):
             return BOOL
         if isinstance(expr, A.UnitLit):
@@ -2627,7 +2643,7 @@ class Checker:
             return ("wild",)
         if isinstance(pat, A.LiteralPat):
             inner = self._deref_ty(ty)
-            want = {"int": INT, "str": STR, "bool": BOOL}.get(pat.kind, UNKNOWN)
+            want = {"int": INT, "str": STR, "char": CHAR, "bool": BOOL}.get(pat.kind, UNKNOWN)
             if inner.kind not in ("unknown", "param") and not _unifies(inner, want):
                 self._diag("TYPE_MISMATCH",
                            f"literal pattern of type {want} against scrutinee "
