@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/brand/product.svg" alt="Nova" width="64" height="64"></p>
+
 # Nova
 
 **Target:** Nova is designed as a deterministic-by-design systems language:
@@ -471,3 +473,5 @@ Verified 2026-12-11 by running the commands above from the repo root.
 If a claim anywhere in this repository is not backed by a command in
 [Commands](#commands) or a fixture under `conformance/`, treat it as
 design intent, not as a shipped feature.
+
+<p align="center"><picture><source media="(prefers-color-scheme: light)" srcset="assets/brand/lockup-horizontal-light.svg"><img src="assets/brand/lockup-horizontal-dark.svg" alt="Sifr" width="240"></picture><br><sub>Part of <a href="https://sifr.is-a.dev">Sifr / صفر</a> · <a href="assets/brand/README.md">Brand assets</a></sub></p>
