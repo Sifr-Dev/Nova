@@ -512,6 +512,7 @@ fn cg_enum_lookup(cg: Codegen, s: i64, e: i64) -> i64 {
 // Position of field fs..fe in struct si as (pos, rec) packed:
 // returns rec index, sets tmp_hash to position. -1 when absent.
 fn cg_field_in_struct(cg: Codegen, si: i64, fs: i64, fe: i64) -> i64 {
+    let mut cg: Codegen = cg;
     let mut rec: i64 = ck_idx(buf_u32_le(cg.ck.structs, si * 16 + 12));
     let mut pos: i64 = 0;
     let mut steps: i64 = 0;

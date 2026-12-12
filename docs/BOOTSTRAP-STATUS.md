@@ -3,10 +3,12 @@
 **Verdict (latest run): FAIL, exit 1 — provisional S0 rebuilt from
 s0seed (16 MiB arena; READ_CAP raised 65,536 → 4,194,304 in
 lockstep in seed and S1), S1 built by it and strict-clean
-(SHA-256 `1ea6b905…a92e70`, 354,846 B), S2 NOT-READY: S1 now
-reads/lexes/parses all eight inputs but exits 1 rejecting its
-own source (checker 106 at `codegen.nova:521`), so no S2 file
-exists; S3 is not built. No fixpoint**
+(SHA-256 `8d23aad0…77b`, 354,854 B). The single own-source
+checker-106 site is fixed, so S1's checker now accepts all
+eight inputs and the driver reaches codegen; S2 generation
+then exits 1 on codegen 201 at `main.nova:216` (str equality
+on a match-bound value), so no S2 file exists; S3 is not
+built. No fixpoint**
 (`SHA256(S1)==SHA256(S2)==SHA256(S3)` was NOT verified; S2/S3 do not
 exist). Detail in the last update of §0 below; the original
 audit that follows it (verdict then: NOT-READY, exit 2) is kept as
@@ -513,6 +515,70 @@ is unverified and false-by-absence (S2/S3 do not exist).
 Next blocker: checker 106 own-source acceptance (immutable
 param field assignment in `cg_field_in_struct`, and any
 further 106s behind it), not the read cap.
+
+Update 2026-12-12 (own-source checker 106 closed; codegen
+201 next): exactly one 106 site existed in the eight joined
+sources — `cg.tmp_hash = pos;` in
+`cg_field_in_struct(cg: Codegen, ...)` (`src/s1/codegen.nova`,
+then `:521`). Callers checked: `cg_field_rec` (`:548`, two
+direct `return cg_field_in_struct(...)` calls) and its sole
+caller at `:988`, which does not read `tmp_hash` afterwards
+(the side effect is dead today; the duplicated
+`cg_field_pos_of` returns the position directly) — preserved
+anyway so seed/S1-compiled behaviour is unchanged. Fix form:
+a literal `mut cg: Codegen` parameter cannot be used in
+`src(S1)` yet — the seed rejects `mut` parameters outright
+(probe-verified: "expected identifier, found `mut`";
+`s0seed/README.md:278` lists `mut` parameters as absent from
+the seed subset, `src/s0seed/src/parser.rs:652` reads the
+name first), and S1's own parser discards `mut` in params
+(`src/s1/parser.nova:2252` tag-8 skip; the 16-byte param
+record has no mut slot) while its checker binds every param
+immutable (`src/s1/checker.nova:1999`). The spec-legal,
+seed-subset spelling used instead is the codebase's existing
+shadow idiom, one added line at the body top
+(`src/s1/codegen.nova:515`): `let mut cg: Codegen = cg;`.
+The field write goes through the shared record pointer, so
+seed- and S1-compiled semantics are identical (probe: seed
+prints 42/42 for both direct-param and shadow mutation of a
+caller struct; the oracle's value semantics print 42/41 and
+trap on the direct form, and accept the shadow form). The
+S1 checker is untouched — immutable scalar- and field-param
+assignment probes are still rejected 106 by the rebuilt S1.
+With that one line the strict checker passes the whole
+joined eight-file TU (the driver now reaches the codegen
+stage; checker pass 2 is first-error over all fns, so no
+further 106 hides behind it). Evidence (seed-built test
+drivers before vs after, all outputs byte-identical:
+asm-test, lexparse `0/91/0/46`, check `0/103/101`, codegen
+935 lines, checkwide 17-case sequence, codegenwide 13 cases,
+selfparse/selfcheck on elf+buffer; driver binaries identical
+except codegen/codegenwide, which embed `codegen.nova`): fib
+via the rebuilt S1 driver is still 925 B / SHA-256
+`6ab5daa8…69d`, strict-clean, runs `fib:`/`55`/`true`/`1`/`5`.
+Next blocker is codegen 201 at `src/s1/main.nova:216`
+(joined-source offset 268,225; the `s` of `s == "-o"`, where
+`s` is the `.Ok(s)` match bind from `argv_get(i)` at
+`:210-211`): minimal probes through the rebuilt S1 pass for
+`let`-bound and parameter `str` equality and for match-bound
+`print(s)`/`len(s)`/`let t: str = s; t == "-o"`, and fail
+201 only for direct equality on the match-bound `s` —
+consistent with the binop gate at `src/s1/codegen.nova:1242`
+requiring `cg_ty` 12/13 on both operands while pattern-bind
+locals carry no `str` type (the driver's rejection is the
+evidence; the gate reading is the consistent explanation).
+Canonical fixpoint rerun (`python3
+tools/bootstrap_fixpoint.py --s0 build/bootstrap/s0` plus all
+eight `--source src/s1/*.nova`): **FAIL, exit 1** — S0
+PRESENT (`7223ed76…0f9cb3`, 1,258,760 B), S1 PRESENT
+(`8d23aad0…77b`, 354,854 B, `elf_check.py --strict` PASS),
+S2 NOT-READY (S1 exited 1 building S2: the codegen-201
+rejection above, confirmed by a manual S2-generation run),
+S3 NOT-BUILT; there are no S2/S3 hashes. **No fixpoint
+claim:** `SHA256(S1)==SHA256(S2)==SHA256(S3)` is unverified
+and false-by-absence (S2/S3 do not exist). Next blocker:
+codegen 201 on match-bound `str` equality in the driver
+(`main.nova:216`), not checker acceptance.
 
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS
