@@ -2,9 +2,12 @@
 // records and emitting x86-64 bytes into a Buffer arena (the `code`
 // field of asm.nova's Asm, a buf_big() 1024-slot buffer). Written
 // only in the s0seed-accepted subset (same rules as lexer.nova's
-// header); concatenated after buffer.nova + lexer.nova + parser.nova
-// + checker.nova and before asm.nova + elf.nova (see
-// tests/codegen_main.nova for the build recipe and why).
+// header). Multi-file module `codegen`
+// (`use buffer; use lexer; use parser; use checker; use asm;`):
+// `Codegen` and the entry point `cg_compile` are `pub` for the
+// test driver; all other `cg_*` machinery stays module-private.
+// Build recipe: tests/codegen_main.nova header and README build
+// section.
 //
 // Entry point: `cg_compile(ck) -> Codegen`. If the checker already
 // failed (ck.err != 0, incl. parser/lexer errors propagated into
@@ -88,7 +91,13 @@
 // Registers: RAX=0 RCX=1 RDX=2 RBX=3 RSP=4 RBP=5 RSI=6 RDI=7
 //            R8=8 R9=9 R10=10 R11=11. Condition codes as in asm.nova.
 
-struct Codegen { ck: Checked, a: Asm, locals: Buffer, loops: Buffer,
+use asm;
+use buffer;
+use checker;
+use lexer;
+use parser;
+
+pub struct Codegen { ck: Checked, a: Asm, locals: Buffer, loops: Buffer,
     lits: Buffer, data: Buffer, err: i64, err_pos: i64, nextid: i64,
     tmp_hash: i64, trap: i64, ret_hash: i64, printint: i64,
     frame_bytes: i64,
@@ -170,7 +179,7 @@ fn cg_find_fn(cg: Codegen, s: i64, e: i64) -> i64 {
     while cur >= 0 {
         if node_tag(cg.ck.p, cur) == 1 &&
             ck_name_eq(cg.ck, ss, e, node_a(cg.ck.p, cur),
-                node_b(cg.ck.p, cur),) {
+            node_b(cg.ck.p, cur),) {
             return cur;
         }
         cur = ck_idx(node_next(cg.ck.p, cur));
@@ -936,7 +945,7 @@ fn cg_fn(cg: Codegen, decl: i64) -> Codegen {
     return cg_check_asm(out);
 }
 
-fn cg_compile(ck: Checked) -> Codegen {
+pub fn cg_compile(ck: Checked) -> Codegen {
     let mut cg: Codegen = Codegen { ck: ck,
         a: Asm { code: buf_big(), labs: buf_new(), fixes: buf_new(),
             err: 0, },
@@ -958,7 +967,7 @@ fn cg_compile(ck: Checked) -> Codegen {
     let mut cur: i64 = ck_idx(node_a(ck.p, prog));
     while cur >= 0 {
         if node_tag(ck.p, cur) == 1 &&
-            ck_word_eq(ck, node_a(ck.p, cur), node_b(ck.p, cur), "main",) {
+            ck_word_eq(ck, node_a(ck.p, cur), node_b(ck.p, cur), "main") {
             main_decl = cur;
         }
         cur = ck_idx(node_next(ck.p, cur));

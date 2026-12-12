@@ -31,6 +31,15 @@ fn example(name: &str) -> String {
 
 #[cfg(all(unix, target_arch = "x86_64"))]
 fn run_source(src: &str) -> (Vec<u8>, i32) {
+    run_source_with_args(src, &[])
+}
+
+/// Compile `src`, run it with argv = [exe_path] + `args` (raw OS
+/// strings, so invalid-UTF-8 arguments can be passed), return
+/// (stdout, exit code). argv[0] is the temp exe path exactly as
+/// the kernel reports it.
+#[cfg(all(unix, target_arch = "x86_64"))]
+fn run_source_with_args(src: &str, args: &[&std::ffi::OsStr]) -> (Vec<u8>, i32) {
     use std::os::unix::fs::PermissionsExt;
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -47,7 +56,7 @@ fn run_source(src: &str) -> (Vec<u8>, i32) {
     let mut last_err = None;
     let mut out_opt = None;
     for _ in 0..100 {
-        match std::process::Command::new(&exe).output() {
+        match std::process::Command::new(&exe).args(args).output() {
             Ok(o) => {
                 out_opt = Some(o);
                 break;
@@ -613,6 +622,128 @@ fn file_write_and_read_intrinsics() {
 
 #[cfg(all(unix, target_arch = "x86_64"))]
 #[test]
+fn argv_intrinsics() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // BUILTIN-IO SS3.0 (BIO-ARGV*): argv_len() is the OS argument
+    // count (argv[0] = program path included); argv_get(i) is a
+    // checked accessor returning Result<Str, ArgvError> where
+    // out-of-range and invalid-UTF-8 are Err values, never traps.
+    let src = "fn main() { \
+        print(argv_len()); \
+        match argv_get(1) { .Ok(s) => print(s), .Err(_) => print(\"e1\") } \
+        match argv_get(2) { .Ok(s) => print(s), .Err(_) => print(\"e2\") } \
+        match argv_get(0) { .Ok(s) => print(len(s) > 0), .Err(_) => print(false) } \
+        }";
+    assert_eq!(
+        run_source_with_args(src, &[OsStr::new("hello-arg"), OsStr::new("second")]),
+        (b"3\nhello-arg\nsecond\ntrue\n".to_vec(), 0)
+    );
+    // No arguments: argc is 1 (argv[0] only), argv_get(1) is OOB.
+    assert_eq!(
+        run_source_with_args(src, &[]),
+        (b"1\ne1\ne2\ntrue\n".to_vec(), 0)
+    );
+
+    // OOB payloads carry (index attempted, argv_len), for both a
+    // too-large and a negative index; neither traps (exit 0).
+    let oob_src = "fn main() { \
+        match argv_get(99) { .Ok(_) => print(0), .Err(.OutOfBounds(i, n)) => print(i), .Err(.InvalidUtf8(_)) => print(0 - 1) } \
+        match argv_get(99) { .Ok(_) => print(0), .Err(.OutOfBounds(i, n)) => print(n), .Err(.InvalidUtf8(_)) => print(0 - 1) } \
+        match argv_get(0 - 7) { .Ok(_) => print(0), .Err(.OutOfBounds(i, n)) => print(i), .Err(.InvalidUtf8(_)) => print(0 - 1) } \
+        }";
+    assert_eq!(
+        run_source_with_args(oob_src, &[OsStr::new("x"), OsStr::new("y")]),
+        (b"99\n3\n-7\n".to_vec(), 0)
+    );
+
+    // Invalid UTF-8 in an accessed argument is Err(.InvalidUtf8(i)),
+    // exit 0; valid multi-byte UTF-8 passes through byte-exact.
+    let utf8_src = "fn main() { \
+        match argv_get(1) { .Ok(s) => print(s), .Err(.OutOfBounds(i, n)) => print(0 - n), .Err(.InvalidUtf8(i)) => print(i) } \
+        match argv_get(2) { .Ok(s) => print(s), .Err(.OutOfBounds(i, n)) => print(0 - n), .Err(.InvalidUtf8(i)) => print(0 - i) } \
+        }";
+    assert_eq!(
+        run_source_with_args(
+            utf8_src,
+            &[OsStr::from_bytes(b"caf\xc3\xa9"), OsStr::from_bytes(b"\xff\xfe")],
+        ),
+        (b"caf\xc3\xa9\n-2\n".to_vec(), 0)
+    );
+    // Truncated 3-byte sequence and a UTF-16 surrogate encoding
+    // are both invalid UTF-8.
+    assert_eq!(
+        run_source_with_args(
+            utf8_src,
+            &[OsStr::from_bytes(b"\xe2\x82"), OsStr::from_bytes(b"\xed\xa0\x80")],
+        ),
+        (b"1\n-2\n".to_vec(), 0)
+    );
+    // Laziness: an invalid argument that is never accessed does
+    // not error (BIO-ARGV2 first-accessed index only).
+    assert_eq!(
+        run_source_with_args(
+            "fn main() { print(argv_len()); \
+             match argv_get(0) { .Ok(_) => print(1), .Err(_) => print(0) } }",
+            &[OsStr::from_bytes(b"\xff")],
+        ),
+        (b"2\n1\n".to_vec(), 0)
+    );
+
+    // Annotation + `?` propagation with the spec's exact
+    // signatures (`Result<Str, ArgvError>`, pure `!{}`), builtin
+    // ArgvError constructors, and a user-declared
+    // `enum ArgvError` at the exact BUILTIN-IO SS1 shape.
+    let prop_src = "fn first() -> Result<Str, ArgvError> !{} { \
+        let s = argv_get(1)?; Ok(s) } \
+        fn main() { \
+        match first() { .Ok(s) => print(s), .Err(.OutOfBounds(i, n)) => print(i), .Err(.InvalidUtf8(i)) => print(0 - i) } \
+        let e: ArgvError = .OutOfBounds(5, 2); \
+        match e { .OutOfBounds(i, n) => print(i + n), .InvalidUtf8(i) => print(0 - i) } \
+        }";
+    assert_eq!(
+        run_source_with_args(prop_src, &[OsStr::new("yo")]),
+        (b"yo\n7\n".to_vec(), 0)
+    );
+    assert_eq!(
+        run_source_with_args(prop_src, &[]),
+        (b"1\n7\n".to_vec(), 0)
+    );
+    let declared_src = "pub enum ArgvError { .OutOfBounds(i64, i64), .InvalidUtf8(i64) } \
+        fn main() { \
+        match argv_get(3) { .Ok(_) => print(0), .Err(.OutOfBounds(i, n)) => print(i + n), .Err(.InvalidUtf8(i)) => print(0 - i) } \
+        let e: ArgvError = .InvalidUtf8(4); \
+        match e { .OutOfBounds(i, n) => print(0), .InvalidUtf8(i) => print(i) } \
+        }";
+    assert_eq!(
+        run_source_with_args(declared_src, &[OsStr::new("a")]),
+        (b"5\n4\n".to_vec(), 0)
+    );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn argv_intrinsics_rejected() {
+    // Reserved names, arity, and index type are compile errors.
+    for src in [
+        "fn argv_len() -> i64 { 1 } fn main() { }",
+        "fn argv_get(i: i64) -> i64 { i } fn main() { }",
+        "fn main() { print(argv_len(1)); }",
+        "fn main() { print(argv_get()); }",
+        "fn main() { print(argv_get(\"x\")); }",
+        // A user `enum ArgvError` at any other shape would
+        // miscompile the runtime tags: rejected fail-closed.
+        "enum ArgvError { .InvalidUtf8(i64), .OutOfBounds(i64, i64) } fn main() { }",
+        "enum ArgvError { .OutOfBounds(i64) } fn main() { }",
+        "fn main() { let e: ArgvError = .OutOfBounds(\"s\", 2); }",
+    ] {
+        assert!(compile_source(src).is_err(), "must reject: {src}");
+    }
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
 fn combined_struct_array_str() {
     assert_run(
         "struct Bag { items: Array[i64, 2], label: str } \
@@ -1122,6 +1253,110 @@ fn rejects_outside_subset() {
     for src in cases {
         assert!(compile_source(src).is_err(), "must reject: {src}");
     }
+}
+
+// ---------------------------------------------------------------------
+// Effect enforcement (GRAMMAR SS3.2): when a fn writes `!{...}` its
+// inferred effects must be a subset of the declared set; an omitted
+// clause is unchecked (checker `has_effect_set=False` parity).
+
+fn effect_error(src: &str) -> String {
+    compile_source(src).unwrap_err().to_string()
+}
+
+#[test]
+fn effects_pure_print_rejected_annotated_and_omitted_pass() {
+    let msg = effect_error("fn main() !{} { print(1); }");
+    assert!(msg.contains("IoWrite"), "{msg}");
+    assert!(msg.contains("main"), "{msg}");
+    // A granular atom outside the old seed whitelist is in the
+    // closed set now; over-declaration remains permitted.
+    assert!(compile_source("fn main() !{IoWrite, ThreadSpawn} { print(1); }").is_ok());
+    // Omitted clause: inferred but unchecked.
+    assert!(compile_source("fn main() { print(1); }").is_ok());
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn effects_annotated_print_runs() {
+    assert_run("fn main() !{IoWrite} { print(42); }", b"42\n", 0);
+    assert_run("fn main() { print(42); }", b"42\n", 0);
+}
+
+#[test]
+fn effects_helper_transitive_rejected() {
+    // Annotated helper: its declared IoWrite charges the pure caller.
+    let msg =
+        effect_error("fn helper() !{IoWrite} { print(7); } fn main() !{} { helper(); }");
+    assert!(msg.contains("IoWrite"), "{msg}");
+    assert!(msg.contains("main"), "{msg}");
+    // Unannotated helper: its inferred IoWrite still propagates.
+    let msg = effect_error("fn helper() { print(7); } fn main() !{} { helper(); }");
+    assert!(msg.contains("IoWrite"), "{msg}");
+    assert!(msg.contains("main"), "{msg}");
+    // An annotated caller that declares the atom passes.
+    assert!(
+        compile_source("fn helper() { print(7); } fn main() !{IoWrite} { helper(); }").is_ok()
+    );
+}
+
+#[test]
+fn effects_builtin_alloc_fs_and_panic_charges() {
+    let msg = effect_error("fn main() -> i64 !{} { let p = bump_alloc(8); return 0; }");
+    assert!(msg.contains("alloc") && msg.contains("main"), "{msg}");
+    assert!(
+        compile_source("fn main() -> i64 !{alloc} { let p = bump_alloc(8); return 0; }").is_ok()
+    );
+
+    let msg = effect_error("fn main() !{} { let s = read_file(\"x\"); }");
+    assert!(msg.contains("FsRead") && msg.contains("alloc"), "{msg}");
+    let msg = effect_error("fn main() !{} { let n = write_file(\"x\", \"y\"); }");
+    assert!(msg.contains("FsWrite") && msg.contains("alloc"), "{msg}");
+    assert!(compile_source("fn main() !{FsRead, alloc} { let s = read_file(\"x\"); }").is_ok());
+
+    // An explicit panic call charges `panic` ...
+    let msg = effect_error("fn main() !{} { panic(1); }");
+    assert!(msg.contains("panic"), "{msg}");
+    // ... but implicit trap paths do not (DLOG-FREEZE Q8): division,
+    // indexing and conversions trap ambiently, so a pure fn using
+    // them compiles without declaring `panic`.
+    assert!(
+        compile_source(
+            "fn f(a: Array[i64]) -> i64 !{} { let u: u8 = u8(a[0]); return a[0] / a[1]; } \
+             fn main() { print(f([8, 2])); }"
+        )
+        .is_ok()
+    );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn effects_missing_atom_cli_exit2() {
+    static N: AtomicUsize = AtomicUsize::new(9000);
+    let dir = std::env::temp_dir().join(format!(
+        "s0seed-e2e-effects-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("main.nova");
+    std::fs::write(&src, "fn main() !{} { print(1); }\n").unwrap();
+    let out_path = dir.join("prog");
+    let bin = env!("CARGO_BIN_EXE_s0seed");
+    let out = std::process::Command::new(bin)
+        .arg(&src)
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("IoWrite") && stderr.contains("main"),
+        "{stderr}"
+    );
+    assert!(!out_path.exists(), "no output may be published on error");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------

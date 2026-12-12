@@ -796,7 +796,9 @@ impl Parser {
             "u64" => Ty::Int { signed: false, width: 64 },
             "Bool" | "bool" => Ty::Bool,
             "Unit" => Ty::Unit,
-            "str" | "String" => Ty::Str,
+            // `Str` (BUILTIN-IO BIO-T3 canonical spelling) is an
+            // alias of the seed's single `str` type, like `String`.
+            "str" | "String" | "Str" => Ty::Str,
             "char" => Ty::Char,
             "Bytes" => Ty::Bytes,
             _ => Ty::Other(name),

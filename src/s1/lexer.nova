@@ -6,12 +6,13 @@
 // per fn. Free functions over concrete structs take and return the
 // updated record; callers rebind (`lx = lx_step(lx);`).
 //
-// This file is a fragment of the concatenated S1 source (buffer.nova,
-// then this file, then parser.nova, then a driver main -- see
-// tests/lexparse_main.nova) because multi-file `pub`/`use` compilation
-// is not usable yet: Stage 1 files carry no `pub`, so s0seed rejects
-// cross-module references SV205 (verified 2026-12-12). Adding `pub`
-// across Stage 1 + Stage 2 files is the multi-file migration step.
+// Multi-file module `lexer` (`use buffer;`): `Lexed`, the arena
+// factories `arena_new`/`arena_in`, the `tok_*` token accessors and
+// the entry point `lex_text` are `pub` because parser/codegen and
+// the test drivers use them cross-module. `TokTag`, `EscOut`,
+// `lex_bytes` (behind `lex_text`) and all `lx_*` machinery stay
+// module-private. Build recipes: tests/lexparse_main.nova header
+// and README build section.
 //
 // Input is a byte arena (Buffer, src/s1/buffer.nova). `lex_text(str)`
 // is a convenience wrapper that copies a `str` into an arena first.
@@ -54,6 +55,8 @@
 // toks arena_toks() 3072 slots (128 tokens), pool buf_new() 282
 // slots; overflow is error 20, never silent truncation.
 
+use buffer;
+
 enum TokTag { .Eof, .Ident, .Int, .Str, .Char, .ByteStr, .Fn, .Let,
     .Mut, .If, .Else, .While, .For, .In, .Return, .Break, .Continue,
     .TrueLit, .FalseLit, .StructKw, .EnumKw, .PubKw, .UseKw, .AsKw,
@@ -63,7 +66,7 @@ enum TokTag { .Eof, .Ident, .Int, .Str, .Char, .ByteStr, .Fn, .Let,
     .Percent, .Eq, .EqEq, .Bang, .Ne, .Lt, .Le, .Gt, .Ge, .AndAnd,
     .OrOr, .Arrow, .FatArrow, .Question, .Pipe, .At, }
 
-struct Lexed { src: Buffer, toks: Buffer, pool: Buffer, pos: i64,
+pub struct Lexed { src: Buffer, toks: Buffer, pool: Buffer, pos: i64,
     err: i64, err_pos: i64, count: i64, }
 
 struct EscOut { scalar: i64, raw_byte: Bool, next: i64, err: i64 }
@@ -75,7 +78,7 @@ struct EscOut { scalar: i64, raw_byte: Bool, next: i64, err: i64 }
 // The zero list is generated; regenerate with:
 //   python3 -c "print(','.join(['0']*4096))"
 // Overflow sets the Buffer err field, surfaced here as error 20.
-fn arena_new() -> Buffer {
+pub fn arena_new() -> Buffer {
     return Buffer { data: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
@@ -211,7 +214,7 @@ fn arena_new() -> Buffer {
 // lexes several snippets sequentially must not allocate 32 KiB
 // arenas per buffer. Capacities: arena_in 1024 slots (lex_text src),
 // arena_toks 3072 slots = 128 tokens, pool = buf_new() 282 slots.
-fn arena_in() -> Buffer {
+pub fn arena_in() -> Buffer {
     return Buffer { data: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
             0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
             0,0,
@@ -440,39 +443,39 @@ fn lx_emit(lx: Lexed, tag: i64, start: i64, end: i64, value: i64,
     return out;
 }
 
-fn tok_count(lx: Lexed) -> i64 {
+pub fn tok_count(lx: Lexed) -> i64 {
     return lx.count;
 }
 
-fn tok_tag(lx: Lexed, idx: i64) -> i64 {
+pub fn tok_tag(lx: Lexed, idx: i64) -> i64 {
     if idx < 0 || idx >= lx.count {
         return 0 - 1;
     }
     return buf_u32_le(lx.toks, idx * 24);
 }
 
-fn tok_start(lx: Lexed, idx: i64) -> i64 {
+pub fn tok_start(lx: Lexed, idx: i64) -> i64 {
     if idx < 0 || idx >= lx.count {
         return 0;
     }
     return buf_u32_le(lx.toks, idx * 24 + 4);
 }
 
-fn tok_end(lx: Lexed, idx: i64) -> i64 {
+pub fn tok_end(lx: Lexed, idx: i64) -> i64 {
     if idx < 0 || idx >= lx.count {
         return 0;
     }
     return buf_u32_le(lx.toks, idx * 24 + 8);
 }
 
-fn tok_aux(lx: Lexed, idx: i64) -> i64 {
+pub fn tok_aux(lx: Lexed, idx: i64) -> i64 {
     if idx < 0 || idx >= lx.count {
         return 0;
     }
     return buf_u32_le(lx.toks, idx * 24 + 12);
 }
 
-fn tok_value(lx: Lexed, idx: i64) -> i64 {
+pub fn tok_value(lx: Lexed, idx: i64) -> i64 {
     if idx < 0 || idx >= lx.count {
         return 0;
     }
@@ -1045,7 +1048,7 @@ fn lex_bytes(src: Buffer) -> Lexed {
     return lx;
 }
 
-fn lex_text(s: str) -> Lexed {
+pub fn lex_text(s: str) -> Lexed {
     let mut src: Buffer = arena_in();
     let mut i: i64 = 0;
     while i < len(s) {

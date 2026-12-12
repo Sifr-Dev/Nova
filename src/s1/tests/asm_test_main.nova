@@ -1,9 +1,11 @@
-// Stage 1 test driver (fragment, NOT a standalone program).
+// Stage 1 test driver (multi-file module `tests.asm_test_main`;
+// this file's `main` is the entry point -- the library modules
+// have no `main` of their own, so a driver is required to link).
 //
-// s0seed accepts exactly one input file and has no modules/`use`,
-// so build the test program by concatenation in this order:
-//   cat buffer.nova asm.nova elf.nova tests/asm_test_main.nova > /tmp/s1_test.nova
-//   s0seed /tmp/s1_test.nova -o /tmp/s1_test && /tmp/s1_test
+// Build (from src/s1/, s0seed binary from ../s0seed/target/debug/
+// after `cargo build` there; input listing order does not matter,
+// modules are sorted before use):
+//   s0seed buffer.nova asm.nova elf.nova tests/asm_test_main.nova -o /tmp/s1_test && /tmp/s1_test
 //
 // Output layout (one value per line):
 //   a.err, len(code), "CODE", <code bytes decimal>
@@ -15,6 +17,10 @@
 //   duplicate-label err, undefined-label err, bad-register err,
 //   bad-immediate err, code len after bad register
 //                                   (expect 3, 4, 1, 0, 2)
+
+use asm;
+use buffer;
+use elf;
 
 fn print_bytes(b: Buffer) {
     let mut i: i64 = 0;

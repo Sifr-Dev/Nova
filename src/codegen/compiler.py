@@ -925,7 +925,8 @@ def _canonicalize_extended_node(node, _active=None):
     validation boundary instead, without mutating the caller's AST:
     ``ListLit`` -> `ArrayLit`, single-index checker `Index` ->
     frontend `Index`, checker `For` with a binding/wildcard pattern
-    -> frontend `For`, and `Array[...]`/`Array<...>` with an integer
+    -> frontend `For`, checker `CharLit` -> frontend `CharLit`, and
+    `Array[...]`/`Array<...>` with an integer
     length -> frontend `ArrayType`. Everything else is rebuilt
     unchanged (shallow-copied, children canonicalised); constructs
     the subset rejects (multi-index, non-binding `for` patterns,
@@ -949,6 +950,13 @@ def _canonicalize_extended_node(node, _active=None):
         return TensorIndex(
             base, [_canonicalize_extended_node(i, _active)
                    for i in node.indices], node.line, node.col)
+    if isinstance(node, _A.CharLit):
+        # The checker and codegen-local frontends have distinct CharLit
+        # classes; the generator only understands the frontend one.
+        # Without this, standalone char literals on the checker-first
+        # route (print('x'), c == 'é', String.push('é')) were rejected
+        # even though interpolated programs (reparsed extended) worked.
+        return CharLit(node.value, node.line, node.col)
     if isinstance(node, _A.For) and isinstance(
             node.pattern, (_A.BindingPat, _A.WildcardPat)):
         var = node.pattern.name \
@@ -1935,6 +1943,17 @@ class _GeneralCompiler:
                                     counter=counter)
             rt = self._analyze_expr(expr.right, env, fn_name, ret_t,
                                     counter=counter)
+            # char x char comparisons (e.g. `c == 'é'` over chars(s)):
+            # chars are Unicode scalars in an i64 slot, so ordering is
+            # scalar ordering. Arithmetic/logic on chars stays rejected.
+            if lt == _CHAR or rt == _CHAR:
+                if (lt == _CHAR and rt == _CHAR
+                        and expr.op in ("==", "!=", "<", "<=", ">", ">=")):
+                    return _SCALAR
+                raise CodegenError(
+                    f"binary operator {expr.op!r} needs i64 operands "
+                    f"in the codegen subset, got "
+                    f"{_type_str(lt)} and {_type_str(rt)}")
             for t in (lt, rt):
                 if t not in (_SCALAR, _UNIT):
                     raise CodegenError(
@@ -2260,6 +2279,14 @@ class _GeneralCompiler:
             if pat.kind == "str":
                 raise CodegenError(
                     "string literal patterns are outside the codegen subset")
+            if pat.kind == "char" and scrut_t != _CHAR:
+                raise CodegenError(
+                    f"char literal pattern on {_type_str(scrut_t)} scrutinee "
+                    "in the codegen subset")
+            if pat.kind in ("int", "bool") and scrut_t == _CHAR:
+                raise CodegenError(
+                    f"{pat.kind} literal pattern on char scrutinee "
+                    "in the codegen subset")
             return {}
         if isinstance(pat, _A.TuplePat):
             raise CodegenError(
@@ -3389,6 +3416,11 @@ class _GeneralCompiler:
                 value = pat.value
             elif pat.kind == "bool":
                 value = 1 if pat.value else 0
+            elif pat.kind == "char":
+                if not (isinstance(pat.value, str) and len(pat.value) == 1):
+                    raise CodegenError(
+                        "char literal pattern must contain exactly one scalar")
+                value = ord(pat.value)
             else:
                 raise CodegenError(
                     "string literal patterns are outside the codegen subset")

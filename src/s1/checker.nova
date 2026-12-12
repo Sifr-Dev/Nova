@@ -1,8 +1,15 @@
 // Stage 3 (skeleton, feeds Stage 4): checker walking the parser.nova
 // AST arena records. Written only in the s0seed-accepted subset (same
-// rules as lexer.nova's header); concatenated after buffer.nova +
-// lexer.nova + parser.nova (see tests/check_main.nova for the build
-// recipe and why, as in tests/lexparse_main.nova).
+// rules as lexer.nova's header). Multi-file module `checker`
+// (`use buffer; use parser;`): `Checked` and `check_program` are
+// `pub`, as are the shared helpers `ck_idx`, `ck_buf_trunc`,
+// `ck_name_eq`, `ck_word_eq` and `ck_suffix_start`, which
+// codegen.nova reuses over the `Checked` record (arena-index
+// NONE conversion, locals-buffer truncation, source-span name
+// comparison) -- keep them here rather than duplicating them in
+// codegen. All other `ck_*` machinery stays module-private.
+// Build recipes: tests/check_main.nova header and README build
+// section.
 //
 // Entry point: `check_program(p) -> Checked`. If the parser already
 // failed (p.err != 0, incl. lexer error 90), that error is propagated
@@ -51,7 +58,10 @@
 // lexer-capped magnitudes (u32::MAX), so i64/i128/u64/u128 literal
 // range errors are not reachable from this lexer yet.
 
-struct Checked { p: Parser, fns: Buffer, locals: Buffer, err: i64,
+use buffer;
+use parser;
+
+pub struct Checked { p: Parser, fns: Buffer, locals: Buffer, err: i64,
     err_pos: i64, last_ty: i64, ret_ty: i64, }
 
 // The checker arenas are buf_new() buffers (282 slots: at most 14
@@ -72,14 +82,14 @@ fn ck_fail(ck: Checked, code: i64, at: i64) -> Checked {
     return out;
 }
 
-fn ck_idx(v: i64) -> i64 {
+pub fn ck_idx(v: i64) -> i64 {
     if v == 4294967295 {
         return 0 - 1;
     }
     return v;
 }
 
-fn ck_buf_trunc(b: Buffer, n: i64) -> Buffer {
+pub fn ck_buf_trunc(b: Buffer, n: i64) -> Buffer {
     let mut out: Buffer = b;
     out.len = n;
     out.err = 0;
@@ -92,7 +102,7 @@ fn ck_trunc_locals(ck: Checked, n: i64) -> Checked {
     return out;
 }
 
-fn ck_name_eq(ck: Checked, s1: i64, e1: i64, s2: i64, e2: i64) -> Bool {
+pub fn ck_name_eq(ck: Checked, s1: i64, e1: i64, s2: i64, e2: i64) -> Bool {
     if e1 - s1 != e2 - s2 {
         return false;
     }
@@ -106,7 +116,7 @@ fn ck_name_eq(ck: Checked, s1: i64, e1: i64, s2: i64, e2: i64) -> Bool {
     return true;
 }
 
-fn ck_word_eq(ck: Checked, s: i64, e: i64, word: str) -> Bool {
+pub fn ck_word_eq(ck: Checked, s: i64, e: i64, word: str) -> Bool {
     if len(word) != e - s {
         return false;
     }
@@ -121,7 +131,7 @@ fn ck_word_eq(ck: Checked, s: i64, e: i64, word: str) -> Bool {
 }
 
 // Offset just past the last `::` in src[s..e], or s if there is none.
-fn ck_suffix_start(ck: Checked, s: i64, e: i64) -> i64 {
+pub fn ck_suffix_start(ck: Checked, s: i64, e: i64) -> i64 {
     let mut out: i64 = s;
     let mut i: i64 = s;
     while i + 1 < e {
@@ -826,7 +836,7 @@ fn ck_block(ck: Checked, idx: i64) -> Checked {
     return out;
 }
 
-fn check_program(p: Parser) -> Checked {
+pub fn check_program(p: Parser) -> Checked {
     let mut ck: Checked = Checked { p: p, fns: buf_new(),
         locals: buf_new(), err: 0, err_pos: 0, last_ty: 0,
         ret_ty: 0, };

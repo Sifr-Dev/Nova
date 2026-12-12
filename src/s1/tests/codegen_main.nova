@@ -16,12 +16,11 @@
 //   1
 //   5
 //
-// s0seed multi-file compilation rejects cross-module references to
-// non-`pub` items (SV205) and the Stage 1-5 fragments carry no `pub`
-// yet, so build by concatenation (Stage 1/2/3 precedent). Order:
-// buffer, lexer, parser, checker, codegen, asm, elf, then driver:
-//   cat buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova tests/codegen_main.nova > /tmp/s1stage5.nova
-//   s0seed /tmp/s1stage5.nova -o /tmp/s1stage5 && /tmp/s1stage5
+// Multi-file build (from src/s1/, s0seed binary from
+// ../s0seed/target/debug/ after `cargo build` there; listing
+// order does not matter, modules are sorted before use). This
+// is the full library set (all seven modules) plus this driver:
+//   s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova tests/codegen_main.nova -o /tmp/s1stage5 && /tmp/s1stage5
 // Expected driver output (first lines):
 //   0            (checker err)
 //   0            (codegen err)
@@ -34,6 +33,13 @@
 //
 // The snippet is a Nova string literal, so its braces are doubled
 // (`{{`/`}}`) for the interpolation lexer and inner quotes escaped.
+
+use buffer;
+use checker;
+use codegen;
+use elf;
+use lexer;
+use parser;
 
 fn print_bytes(b: Buffer) {
     let mut i: i64 = 0;
@@ -51,7 +57,8 @@ fn cg_snippet(s: str) -> Codegen {
 }
 
 fn main() {
-    let s: str = "fn fib(n: i64) -> i64 {{ if n < 2 {{ return n; }} return fib(n - 1) + fib(n - 2); }} fn sign(n: i64) -> i64 {{ if n < 0 {{ return 0 - 1; }} else {{ return 1; }} }} fn main() {{ print(\"fib:\"); print(fib(10)); print(true); print(sign(3)); let mut x: i64 = 0; while x < 5 {{ x = x + 1; }} print(x); }}";
+    let s: str =
+        "fn fib(n: i64) -> i64 {{ if n < 2 {{ return n; }} return fib(n - 1) + fib(n - 2); }} fn sign(n: i64) -> i64 {{ if n < 0 {{ return 0 - 1; }} else {{ return 1; }} }} fn main() {{ print(\"fib:\"); print(fib(10)); print(true); print(sign(3)); let mut x: i64 = 0; while x < 5 {{ x = x + 1; }} print(x); }}";
     let cg: Codegen = cg_snippet(s);
     print(cg.ck.err);
     print(cg.err);

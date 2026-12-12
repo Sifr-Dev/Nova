@@ -47,9 +47,21 @@
 //!   rejected in this subset.
 //!
 //! `print` is a statement, not an expression. The other intrinsics
-//! (`len`, `bump_alloc`, `read_file`, `write_file`) are value
-//! expressions and their names are reserved (user `fn`s may not
-//! redefine them).
+//! (`len`, `bump_alloc`, `read_file`, `write_file`, `argv_len`,
+//! `argv_get`) are value expressions and their names are reserved
+//! (user `fn`s may not redefine them).
+//!
+//! Argv storage: at entry the OS `argc`/`argv` pointer pair (stack
+//! `[rsp]`/`[rsp+8]`, previously discarded) is saved into the first
+//! 16 bytes of the arena (`[base+0]`/`[base+8]`; the bump cursor
+//! starts at `base+16`). The base is recoverable as `R12 -
+//! ARENA_SIZE` because R12 (arena end) is invariant. `argv_len()`
+//! loads `argc`; `argv_get(i)` (BUILTIN-IO SS3.0/BIO-ARGV*) returns
+//! `Err(.OutOfBounds(i, argc))` or `Err(.InvalidUtf8(i))` as values
+//! — never a trap — and on success a fresh arena `str` copy (the
+//! seed's header-prefixed `str` layout cannot view OS bytes in
+//! place; arena exhaustion on that copy is the only trap path,
+//! like `read_file`).
 
 use crate::asm::*;
 use crate::parser::{
@@ -76,6 +88,8 @@ const BUILTIN_NAMES: &[&str] = &[
     "bump_alloc",
     "read_file",
     "write_file",
+    "argv_len",
+    "argv_get",
     "Ok",
     "Err",
     "Some",
@@ -146,6 +160,12 @@ enum TyKind {
     Enum(String),
     Option(Box<TyKind>),
     Result(Box<TyKind>, Box<TyKind>),
+    /// Builtin `ArgvError` (BUILTIN-IO SS1): `OutOfBounds(i64, i64)`
+    /// tag 0, `InvalidUtf8(i64)` tag 1. Only used when the program
+    /// does not itself declare `enum ArgvError` with exactly that
+    /// shape (then `Enum("ArgvError")` is used instead; see
+    /// `resolve_ty`/`argv_error_ty`).
+    ArgvError,
 }
 
 fn int_parts(ty: &TyKind) -> Option<(bool, u8)> {
@@ -321,7 +341,7 @@ impl EnumInfo {
 
 const RESERVED_TYPE_NAMES: &[&str] = &[
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "Bool", "bool",
-    "Unit", "str", "String", "char", "Bytes", "Array", "Result", "Option",
+    "Unit", "str", "String", "Str", "char", "Bytes", "Array", "Result", "Option",
 ];
 
 /// Bare item name of a possibly qualified reference
@@ -368,7 +388,18 @@ fn resolve_ty(
             // Qualified `a.b::Point` types normalise to their bare
             // item name here (visibility was checked earlier).
             let bare = bare_item_name(name);
-            if struct_names.iter().any(|n| n == bare) {
+            if bare == "ArgvError" {
+                // Builtin ArgvError (BUILTIN-IO SS1), unless the
+                // program declares `enum ArgvError` itself with
+                // exactly the spec shape (validated in
+                // `build_enum_registry`), in which case that enum
+                // is the very same type.
+                if enum_names.iter().any(|n| n == bare) {
+                    Ok(TyKind::Enum(bare.to_string()))
+                } else {
+                    Ok(TyKind::ArgvError)
+                }
+            } else if struct_names.iter().any(|n| n == bare) {
                 Ok(TyKind::Struct(bare.to_string()))
             } else if enum_names.iter().any(|n| n == bare) {
                 Ok(TyKind::Enum(bare.to_string()))
@@ -488,6 +519,22 @@ fn build_enum_registry(
                 payload,
             });
         }
+        if e.name == "ArgvError" {
+            // A user declaration of the builtin error enum is only
+            // accepted at exactly the BUILTIN-IO SS1 shape: the
+            // `argv_get` runtime constructs tags in this order, so
+            // any other shape would silently miscompile matches.
+            let spec_shape = variants.len() == 2
+                && variants[0].name == "OutOfBounds"
+                && variants[0].payload == PayloadKind::Tuple(vec![TyKind::I64, TyKind::I64])
+                && variants[1].name == "InvalidUtf8"
+                && variants[1].payload == PayloadKind::Tuple(vec![TyKind::I64]);
+            if !spec_shape {
+                return Err(codegen_error(
+                    "enum `ArgvError` must be declared exactly as in BUILTIN-IO SS1 (`pub enum ArgvError { .OutOfBounds(i64, i64), .InvalidUtf8(i64) }`) when declared in the S0 subset (the builtin `argv_get` constructs these variants/tags)",
+                ));
+            }
+        }
         out.push((e.name.clone(), variants));
     }
     Ok(out)
@@ -525,6 +572,11 @@ fn build_registry(prog: &Program, enum_names: &[String]) -> Result<StructRegistr
                 "struct name `{}` is reserved in the S0 subset",
                 s.name
             )));
+        }
+        if s.name == "ArgvError" {
+            return Err(codegen_error(
+                "struct name `ArgvError` is reserved in the S0 subset (builtin error enum of BUILTIN-IO SS1; declare it as `enum ArgvError { .OutOfBounds(i64, i64), .InvalidUtf8(i64) }` or use the builtin)",
+            ));
         }
         let mut fields: Vec<(String, TyKind)> = Vec::new();
         for (fname, fty) in &s.fields {
@@ -1631,6 +1683,9 @@ fn builtin_call_effects(name: &str) -> &'static [&'static str] {
         "read_file" => &["FsRead", "alloc"],
         "write_file" => &["FsWrite", "alloc"],
         "bump_alloc" => &["alloc"],
+        // BUILTIN-IO BIO-E2: argv access is pure (`!{}`); entry
+        // data is immutable for the run.
+        "argv_len" | "argv_get" => &[],
         "spawn" => &["ThreadSpawn"],
         "panic" => &["panic"],
         _ => &[],
@@ -1911,6 +1966,11 @@ fn validate_program(prog: &Program) -> Result<()> {
                 f.name
             )));
         }
+        if f.name == "ArgvError" {
+            return Err(codegen_error(
+                "fn `ArgvError`() is reserved by the S0 subset (builtin error enum of BUILTIN-IO SS1)",
+            ));
+        }
         if struct_names.contains(&f.name) {
             return Err(codegen_error(format!(
                 "fn `{}`() collides with struct `{}` (one name, one namespace in the S0 subset)",
@@ -2015,6 +2075,17 @@ impl<'a> Compiler<'a> {
         self.prog.fns.iter().find(|f| f.name == bare)
     }
 
+    /// The `ArgvError` type of this unit: the user's own
+    /// `enum ArgvError` when declared (exact spec shape, SS1),
+    /// otherwise the builtin type.
+    fn argv_error_ty(&self) -> TyKind {
+        if self.enum_names.iter().any(|n| n == "ArgvError") {
+            TyKind::Enum("ArgvError".to_string())
+        } else {
+            TyKind::ArgvError
+        }
+    }
+
     fn field_offset(&self, struct_name: &str, field: &str) -> Result<(i32, TyKind)> {
         let fields = self
             .structs
@@ -2109,6 +2180,23 @@ impl<'a> Compiler<'a> {
                     },
                 ],
             )),
+            TyKind::ArgvError => Ok(mk(
+                "ArgvError",
+                vec![
+                    VariantInfo {
+                        name: "OutOfBounds".to_string(),
+                        tag: 0,
+                        fields: vec![(None, TyKind::I64), (None, TyKind::I64)],
+                        is_struct: false,
+                    },
+                    VariantInfo {
+                        name: "InvalidUtf8".to_string(),
+                        tag: 1,
+                        fields: vec![(None, TyKind::I64)],
+                        is_struct: false,
+                    },
+                ],
+            )),
             other => Err(codegen_error(format!(
                 "type `{}` is not an enum/Result/Option type in the S0 subset",
                 vty_name(other)
@@ -2117,7 +2205,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn is_enum_like(ty: &TyKind) -> bool {
-        matches!(ty, TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _))
+        matches!(
+            ty,
+            TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _) | TyKind::ArgvError
+        )
     }
 
     /// Resolve a constructor by (unique) variant name + form. Returns
@@ -2145,7 +2236,7 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
-        let builtin_specs: Vec<(&str, &str, Vec<VariantInfo>, usize)> = vec![
+        let mut builtin_specs: Vec<(&str, &str, Vec<VariantInfo>, usize)> = vec![
             (
                 "Some",
                 "Option",
@@ -2191,6 +2282,36 @@ impl<'a> Compiler<'a> {
                 1,
             ),
         ];
+        // Builtin ArgvError constructors (BUILTIN-IO SS1), only
+        // when the unit does not declare `enum ArgvError` itself
+        // (then the user-enum loop above already found them, and
+        // adding the builtin specs too would make every such
+        // constructor ambiguous). Max payload is 2 (the widest
+        // variant), matching the runtime record layout.
+        if !self.enum_names.iter().any(|n| n == "ArgvError") {
+            builtin_specs.push((
+                "OutOfBounds",
+                "ArgvError",
+                vec![VariantInfo {
+                    name: "OutOfBounds".to_string(),
+                    tag: 0,
+                    fields: vec![(None, TyKind::I64), (None, TyKind::I64)],
+                    is_struct: false,
+                }],
+                2,
+            ));
+            builtin_specs.push((
+                "InvalidUtf8",
+                "ArgvError",
+                vec![VariantInfo {
+                    name: "InvalidUtf8".to_string(),
+                    tag: 1,
+                    fields: vec![(None, TyKind::I64)],
+                    is_struct: false,
+                }],
+                2,
+            ));
+        }
         for (bname, disp, vars, maxp) in &builtin_specs {
             if let Some(v) = vars.iter().find(|v| &v.name == name) {
                 seen_elsewhere.push(disp.to_string());
@@ -2528,7 +2649,7 @@ impl<'a> Compiler<'a> {
         }
         let mut missing: Vec<String> = Vec::new();
         match sty {
-            TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _) => {
+            TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _) | TyKind::ArgvError => {
                 let info = self.enum_info_for_type(sty)?;
                 for v in &info.variants {
                     let covered = arms.iter().filter(|a| a.guard.is_none()).any(|a| {
@@ -2979,9 +3100,17 @@ impl<'a> Compiler<'a> {
     }
 
     fn compile(mut self) -> Result<Vec<u8>> {
-        // Entry: mmap the bump arena, then call main and exit with
-        // its return value (low 8 bits by OS convention).
+        // Entry: capture the OS argc/argv pair from the initial
+        // stack (`[rsp]` = argc, `[rsp+8]` = argv[0] pointer)
+        // before anything can clobber it, mmap the bump arena,
+        // park the pair in the arena's first 16 bytes for
+        // `argv_len`/`argv_get`, then call main and exit with its
+        // return value (low 8 bits by OS convention). The capture
+        // registers R13/R14 survive the mmap syscall (syscall
+        // clobbers only RAX/RCX/R11).
         self.asm.label(ENTRY_LABEL);
+        self.asm.mov_r64_load(R13, RSP, 0); // argc
+        self.asm.lea_r64_mem(R14, RSP, 8); // &argv[0]
         self.asm.mov_r64_imm(RAX, 9); // SYS_mmap
         self.asm.mov_r64_imm(RDI, 0);
         self.asm.mov_r64_imm(RSI, ARENA_SIZE);
@@ -2993,7 +3122,10 @@ impl<'a> Compiler<'a> {
         self.asm.mov_r64_imm(R10, -4095);
         self.asm.cmp_r64_r64(RAX, R10);
         self.asm.jcc(CC_AE, TRAP_LABEL); // mmap error range -> trap
-        self.asm.mov_r64_r64(RBX, RAX); // bump cursor
+        self.asm.mov_r64_store(RAX, 0, R13); // argc at arena base +0
+        self.asm.mov_r64_store(RAX, 8, R14); // argv ptr at arena base +8
+        self.asm.mov_r64_r64(RBX, RAX); // bump cursor (past reserved pair)
+        self.asm.add_r64_imm(RBX, 16);
         self.asm.mov_r64_r64(R12, RAX);
         self.asm.add_r64_imm(R12, ARENA_SIZE); // arena end
         self.asm.call("main");
@@ -3050,6 +3182,21 @@ impl<'a> Compiler<'a> {
         self.asm.cmp_r64_r64(R11, R12);
         self.asm.jcc(CC_A, TRAP_LABEL); // past arena end
         self.asm.mov_r64_r64(RBX, R11);
+    }
+
+    /// RAX = arena base. The base is `R12 - ARENA_SIZE` because
+    /// R12 (arena end) is invariant for the whole process; the
+    /// first 16 arena bytes hold the entry argc/argv pair (see
+    /// `compile`). Clobbers `dst` only (not R12).
+    fn emit_arena_base(&mut self, dst: u8) {
+        self.asm.mov_r64_r64(dst, R12);
+        self.asm.sub_r64_imm(dst, ARENA_SIZE);
+    }
+
+    /// Load the OS argc (`[base+0]`) into `dst`.
+    fn emit_load_argc(&mut self, dst: u8) {
+        self.emit_arena_base(dst);
+        self.asm.mov_r64_load(dst, dst, 0);
     }
 
     /// Write-all loop. Entry: R15 = cursor, R8 = remaining bytes.
@@ -3934,7 +4081,7 @@ impl<'a> Compiler<'a> {
             } => {
                 // Rejects `!` on str/char/Bytes/aggregates.
                 let ot = self.infer(ctx, expr)?;
-                if matches!(ot, TyKind::Str | TyKind::Char | TyKind::Bytes | TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)) {
+                if matches!(ot, TyKind::Str | TyKind::Char | TyKind::Bytes | TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _) | TyKind::ArgvError) {
                     return Err(codegen_error(format!(
                         "unary `!` requires an i64/Bool operand in the S0 subset, got `{}`",
                         vty_name(&ot)
@@ -4616,8 +4763,8 @@ impl<'a> Compiler<'a> {
                 )),
             };
         }
-        if matches!(lt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)))
-            || matches!(rt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)))
+        if matches!(lt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)) | Some(TyKind::ArgvError))
+            || matches!(rt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)) | Some(TyKind::ArgvError))
         {
             return Err(codegen_error(
                 "binary operator on Array/struct/enum value in the S0 subset (aggregates support only field/index/len and passing; enum equality is outside the subset)",
@@ -5216,6 +5363,53 @@ impl<'a> Compiler<'a> {
                 }
                 return self.gen_write_file(ctx, &args[0], &args[1]);
             }
+            "argv_len" => {
+                if !args.is_empty() {
+                    return Err(codegen_error(format!(
+                        "argv_len takes 0 arguments, got {}",
+                        args.len()
+                    )));
+                }
+                self.emit_load_argc(RAX);
+                return Ok(());
+            }
+            "argv_get" => {
+                if args.len() != 1 {
+                    return Err(codegen_error(format!(
+                        "argv_get takes 1 argument, got {}",
+                        args.len()
+                    )));
+                }
+                if let Ok(t) = self.infer(ctx, &args[0]) {
+                    if t != TyKind::I64 {
+                        return Err(codegen_error(format!(
+                            "argv_get index must be i64, got `{}`",
+                            vty_name(&t)
+                        )));
+                    }
+                }
+                return self.gen_argv_get(ctx, &args[0]);
+            }
+            "OutOfBounds" => {
+                if args.len() != 2 {
+                    return Err(codegen_error(format!(
+                        "OutOfBounds takes 2 arguments, got {}",
+                        args.len()
+                    )));
+                }
+                let form = CtorArgs::Tuple(args.to_vec());
+                return self.gen_ctor(ctx, name, &form);
+            }
+            "InvalidUtf8" => {
+                if args.len() != 1 {
+                    return Err(codegen_error(format!(
+                        "InvalidUtf8 takes 1 argument, got {}",
+                        args.len()
+                    )));
+                }
+                let form = CtorArgs::Tuple(args.to_vec());
+                return self.gen_ctor(ctx, name, &form);
+            }
             "Ok" | "Err" | "Some" => {
                 if args.len() != 1 {
                     return Err(codegen_error(format!(
@@ -5313,6 +5507,209 @@ impl<'a> Compiler<'a> {
             self.asm.pop_r64(ARG_REGS[i]);
         }
         self.asm.call(bare_item_name(name));
+        Ok(())
+    }
+
+    /// `argv_get(i) -> Result<str, ArgvError>` (BUILTIN-IO
+    /// SS3.0/BIO-ARGV*): checked accessor over the OS argv array
+    /// parked at entry. Out-of-range (including negative) yields
+    /// `Err(.OutOfBounds(i, argc))`, OS bytes that are not valid
+    /// UTF-8 yield `Err(.InvalidUtf8(i))` — both ordinary `Err`
+    /// values, never traps, validated lazily per accessed index
+    /// only. On success the OS bytes are copied (with a full
+    /// UTF-8 scalar validation: no overlongs, surrogates, or
+    /// out-of-range codepoints) into a fresh arena `str` buffer
+    /// and wrapped in `Ok(..)`; arena exhaustion on that copy (or
+    /// on the `Result` record) is the only trap path, as with
+    /// `read_file`.
+    ///
+    /// Registers: R13 = index (dead on the success path), R14 =
+    /// argc then OS string pointer, R15 = cursor, R8 = byte
+    /// offset/length, R9 = lead byte / copy destination, R10 =
+    /// continuation-byte temp. `gen_bump_alloc_inplace` preserves
+    /// R8/R9/R13-R15, which the copy path relies on.
+    fn gen_argv_get(&mut self, ctx: &mut FnCtx, index: &Expr) -> Result<()> {
+        let l_oob = self.new_label("__s0_L");
+        let l_invalid = self.new_label("__s0_L");
+        let l_top = self.new_label("__s0_L");
+        let l_ascii = self.new_label("__s0_L");
+        let l_two = self.new_label("__s0_L");
+        let l_three = self.new_label("__s0_L");
+        let l_three_e0 = self.new_label("__s0_L");
+        let l_three_ed = self.new_label("__s0_L");
+        let l_three_c2 = self.new_label("__s0_L");
+        let l_four = self.new_label("__s0_L");
+        let l_four_f0 = self.new_label("__s0_L");
+        let l_four_f4 = self.new_label("__s0_L");
+        let l_four_c2 = self.new_label("__s0_L");
+        let l_four_c3 = self.new_label("__s0_L");
+        let l_valid = self.new_label("__s0_L");
+        let l_copy_top = self.new_label("__s0_L");
+        let l_copy_done = self.new_label("__s0_L");
+        let l_end = self.new_label("__s0_L");
+
+        self.gen_expr(ctx, index)?;
+        self.asm.mov_r64_r64(R13, RAX); // index
+        self.emit_load_argc(R14); // R14 = argc
+        self.asm.cmp_r64_imm(R13, 0);
+        self.asm.jcc(CC_L, &l_oob); // negative index
+        self.asm.cmp_r64_r64(R13, R14);
+        self.asm.jcc(CC_AE, &l_oob); // index >= argc (unsigned; i >= 0 here)
+        // OS string pointer: argv[index] via the parked array ptr.
+        self.emit_arena_base(R15);
+        self.asm.mov_r64_load(R15, R15, 8); // &argv[0]
+        self.asm.mov_r64_r64(RAX, R13);
+        self.asm.shl_r64_imm(RAX, 3);
+        self.asm.add_r64_r64(RAX, R15);
+        self.asm.mov_r64_load(R14, RAX, 0); // OS bytes ptr
+        self.asm.test_r64_r64(R14, R14);
+        self.asm.jcc(CC_E, &l_invalid); // defensive: kernel never yields NULL here
+        // Validate UTF-8 + measure length: R15 cursor, R8 offset.
+        self.asm.mov_r64_r64(R15, R14);
+        self.asm.mov_r64_imm(R8, 0);
+        self.asm.label(&l_top);
+        self.asm.movzx_r64_load_byte(R9, R15, 0); // lead byte
+        self.asm.test_r64_r64(R9, R9);
+        self.asm.jcc(CC_E, &l_valid); // NUL terminator: R8 = byte length
+        self.asm.cmp_r64_imm(R9, 0x80);
+        self.asm.jcc(CC_B, &l_ascii); // ASCII
+        self.asm.cmp_r64_imm(R9, 0xC2);
+        self.asm.jcc(CC_B, &l_invalid); // 80..BF stray continuation, C0/C1 overlong
+        self.asm.cmp_r64_imm(R9, 0xE0);
+        self.asm.jcc(CC_B, &l_two);
+        self.asm.cmp_r64_imm(R9, 0xF0);
+        self.asm.jcc(CC_B, &l_three);
+        self.asm.cmp_r64_imm(R9, 0xF5);
+        self.asm.jcc(CC_B, &l_four);
+        self.asm.jmp(&l_invalid); // F5..FF lead
+        self.asm.label(&l_ascii);
+        self.asm.inc_r64(R15);
+        self.asm.inc_r64(R8);
+        self.asm.jmp(&l_top);
+        // 2-byte: lead C2..DF, one continuation 80..BF. Continuation
+        // loads stop at the NUL terminator at the latest, so a
+        // truncated sequence is rejected without reading past it.
+        self.asm.label(&l_two);
+        self.asm.movzx_r64_load_byte(R10, R15, 1);
+        self.asm.cmp_r64_imm(R10, 0x80);
+        self.asm.jcc(CC_B, &l_invalid);
+        self.asm.cmp_r64_imm(R10, 0xBF);
+        self.asm.jcc(CC_A, &l_invalid);
+        self.asm.add_r64_imm(R15, 2);
+        self.asm.add_r64_imm(R8, 2);
+        self.asm.jmp(&l_top);
+        // 3-byte: lead E0..EF; first continuation is A0..BF for E0
+        // (overlong), 80..9F for ED (surrogates), else 80..BF.
+        self.asm.label(&l_three);
+        self.asm.movzx_r64_load_byte(R10, R15, 1);
+        self.asm.cmp_r64_imm(R9, 0xE0);
+        self.asm.jcc(CC_E, &l_three_e0);
+        self.asm.cmp_r64_imm(R9, 0xED);
+        self.asm.jcc(CC_E, &l_three_ed);
+        self.asm.cmp_r64_imm(R10, 0x80);
+        self.asm.jcc(CC_B, &l_invalid);
+        self.asm.cmp_r64_imm(R10, 0xBF);
+        self.asm.jcc(CC_A, &l_invalid);
+        self.asm.jmp(&l_three_c2);
+        self.asm.label(&l_three_e0);
+        self.asm.cmp_r64_imm(R10, 0xA0);
+        self.asm.jcc(CC_B, &l_invalid);
+        self.asm.cmp_r64_imm(R10, 0xBF);
+        self.asm.jcc(CC_A, &l_invalid);
+        self.asm.jmp(&l_three_c2);
+        self.asm.label(&l_three_ed);
+        self.asm.cmp_r64_imm(R10, 0x80);
+        self.asm.jcc(CC_B, &l_invalid);
+        self.asm.cmp_r64_imm(R10, 0x9F);
+        self.asm.jcc(CC_A, &l_invalid);
+        self.asm.label(&l_three_c2);
+        self.asm.movzx_r64_load_byte(R10, R15, 2);
+        self.asm.cmp_r64_imm(R10, 0x80);
+        self.asm.jcc(CC_B, &l_invalid);
+        self.asm.cmp_r64_imm(R10, 0xBF);
+        self.asm.jcc(CC_A, &l_invalid);
+        self.asm.add_r64_imm(R15, 3);
+        self.asm.add_r64_imm(R8, 3);
+        self.asm.jmp(&l_top);
+        // 4-byte: lead F0..F4; first continuation is 90..BF for F0
+        // (overlong), 80..8F for F4 (> U+10FFFF), else 80..BF.
+        self.asm.label(&l_four);
+        self.asm.movzx_r64_load_byte(R10, R15, 1);
+        self.asm.cmp_r64_imm(R9, 0xF0);
+        self.asm.jcc(CC_E, &l_four_f0);
+        self.asm.cmp_r64_imm(R9, 0xF4);
+        self.asm.jcc(CC_E, &l_four_f4);
+        self.asm.cmp_r64_imm(R10, 0x80);
+        self.asm.jcc(CC_B, &l_invalid);
+        self.asm.cmp_r64_imm(R10, 0xBF);
+        self.asm.jcc(CC_A, &l_invalid);
+        self.asm.jmp(&l_four_c2);
+        self.asm.label(&l_four_f0);
+        self.asm.cmp_r64_imm(R10, 0x90);
+        self.asm.jcc(CC_B, &l_invalid);
+        self.asm.cmp_r64_imm(R10, 0xBF);
+        self.asm.jcc(CC_A, &l_invalid);
+        self.asm.jmp(&l_four_c2);
+        self.asm.label(&l_four_f4);
+        self.asm.cmp_r64_imm(R10, 0x80);
+        self.asm.jcc(CC_B, &l_invalid);
+        self.asm.cmp_r64_imm(R10, 0x8F);
+        self.asm.jcc(CC_A, &l_invalid);
+        self.asm.label(&l_four_c2);
+        self.asm.movzx_r64_load_byte(R10, R15, 2);
+        self.asm.cmp_r64_imm(R10, 0x80);
+        self.asm.jcc(CC_B, &l_invalid);
+        self.asm.cmp_r64_imm(R10, 0xBF);
+        self.asm.jcc(CC_A, &l_invalid);
+        self.asm.label(&l_four_c3);
+        self.asm.movzx_r64_load_byte(R10, R15, 3);
+        self.asm.cmp_r64_imm(R10, 0x80);
+        self.asm.jcc(CC_B, &l_invalid);
+        self.asm.cmp_r64_imm(R10, 0xBF);
+        self.asm.jcc(CC_A, &l_invalid);
+        self.asm.add_r64_imm(R15, 4);
+        self.asm.add_r64_imm(R8, 4);
+        self.asm.jmp(&l_top);
+        // Valid: copy the OS bytes into a fresh arena str buffer.
+        self.asm.label(&l_valid);
+        self.asm.mov_r64_r64(RAX, R8);
+        self.asm.add_r64_imm(RAX, 9); // header + bytes + NUL
+        self.gen_bump_alloc_inplace(); // RAX = buffer (traps 101 if exhausted)
+        self.asm.mov_r64_r64(R13, RAX); // buffer (index dead here)
+        self.asm.mov_r64_store(R13, 0, R8); // len header
+        self.asm.mov_r64_r64(R15, R14); // src = OS bytes
+        self.asm.mov_r64_r64(R9, R13);
+        self.asm.add_r64_imm(R9, 8); // dst cursor
+        self.asm.label(&l_copy_top);
+        self.asm.test_r64_r64(R8, R8);
+        self.asm.jcc(CC_E, &l_copy_done);
+        self.asm.movzx_r64_load_byte(RAX, R15, 0);
+        self.asm.store_byte_r64(R9, RAX);
+        self.asm.inc_r64(R15);
+        self.asm.inc_r64(R9);
+        self.asm.dec_r64(R8);
+        self.asm.jmp(&l_copy_top);
+        self.asm.label(&l_copy_done);
+        self.asm.store_byte_imm(R9, 0);
+        self.asm.mov_r64_r64(RAX, R13);
+        self.asm.push_r64(RAX);
+        self.emit_enum_record(0, 1, &[8]); // Ok(str)
+        self.asm.jmp(&l_end);
+        // Err(.OutOfBounds(i, argc)): R13/R14 still hold i/argc.
+        self.asm.label(&l_oob);
+        self.asm.push_r64(R13);
+        self.asm.push_r64(R14);
+        self.emit_enum_record(0, 2, &[8, 16]);
+        self.asm.push_r64(RAX);
+        self.emit_enum_record(1, 1, &[8]); // Err(..)
+        self.asm.jmp(&l_end);
+        // Err(.InvalidUtf8(i))
+        self.asm.label(&l_invalid);
+        self.asm.push_r64(R13);
+        self.emit_enum_record(1, 2, &[8]);
+        self.asm.push_r64(RAX);
+        self.emit_enum_record(1, 1, &[8]); // Err(..)
+        self.asm.label(&l_end);
         Ok(())
     }
 
@@ -5454,7 +5851,7 @@ impl<'a> Compiler<'a> {
                 "print argument has unit type in the S0 subset (expected i64/Bool/str/char)",
             ));
         }
-        if matches!(ty, TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)) {
+        if matches!(ty, TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _) | TyKind::ArgvError) {
             return Err(codegen_error(format!(
                 "print argument has aggregate type `{}` in the S0 subset (expected i64/Bool/str/char; print a field/element/len instead)",
                 vty_name(&ty)
@@ -5672,7 +6069,7 @@ impl<'a> Compiler<'a> {
                     }
                     UnaryOp::Not => {
                         let t = self.infer(ctx, expr)?;
-                        if matches!(t, TyKind::Str | TyKind::Char | TyKind::Bytes | TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _)) {
+                        if matches!(t, TyKind::Str | TyKind::Char | TyKind::Bytes | TyKind::Array(_) | TyKind::Struct(_) | TyKind::Enum(_) | TyKind::Option(_) | TyKind::Result(_, _) | TyKind::ArgvError) {
                             return Err(codegen_error(format!(
                                 "unary `!` requires an i64/Bool operand in the S0 subset, got `{}`",
                                 vty_name(&t)
@@ -5727,8 +6124,8 @@ impl<'a> Compiler<'a> {
                         )),
                     };
                 }
-                if matches!(lt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)))
-                    || matches!(rt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)))
+                if matches!(lt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)) | Some(TyKind::ArgvError))
+                    || matches!(rt, Some(TyKind::Array(_)) | Some(TyKind::Struct(_)) | Some(TyKind::Enum(_)) | Some(TyKind::Option(_)) | Some(TyKind::Result(_, _)) | Some(TyKind::ArgvError))
                 {
                     return Err(codegen_error(
                         "binary operator on Array/struct/enum value in the S0 subset",
@@ -5813,6 +6210,66 @@ impl<'a> Compiler<'a> {
                         }
                     }
                     Ok(TyKind::I64)
+                }
+                "argv_len" => {
+                    if !args.is_empty() {
+                        return Err(codegen_error(format!(
+                            "argv_len takes 0 arguments, got {}",
+                            args.len()
+                        )));
+                    }
+                    Ok(TyKind::I64)
+                }
+                "argv_get" => {
+                    if args.len() != 1 {
+                        return Err(codegen_error(format!(
+                            "argv_get takes 1 argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    if self.infer(ctx, &args[0])? != TyKind::I64 {
+                        return Err(codegen_error("argv_get index must be i64"));
+                    }
+                    Ok(TyKind::Result(
+                        Box::new(TyKind::Str),
+                        Box::new(self.argv_error_ty()),
+                    ))
+                }
+                "OutOfBounds" => {
+                    // Bare `OutOfBounds(i, n)` spelling of the
+                    // `.OutOfBounds` ArgvError constructor.
+                    if args.len() != 2 {
+                        return Err(codegen_error(format!(
+                            "OutOfBounds takes 2 arguments, got {}",
+                            args.len()
+                        )));
+                    }
+                    for a in args {
+                        let at = self.infer_or_u64_literal(ctx, a)?;
+                        if int_parts(&at).is_none() {
+                            return Err(codegen_error(format!(
+                                "constructor `OutOfBounds` payload must be i64, got `{}`",
+                                vty_name(&at)
+                            )));
+                        }
+                    }
+                    Ok(self.argv_error_ty())
+                }
+                "InvalidUtf8" => {
+                    if args.len() != 1 {
+                        return Err(codegen_error(format!(
+                            "InvalidUtf8 takes 1 argument, got {}",
+                            args.len()
+                        )));
+                    }
+                    let at = self.infer_or_u64_literal(ctx, &args[0])?;
+                    if int_parts(&at).is_none() {
+                        return Err(codegen_error(format!(
+                            "constructor `InvalidUtf8` payload must be i64, got `{}`",
+                            vty_name(&at)
+                        )));
+                    }
+                    Ok(self.argv_error_ty())
                 }
                 "Some" => {
                     if args.len() != 1 {
@@ -5988,11 +6445,15 @@ impl<'a> Compiler<'a> {
                     }
                     Ok(TyKind::Enum(disp))
                 } else {
+                    // Arity per-variant was already checked by
+                    // `resolve_ctor` (`ctor_form_fits`): 1 payload
+                    // for Some/Ok/Err/InvalidUtf8, 2 for
+                    // OutOfBounds. `arg0` is the first payload.
                     let arg0 = match args {
-                        CtorArgs::Tuple(a) if a.len() == 1 => &a[0],
+                        CtorArgs::Tuple(a) if !a.is_empty() => &a[0],
                         _ => {
                             return Err(codegen_error(format!(
-                                "builtin constructor `.{name}` takes exactly 1 payload argument in the S0 subset"
+                                "builtin constructor `.{name}` takes a payload argument in the S0 subset"
                             )))
                         }
                     };
@@ -6008,6 +6469,37 @@ impl<'a> Compiler<'a> {
                         Some("Err") => {
                             let a = self.infer_or_u64_literal(ctx, arg0)?;
                             Ok(TyKind::Result(Box::new(TyKind::I64), Box::new(a)))
+                        }
+                        Some("OutOfBounds") => {
+                            // `.OutOfBounds(i, n)`: both payloads i64
+                            // (BUILTIN-IO SS1). `arg0` is only the
+                            // first payload; arity was checked by
+                            // `resolve_ctor`, types are checked here
+                            // over the full argument list.
+                            let all = match args {
+                                CtorArgs::Tuple(a) => a,
+                                _ => unreachable!("tuple form checked by resolve_ctor"),
+                            };
+                            for a in all {
+                                let at = self.infer_or_u64_literal(ctx, a)?;
+                                if int_parts(&at).is_none() {
+                                    return Err(codegen_error(format!(
+                                        "constructor `.OutOfBounds` payload must be i64, got `{}`",
+                                        vty_name(&at)
+                                    )));
+                                }
+                            }
+                            Ok(TyKind::ArgvError)
+                        }
+                        Some("InvalidUtf8") => {
+                            let at = self.infer_or_u64_literal(ctx, arg0)?;
+                            if int_parts(&at).is_none() {
+                                return Err(codegen_error(format!(
+                                    "constructor `.InvalidUtf8` payload must be i64, got `{}`",
+                                    vty_name(&at)
+                                )));
+                            }
+                            Ok(TyKind::ArgvError)
                         }
                         _ => Ok(TyKind::Option(Box::new(TyKind::I64))),
                     }
@@ -6148,6 +6640,7 @@ fn vty_name(t: &TyKind) -> String {
         TyKind::Enum(n) => n.clone(),
         TyKind::Option(e) => format!("Option<{}>", vty_name(e)),
         TyKind::Result(ok, err) => format!("Result<{}, {}>", vty_name(ok), vty_name(err)),
+        TyKind::ArgvError => "ArgvError".to_string(),
     }
 }
 

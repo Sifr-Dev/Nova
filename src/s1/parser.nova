@@ -1,8 +1,14 @@
 // Stage 2 (skeleton, feeds Stage 3): recursive-descent parser over
 // lexer.nova tokens, producing an AST serialised into an arena
 // Buffer. Written only in the s0seed-accepted subset (same rules as
-// lexer.nova's header); concatenated after buffer.nova + lexer.nova
-// (see tests/lexparse_main.nova for the build recipe and why).
+// lexer.nova's header). Multi-file module `parser`
+// (`use buffer; use lexer;`): `Parser`, the `node_*`/`param_*`
+// arena accessors, `ty_code_of`, `ast_count` and the entry point
+// `parse_lexed` are `pub` for checker/codegen and the test
+// drivers; `AstTag`, `ps_new`/`parse_program` (behind
+// `parse_lexed`) and all `ps_*`/`parse_*` machinery stay
+// module-private. Build recipes: tests/lexparse_main.nova header
+// and README build section.
 //
 // AST arena: nodes are 48-byte records in `nodes`, addressed by node
 // index (0-based, allocation order = post-order for composites built
@@ -106,12 +112,15 @@
 // fixed 4096-byte arena_new() from lexer.nova, so at most 85 nodes
 // fit (error 30).
 
+use buffer;
+use lexer;
+
 enum AstTag { .Program, .FnDecl, .Let, .Block, .IntLit, .StrLit,
     .CharLit, .ByteStrLit, .BoolLit, .UnitLit, .Var, .Call, .BinOp,
     .UnaryOp, .If, .Return, .Assign, .While, .Break, .Continue,
     .ExprStmt, .Field, .Index, .Slice, .ArrayLit, }
 
-struct Parser { lx: Lexed, nodes: Buffer, params: Buffer, pos: i64,
+pub struct Parser { lx: Lexed, nodes: Buffer, params: Buffer, pos: i64,
     err: i64, err_pos: i64, count: i64, last: i64, last2: i64,
     tailflag: Bool, last_ty: i64, }
 
@@ -130,7 +139,7 @@ fn ps_fail(p: Parser, code: i64, at: i64) -> Parser {
     return out;
 }
 
-fn ast_count(p: Parser) -> i64 {
+pub fn ast_count(p: Parser) -> i64 {
     return p.count;
 }
 
@@ -141,53 +150,53 @@ fn node_u32(p: Parser, idx: i64, off: i64) -> i64 {
     return buf_u32_le(p.nodes, idx * 48 + off);
 }
 
-fn node_tag(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 0); }
-fn node_a(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 4); }
-fn node_b(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 8); }
-fn node_c(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 12); }
-fn node_d(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 16); }
-fn node_e(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 20); }
-fn node_span_s(p: Parser, idx: i64) -> i64 {
+pub fn node_tag(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 0); }
+pub fn node_a(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 4); }
+pub fn node_b(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 8); }
+pub fn node_c(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 12); }
+pub fn node_d(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 16); }
+pub fn node_e(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 20); }
+pub fn node_span_s(p: Parser, idx: i64) -> i64 {
     return node_u32(p, idx, 24);
 }
 fn node_span_e(p: Parser, idx: i64) -> i64 {
     return node_u32(p, idx, 28);
 }
-fn node_next(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 32); }
-fn node_pad(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 36); }
+pub fn node_next(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 32); }
+pub fn node_pad(p: Parser, idx: i64) -> i64 { return node_u32(p, idx, 36); }
 
 // Param-record accessors over the params arena (16 bytes/record).
 fn param_total(p: Parser) -> i64 { return p.params.len / 16; }
 
-fn param_s(p: Parser, idx: i64) -> i64 {
+pub fn param_s(p: Parser, idx: i64) -> i64 {
     if idx < 0 || idx >= param_total(p) {
         return 0 - 1;
     }
     return buf_u32_le(p.params, idx * 16);
 }
 
-fn param_e(p: Parser, idx: i64) -> i64 {
+pub fn param_e(p: Parser, idx: i64) -> i64 {
     if idx < 0 || idx >= param_total(p) {
         return 0 - 1;
     }
     return buf_u32_le(p.params, idx * 16 + 4);
 }
 
-fn param_ty(p: Parser, idx: i64) -> i64 {
+pub fn param_ty(p: Parser, idx: i64) -> i64 {
     if idx < 0 || idx >= param_total(p) {
         return 0;
     }
     return buf_u32_le(p.params, idx * 16 + 8);
 }
 
-fn param_next(p: Parser, idx: i64) -> i64 {
+pub fn param_next(p: Parser, idx: i64) -> i64 {
     if idx < 0 || idx >= param_total(p) {
         return 4294967295;
     }
     return buf_u32_le(p.params, idx * 16 + 12);
 }
 
-fn node_value(p: Parser, idx: i64) -> i64 {
+pub fn node_value(p: Parser, idx: i64) -> i64 {
     if idx < 0 || idx >= p.count {
         return 0;
     }
@@ -299,7 +308,7 @@ fn ps_span_eq(p: Parser, s: i64, e: i64, word: str) -> Bool {
 
 // Flat type code for an exact type-name span (see header codes);
 // paths (`a::b`, `a.b`) and unknown names are 19 (other/custom).
-fn ty_code_of(p: Parser, s: i64, e: i64) -> i64 {
+pub fn ty_code_of(p: Parser, s: i64, e: i64) -> i64 {
     if ps_span_eq(p, s, e, "i8") { return 1; }
     if ps_span_eq(p, s, e, "i16") { return 2; }
     if ps_span_eq(p, s, e, "i32") { return 3; }
@@ -1206,6 +1215,6 @@ fn parse_program(p: Parser) -> Parser {
     return out;
 }
 
-fn parse_lexed(lx: Lexed) -> Parser {
+pub fn parse_lexed(lx: Lexed) -> Parser {
     return parse_program(ps_new(lx));
 }

@@ -531,9 +531,21 @@ class TestFormatterIdempotence(unittest.TestCase):
         # files, and the ``blank`` variants are pinned below.
         files = _canonical_nova_files()
         self.assertGreaterEqual(len(files), 137)
-        for p in files:
-            text = p.read_text(encoding="utf-8")
-            self.assertEqual(nova_fmt.format_text(text), text, str(p))
+        # Collect every offender before failing: a per-file assertEqual
+        # stopped at the first mismatch with an unreadable whole-file
+        # diff (e.g. the 101-column array literal in src/s1/buffer.nova),
+        # hiding any remaining non-canonical files.  Fix by running
+        # ``python3 tools/nova_fmt.py --write <file>...`` on the listed
+        # files (formatting only; identity must then hold for all).
+        bad = [str(p.relative_to(ROOT)) for p in files
+               if nova_fmt.format_text(
+                   p.read_text(encoding="utf-8"))
+               != p.read_text(encoding="utf-8")]
+        self.assertEqual(
+            bad, [],
+            f"nova_fmt is not the identity on {len(bad)}/{len(files)} "
+            f"canonical fixtures (run tools/nova_fmt.py --write on "
+            f"them): {bad}")
 
     def test_blank_disguised_are_nova_fmt_fixed_points(self):
         # Regression pin for the reported failure on

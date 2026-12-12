@@ -2,12 +2,10 @@
 // print lexer err, token count (including the EOF token), parser
 // err, and AST node count (including the Program node).
 //
-// s0seed multi-file compilation exists but rejects cross-module
-// references to non-`pub` items (SV205), and the Stage 1/2 fragments
-// carry no `pub` yet, so build by concatenation (Stage 1 precedent
-// in tests/asm_test_main.nova):
-//   cat buffer.nova lexer.nova parser.nova tests/lexparse_main.nova > /tmp/s1stage2.nova
-//   s0seed /tmp/s1stage2.nova -o /tmp/s1stage2 && /tmp/s1stage2
+// Multi-file build (from src/s1/, s0seed binary from
+// ../s0seed/target/debug/ after `cargo build` there; listing
+// order does not matter, modules are sorted before use):
+//   s0seed buffer.nova lexer.nova parser.nova tests/lexparse_main.nova -o /tmp/s1stage2 && /tmp/s1stage2
 // Expected output:
 //   0
 //   91
@@ -20,6 +18,9 @@
 // snippet's own "\n\t\x41\u{42}" string exercises lexer escape
 // decoding). The `// adds` comment is terminated by the outer
 // literal's `\n` escape, which is a real newline in the snippet.
+
+use lexer;
+use parser;
 
 fn main() {
     let s: str = "fn add(a: i64, b: i64) -> i64 {{ return a + b; }} // adds\nfn main() {{ /* sets x */ let mut x: i64 = 40; let c: char = 'z'; let b: Bytes = b\"ab\"; x = x + 2; print(\"hi\\n\\t\\x41\\u{{42}}\"); if x == 42 {{ print(x); }} else {{ print(0); }} while x > 0 {{ x = x - 1; }} }}";

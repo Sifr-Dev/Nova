@@ -10,6 +10,12 @@
 // for the checked variant). elf_validate returns 0 on success, else
 // the distinct
 // check number that failed (see sequential returns below).
+//
+// Multi-file module `elf` (`use buffer;`): `elf_wrap_checked` and
+// `elf_validate` are `pub` for the test drivers; `elf_wrap` (behind
+// the checked variant) and `elf_base` stay module-private.
+
+use buffer;
 
 fn elf_base() -> i64 {
     return 4194304;
@@ -85,7 +91,7 @@ fn elf_wrap(code: Buffer, entry_offset: i64) -> Buffer {
     return out;
 }
 
-fn elf_wrap_checked(code: Buffer, entry_offset: i64) -> Buffer {
+pub fn elf_wrap_checked(code: Buffer, entry_offset: i64) -> Buffer {
     let mut out: Buffer = elf_wrap(code, entry_offset);
     if out.err == 0 {
         if elf_validate(out) != 0 {
@@ -95,7 +101,7 @@ fn elf_wrap_checked(code: Buffer, entry_offset: i64) -> Buffer {
     return out;
 }
 
-fn elf_validate(b: Buffer) -> i64 {
+pub fn elf_validate(b: Buffer) -> i64 {
     if buf_len(b) < 176 {
         return 1;
     }

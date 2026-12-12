@@ -21,10 +21,20 @@
 //   4 = undefined label at finish
 //   10 = underlying Buffer failed (full / out of range)
 // Every emitter takes Asm and returns the updated Asm (rebind it).
+//
+// Multi-file module `asm` (`use buffer;`): `Asm`, `name_hash` and
+// the `asm_*` emitters used by codegen.nova and the test drivers
+// are `pub`; the encoding helpers behind them (`asm_fail`,
+// `reg_ok`, `rex_*`, `modrm_*`, `imm32_ok`, `asm_emit_u32/u64`,
+// `asm_find_label`, `asm_put_pair`, `asm_alu*_r64_*`,
+// `asm_and_r64_imm`, `asm_unary_r64`, `asm_mem`, `asm_rel32`)
+// stay module-private.
 
-struct Asm { code: Buffer, labs: Buffer, fixes: Buffer, err: i64 }
+use buffer;
 
-fn name_hash(s: str) -> i64 {
+pub struct Asm { code: Buffer, labs: Buffer, fixes: Buffer, err: i64 }
+
+pub fn name_hash(s: str) -> i64 {
     let mut h: i64 = 0;
     let mut i: i64 = 0;
     while i < len(s) {
@@ -34,7 +44,7 @@ fn name_hash(s: str) -> i64 {
     return h;
 }
 
-fn asm_new() -> Asm {
+pub fn asm_new() -> Asm {
     return Asm { code: buf_new(), labs: buf_new(), fixes: buf_new(), err: 0 };
 }
 
@@ -69,7 +79,7 @@ fn imm32_ok(v: i64) -> Bool {
     return v >= 0 - 2147483648 && v < 2147483648;
 }
 
-fn asm_emit(a: Asm, byte: i64) -> Asm {
+pub fn asm_emit(a: Asm, byte: i64) -> Asm {
     let mut out: Asm = a;
     out.code = buf_push(out.code, byte);
     if out.code.err != 0 {
@@ -128,7 +138,7 @@ fn asm_put_pair(a: Asm, which: i64, first: i64, second: i64) -> Asm {
 
 // mov r64, imm32 (sign-extended C7 form when imm fits i32, matching
 // s0seed asm.rs; otherwise the imm64 B8+r movabs form).
-fn asm_mov_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
+pub fn asm_mov_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(reg) {
         return asm_fail(out, 1);
@@ -145,7 +155,7 @@ fn asm_mov_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
     return out;
 }
 
-fn asm_mov_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+pub fn asm_mov_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(dst) || !reg_ok(src) {
         return asm_fail(out, 1);
@@ -156,7 +166,7 @@ fn asm_mov_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
     return out;
 }
 
-fn asm_add_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+pub fn asm_add_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(dst) || !reg_ok(src) {
         return asm_fail(out, 1);
@@ -167,7 +177,7 @@ fn asm_add_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
     return out;
 }
 
-fn asm_sub_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+pub fn asm_sub_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(dst) || !reg_ok(src) {
         return asm_fail(out, 1);
@@ -199,15 +209,15 @@ fn asm_alu_r64_imm(a: Asm, reg: i64, imm: i64, ext: i64) -> Asm {
     return out;
 }
 
-fn asm_add_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
+pub fn asm_add_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
     return asm_alu_r64_imm(a, reg, imm, 0);
 }
 
-fn asm_sub_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
+pub fn asm_sub_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
     return asm_alu_r64_imm(a, reg, imm, 5);
 }
 
-fn asm_push_r64(a: Asm, reg: i64) -> Asm {
+pub fn asm_push_r64(a: Asm, reg: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(reg) {
         return asm_fail(out, 1);
@@ -219,7 +229,7 @@ fn asm_push_r64(a: Asm, reg: i64) -> Asm {
     return out;
 }
 
-fn asm_pop_r64(a: Asm, reg: i64) -> Asm {
+pub fn asm_pop_r64(a: Asm, reg: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(reg) {
         return asm_fail(out, 1);
@@ -231,7 +241,7 @@ fn asm_pop_r64(a: Asm, reg: i64) -> Asm {
     return out;
 }
 
-fn asm_push_imm(a: Asm, imm: i64) -> Asm {
+pub fn asm_push_imm(a: Asm, imm: i64) -> Asm {
     let mut out: Asm = a;
     if imm >= 0 - 128 && imm <= 127 {
         out = asm_emit(out, 106);
@@ -245,7 +255,7 @@ fn asm_push_imm(a: Asm, imm: i64) -> Asm {
     return out;
 }
 
-fn asm_label(a: Asm, h: i64) -> Asm {
+pub fn asm_label(a: Asm, h: i64) -> Asm {
     let mut out: Asm = a;
     if asm_find_label(out.labs, h) >= 0 {
         return asm_fail(out, 3);
@@ -255,7 +265,7 @@ fn asm_label(a: Asm, h: i64) -> Asm {
 }
 
 // call rel32 to the label with hash h (patched by asm_finish).
-fn asm_call(a: Asm, h: i64) -> Asm {
+pub fn asm_call(a: Asm, h: i64) -> Asm {
     let mut out: Asm = a;
     let mut pos: i64 = buf_len(out.code) + 1;
     out = asm_emit(out, 232);
@@ -264,11 +274,11 @@ fn asm_call(a: Asm, h: i64) -> Asm {
     return out;
 }
 
-fn asm_ret(a: Asm) -> Asm {
+pub fn asm_ret(a: Asm) -> Asm {
     return asm_emit(a, 195);
 }
 
-fn asm_syscall(a: Asm) -> Asm {
+pub fn asm_syscall(a: Asm) -> Asm {
     let mut out: Asm = a;
     out = asm_emit(out, 15);
     out = asm_emit(out, 5);
@@ -300,19 +310,19 @@ fn asm_alu2_r64_r64(a: Asm, opcode: i64, dst: i64, src: i64) -> Asm {
     return out;
 }
 
-fn asm_cmp_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+pub fn asm_cmp_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
     return asm_alu2_r64_r64(a, 57, dst, src);
 }
 
-fn asm_test_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+pub fn asm_test_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
     return asm_alu2_r64_r64(a, 133, dst, src);
 }
 
-fn asm_xor_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+pub fn asm_xor_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
     return asm_alu2_r64_r64(a, 49, dst, src);
 }
 
-fn asm_cmp_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
+pub fn asm_cmp_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
     return asm_alu_r64_imm(a, reg, imm, 7);
 }
 
@@ -320,7 +330,7 @@ fn asm_and_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
     return asm_alu_r64_imm(a, reg, imm, 4);
 }
 
-fn asm_imul_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+pub fn asm_imul_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(dst) || !reg_ok(src) {
         return asm_fail(out, 1);
@@ -343,19 +353,19 @@ fn asm_unary_r64(a: Asm, ext: i64, reg: i64) -> Asm {
     return out;
 }
 
-fn asm_neg_r64(a: Asm, reg: i64) -> Asm {
+pub fn asm_neg_r64(a: Asm, reg: i64) -> Asm {
     return asm_unary_r64(a, 3, reg);
 }
 
-fn asm_div_r64(a: Asm, reg: i64) -> Asm {
+pub fn asm_div_r64(a: Asm, reg: i64) -> Asm {
     return asm_unary_r64(a, 6, reg);
 }
 
-fn asm_idiv_r64(a: Asm, reg: i64) -> Asm {
+pub fn asm_idiv_r64(a: Asm, reg: i64) -> Asm {
     return asm_unary_r64(a, 7, reg);
 }
 
-fn asm_cqo(a: Asm) -> Asm {
+pub fn asm_cqo(a: Asm) -> Asm {
     let mut out: Asm = a;
     out = asm_emit(out, 72);
     out = asm_emit(out, 153);
@@ -366,7 +376,7 @@ fn asm_cqo(a: Asm) -> Asm {
 // flags itself: callers zero reg with `mov` (which preserves flags)
 // after the cmp/test, then setcc. (The seed zeroes first with xor,
 // which would clobber the flags the setcc reads.)
-fn asm_setcc_r64(a: Asm, cc: i64, reg: i64) -> Asm {
+pub fn asm_setcc_r64(a: Asm, cc: i64, reg: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(reg) || cc < 0 || cc > 15 {
         return asm_fail(out, 1);
@@ -407,15 +417,15 @@ fn asm_mem(a: Asm, opcode: i64, reg: i64, base: i64, disp: i64) -> Asm {
     return out;
 }
 
-fn asm_mov_r64_load(a: Asm, dst: i64, base: i64, disp: i64) -> Asm {
+pub fn asm_mov_r64_load(a: Asm, dst: i64, base: i64, disp: i64) -> Asm {
     return asm_mem(a, 139, dst, base, disp);
 }
 
-fn asm_mov_r64_store(a: Asm, base: i64, disp: i64, src: i64) -> Asm {
+pub fn asm_mov_r64_store(a: Asm, base: i64, disp: i64, src: i64) -> Asm {
     return asm_mem(a, 137, src, base, disp);
 }
 
-fn asm_lea_r64_mem(a: Asm, dst: i64, base: i64, disp: i64) -> Asm {
+pub fn asm_lea_r64_mem(a: Asm, dst: i64, base: i64, disp: i64) -> Asm {
     return asm_mem(a, 141, dst, base, disp);
 }
 
@@ -427,14 +437,14 @@ fn asm_rel32(a: Asm, h: i64) -> Asm {
     return out;
 }
 
-fn asm_jmp_label(a: Asm, h: i64) -> Asm {
+pub fn asm_jmp_label(a: Asm, h: i64) -> Asm {
     let mut out: Asm = a;
     out = asm_emit(out, 233);
     out = asm_rel32(out, h);
     return out;
 }
 
-fn asm_jcc_label(a: Asm, cc: i64, h: i64) -> Asm {
+pub fn asm_jcc_label(a: Asm, cc: i64, h: i64) -> Asm {
     let mut out: Asm = a;
     if cc < 0 || cc > 15 {
         return asm_fail(out, 1);
@@ -446,7 +456,7 @@ fn asm_jcc_label(a: Asm, cc: i64, h: i64) -> Asm {
 }
 
 // lea dst, [rip + rel32(label)]
-fn asm_lea_r64_label(a: Asm, dst: i64, h: i64) -> Asm {
+pub fn asm_lea_r64_label(a: Asm, dst: i64, h: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(dst) {
         return asm_fail(out, 1);
@@ -458,7 +468,7 @@ fn asm_lea_r64_label(a: Asm, dst: i64, h: i64) -> Asm {
     return out;
 }
 
-fn asm_leave(a: Asm) -> Asm {
+pub fn asm_leave(a: Asm) -> Asm {
     return asm_emit(a, 201);
 }
 
@@ -474,7 +484,7 @@ fn rex_no_w(want_r: Bool, want_b: Bool) -> i64 {
 }
 
 // mov byte [base], src8 (disp 0; [rbp]/[r13] use mod=01 + disp8 0).
-fn asm_store_byte_r64(a: Asm, base: i64, src: i64) -> Asm {
+pub fn asm_store_byte_r64(a: Asm, base: i64, src: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(base) || !reg_ok(src) {
         return asm_fail(out, 1);
@@ -496,7 +506,7 @@ fn asm_store_byte_r64(a: Asm, base: i64, src: i64) -> Asm {
 }
 
 // mov byte [base], imm8 (same addressing as asm_store_byte_r64).
-fn asm_store_byte_imm(a: Asm, base: i64, value: i64) -> Asm {
+pub fn asm_store_byte_imm(a: Asm, base: i64, value: i64) -> Asm {
     let mut out: Asm = a;
     if !reg_ok(base) {
         return asm_fail(out, 1);
@@ -519,7 +529,7 @@ fn asm_store_byte_imm(a: Asm, base: i64, value: i64) -> Asm {
 }
 
 // Patch all rel32 fixups (call/jmp/jcc/lea-label).
-fn asm_finish(a: Asm) -> Asm {
+pub fn asm_finish(a: Asm) -> Asm {
     let mut out: Asm = a;
     let mut i: i64 = 0;
     while i + 8 <= out.fixes.len {

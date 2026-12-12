@@ -5,11 +5,10 @@
 //   duplicate fn name                    -> 103 (duplicate fn)
 //   undefined variable in a let init     -> 101 (undefined name)
 //
-// s0seed multi-file compilation rejects cross-module references to
-// non-`pub` items (SV205) and the Stage 1-3 fragments carry no `pub`
-// yet, so build by concatenation (Stage 1/2 precedent):
-//   cat buffer.nova lexer.nova parser.nova checker.nova tests/check_main.nova > /tmp/s1stage3.nova
-//   s0seed /tmp/s1stage3.nova -o /tmp/s1stage3 && /tmp/s1stage3
+// Multi-file build (from src/s1/, s0seed binary from
+// ../s0seed/target/debug/ after `cargo build` there; listing
+// order does not matter, modules are sorted before use):
+//   s0seed buffer.nova lexer.nova parser.nova checker.nova tests/check_main.nova -o /tmp/s1stage3 && /tmp/s1stage3
 // Expected output:
 //   0
 //   103
@@ -20,6 +19,10 @@
 // escaped. `check_program` propagates a parse/lex error unchanged
 // when p.err != 0; all three snippets parse cleanly, so the printed
 // codes are checker codes (see checker.nova header for the table).
+
+use checker;
+use lexer;
+use parser;
 
 fn check_snippet(s: str) -> i64 {
     let lx: Lexed = lex_text(s);

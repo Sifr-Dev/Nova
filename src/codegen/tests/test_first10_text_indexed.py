@@ -67,6 +67,50 @@ class First10TextIndexedTest(unittest.TestCase):
             'text.push_str(" {1 + 1}"); print(text); print(len(text)); }',
             "hié 2\n6\n".encode("utf-8"))
 
+    def test_char_literal_and_push_without_interpolation(self):
+        # Checker-first route (no interpolation hole to trigger the
+        # extended reparse): standalone char literals canonicalise
+        # checker CharLit -> frontend CharLit.
+        source = (
+            'fn main() { print(\'é\'); print(\'😀\'); '
+            'let mut text = "hi"; text.push(\'é\'); '
+            'print(text); print(len(text)); }')
+        expected = "é\n😀\nhié\n4\n".encode("utf-8")
+        self.assert_run(source, expected)
+        self.assert_run(source, expected, opt_level=1)
+
+    def test_chars_loop_char_compare_break_continue(self):
+        self.assert_run(
+            'fn main() { for c in chars("aéb") { '
+            'if c == \'é\' { break; } print(c); } print("done"); }',
+            b"a\ndone\n")
+        self.assert_run(
+            'fn main() { let mut n: i64 = 0; for c in chars("aéb") { '
+            'if c == \'é\' { continue; } n = n + 1; } print(n); }',
+            b"2\n", opt_level=1)
+        self.assert_run(
+            'fn main() -> Result<Unit, str> !{IoWrite} { '
+            'for c in chars("hé") { if c == \'é\' { print(c); } } Ok(()) }',
+            "é\n".encode("utf-8"))
+
+    def test_char_comparison_and_match_pattern(self):
+        self.assert_run(
+            'fn main() { print(\'a\' == \'a\'); print(\'a\' < \'b\'); '
+            'print(\'b\' >= \'é\'); }', b"true\ntrue\nfalse\n")
+        self.assert_run(
+            'fn main() { for c in chars("aé") { match c { '
+            '\'é\' => print("e"), _ => print(c), } } }', b"a\ne\n")
+
+    def test_char_arithmetic_and_mixed_compare_rejected(self):
+        for source in (
+                'fn main() { print(\'a\' + \'b\'); }',
+                'fn main() { print(\'a\' == 97); }',
+                'fn main() { let mut s: String = "a"; '
+                's.push_str(\'b\'); print(s); }'):
+            with self.subTest(source=source):
+                with self.assertRaises(CodegenError):
+                    compile_source(source)
+
     def test_tensor_multi_and_flat_index(self):
         self.assert_run(
             'fn main() { let t: Tensor[i64, (2, 2)] = [[1, 2], [3, 4]]; '

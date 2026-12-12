@@ -12,14 +12,16 @@ the strict ELF profile (verified at creation; see §8).
 Stage 1 (`buffer.nova`/`asm.nova`/`elf.nova`), a Stage 2 skeleton
 (`lexer.nova` + `parser.nova` + `tests/lexparse_main.nova`, 2026-12-12),
 and a Stage 3 checker skeleton (`checker.nova` +
-`tests/check_main.nova`, 2026-12-12) now exist as concatenated
-fragments in the s0seed subset: the Stage 2 driver lexes and parses
+`tests/check_main.nova`, 2026-12-12) now exist as multi-file
+modules in the s0seed subset (migrated from the earlier
+concatenation recipes on 2026-12-12; module map, `pub` rule and
+build recipes in §3's build section): the Stage 2 driver lexes and parses
 an embedded snippet (91 tokens incl. EOF, 46 AST nodes, both errors
 0), and the Stage 3 driver lexes/parses/checks three embedded
 snippets (valid → checker err 0, duplicate fn → 103, undefined name
 → 101; see `checker.nova` header for codes 101–108 and limits);
 both emitted binaries pass `elf_check.py --strict` (Stage 3 driver
-re-verified 2026-12-12, 234434 B). A Stage 5a codegen skeleton
+re-verified multi-file 2026-12-12, 250972 B). A Stage 5a codegen skeleton
 (`codegen.nova` + `tests/codegen_main.nova`, 2026-12-12) now walks
 the checker/parser arena and emits seed-shaped x86-64 (entry/trap
 stubs, `[rbp-slot]` locals, checked i64 arithmetic trapping 101,
@@ -51,8 +53,13 @@ return types) in its arena records so the checker can resolve
 names — node counts are unchanged. This is **not** a Stage 2,
 Stage 3, or Stage 5 exit and not an S1 binary: there is no
 file/argv driver (B3), codegen covers only the 5a subset above,
-multi-file `pub`/`use` compilation is blocked
-SV205 until the Stage 1 fragments gain `pub`, arenas are fixed
+the seven library modules compile multi-file under s0seed
+(`pub`/`use` migration, 2026-12-12 — §3 build section: every
+driver reproduces its pre-migration stdout exactly, lexparse
+`0/91/0/46`, check `0/103/101`, asm-test and codegen-driver
+stdout byte-identical, the materialised 925 B fib ELF
+sha-identical, all strict-ELF clean, no s0seed multi-file limit
+hit), arenas are fixed
 literals sized per purpose for the seed's 256 KiB bump-arena budget
 (src 1024 slots, tokens 3072 = 128 tokens, pool/params/checker
 282-slot buffers, nodes 4096 = 85 nodes; errors 20/30/108 on
@@ -166,7 +173,7 @@ conflating them is the main planning trap:
 | F0 area (BOOT §3.1) | Compiler-F0 needs (S1 must emit) | Source-F0 needs (to write S1 itself) | S0 narrowed seed today |
 |---|---|---|---|
 | Lexical: comments, XID/NFC idents ≤255 B, Unicode 17 pin + BOM strip, int literals `0x/0o/0b`, `_` between digits, no suffixes; char/string/byte-string literals + escapes; interpolation holes *may be lexed, must be rejected if evaluated* | Lex all; execute char/str/byte literals; reject evaluated holes | Byte/string handling + escapes for file input | Comments/BOM/int/str only; no char/byte/float tokens, no holes (`src/s0seed/README.md:48-51`); `{` in a string is a *literal* — diverges from GRAMMAR (§5 B14) |
-| Declarations: `pub` (module-boundary only), `use …;`, non-generic `fn` (+`comptime` only as const-folded pure calls), `struct` named fields, `enum` leading-dot variants, `type` alias, `const T = …;`; one module per CU + explicit `use` file list, no directory discovery | All of it, incl. pub-reach checking | Multiple files + `pub`/`use` disciplined like a real program | `fn` (+ `struct` decls parse in the widening tree); `use/pub/enum/type/const/…` still rejected/outside-subset (`src/s0seed/src/parser.rs:211-215`, `src/s0seed/README.md:57-64`) |
+| Declarations: `pub` (module-boundary only), `use …;`, non-generic `fn` (+`comptime` only as const-folded pure calls), `struct` named fields, `enum` leading-dot variants, `type` alias, `const T = …;`; one module per CU + explicit `use` file list, no directory discovery | All of it, incl. pub-reach checking | Multiple files + `pub`/`use` disciplined like a real program | `fn`/`struct`/`enum` (+ struct decls parse in the widening tree); multi-file `pub`/`use` implemented narrowed (one sorted TU, file→dotted module by common-root-relative path, private cross-refs SV205 — `src/s0seed/README.md` multi-file section; all s1 library modules migrated to it 2026-12-12, §3 build section); `type`/`const`/… still rejected/outside-subset |
 | Types: `i8..i128/u8..u128`, `Bool`, `Unit`, `char`, `str`, owned `String`/`Bytes` (minimal compiler-I/O slice), tuples, `&T`/`&mut T` (no lifetime syntax), `Result<T,E>`+`Ok/Err`+`?`+`fail`; **no fn types** | All widths checked; layout for every type | `i64`, `u8`, `Bool`, `str`/`Bytes` slices, `Result` for fallible helpers, structs for records | Emitted subset: `i64`/`Bool`/`()` only (`ty_kind` rejects the rest, `src/s0seed/src/codegen.rs:53-72`); `str`/`Array[…]` spellings parse in the widening parser (`src/s0seed/src/parser.rs:32-63`) with no emission yet |
 | Statements: blocks/mandatory braces; `let`/`let mut` (+patterns); assign + compound; `if/else`, `while`, `for…in`, `return`, `break`, `continue`, `defer expr`/`defer {}` (unified LIFO drop+defer per scope); `;` = SV201/202/203 | All, incl. `for` and `defer` execution | `while`/`if`/`let mut` suffice early; `for` over ranges only if desugaring is pinned (B10) | `let`/assign/`if`/`while`/`return`/break/continue only; no `for`, no `defer` (`src/s0seed/README.md:60-62`) |
 | Expressions: full §5 precedence for included ops; named-fn calls; field access; index/slice on compiler-owned byte/text buffers (checked, trap 101); `u8` list literals; struct literals; `match` (`.Ctor`, `\|`, `when`, `@`, `fail e` arms, exhaustiveness witness); no float patterns | All of it | Index/field/match once buffers exist; avoid `when`/`@` in own source unless needed | Emitted subset: int/Bool/str-literal/var/call/unary/binary/`if`/block. The widening seed parser now *parses* `Field`/`Index`/`Slice`/`ArrayLit`/`StructLit` (`src/s0seed/src/parser.rs:149-200`) but codegen emits none of them; no `match`/`?`/borrow/bitwise/shift/range anywhere in seed emission |
@@ -198,16 +205,22 @@ execution, timers, actors/`par_*`, interpolation execution.
 ```
 src/s1/
   README.md        this plan (signed-record member once S1 exists)
-  main.nova        driver: argv, file list, stage pipeline, exit codes   [hello today]
-  buffer.nova      concrete byte buffer + arena record helpers           [Stage 1]
-  asm.nova         x86-64 emitter over Buffer (labels/fixups)            [Stage 1]
-  elf.nova         strict-profile wrap + self-check (BS-E10)             [Stage 1]
-  lexer.nova       bytes -> tokens + LEX diagnostics                     [Stage 2 skeleton]
-  parser.nova      tokens -> arena AST + SV/PARSE diagnostics            [Stage 2/3 skeleton]
-  checker.nova     name resolution + simple types (skeleton)        [Stage 3 skeleton; full types/effects/borrows Stage 4]
-  codegen.nova     AST -> asm bytes; target-runtime emission             [Stage 5a skeleton]
+  main.nova        driver: argv, file list, stage pipeline, exit codes   [hello today;
+                   standalone single file, no library deps -- see build section]
+  buffer.nova      concrete byte buffer + arena record helpers           [Stage 1; module buffer, no deps]
+  asm.nova         x86-64 emitter over Buffer (labels/fixups)            [Stage 1; module asm, use buffer]
+  elf.nova         strict-profile wrap + self-check (BS-E10)             [Stage 1; module elf, use buffer]
+  lexer.nova       bytes -> tokens + LEX diagnostics                     [Stage 2 skeleton; module lexer, use buffer]
+  parser.nova      tokens -> arena AST + SV/PARSE diagnostics            [Stage 2/3 skeleton; module parser, use buffer+lexer]
+  checker.nova     name resolution + simple types (skeleton)        [Stage 3 skeleton; module checker, use buffer+parser;
+                   full types/effects/borrows Stage 4]
+  codegen.nova     AST -> asm bytes; target-runtime emission             [Stage 5a skeleton; module codegen,
+                   use buffer+lexer+parser+checker+asm]
   diag.nova        diagnostic record + rendering (stderr, BS-*/NOVA-*)   [Stage 2+]
-  tests/           .nova fixtures + expected stdout/exit, harness spec §7 [per stage]
+  tests/           driver mains (modules tests.asm_test_main /
+                   tests.lexparse_main / tests.check_main /
+                   tests.codegen_main), each compiled multi-file
+                   with its library subset; harness spec §7       [per stage]
 ```
 
 Design decisions baked into this layout, each forced by §2's right column:
@@ -245,6 +258,84 @@ Design decisions baked into this layout, each forced by §2's right column:
 - **Text output is byte writes, not interpolation**: S1's own
   diagnostics/reporting avoid interpolation holes (F1 execution) and
   use explicit `Bytes` assembly + a write-loop helper (B3).
+
+### Build recipes (multi-file, migrated 2026-12-12)
+
+The seven library modules compile as a multi-file set under
+`s0seed` — the earlier `cat`-concatenation recipes are retired
+(no driver remains concat-only). `s0seed` is the pre-freeze seed
+binary (`cargo build` in `src/s0seed/` →
+`src/s0seed/target/debug/s0seed`; listing order on the command
+line never affects the artifact — inputs are sorted by module
+before use, verified shuffled). Modules are file paths relative
+to the common root of the inputs, so compiling from `src/s1/`
+with `tests/` drivers gives modules `buffer`, `asm`, `elf`,
+`lexer`, `parser`, `checker`, `codegen` and
+`tests.<asm_test_main|lexparse_main|check_main|codegen_main>`.
+`s0seed` requires exactly one `fn main`, so a driver file is
+always part of the set (the library alone does not link);
+`main.nova` (hello) is a standalone single-file driver with no
+library dependencies and is not part of any library set, and
+the `tests/` drivers are never compiled together (duplicate
+`main`/`print_bytes`).
+
+`pub` rule (mechanical, per module): an item is `pub` iff it is
+referenced from another module in a current build set above
+(library modules or drivers); everything else stays
+module-private (s0seed rejects private cross-module references
+SV205-style). Concretely: `buffer` exports `Buffer`, all `buf_*`
+helpers and `byte_mod` (used by `asm` for byte normalisation;
+only `shr8_floor` is private); `asm` exports `Asm`, `name_hash`
+and the emitter fns used by `codegen`/drivers (encoding helpers
+such as `asm_alu2_r64_r64`, `asm_mem`, `rex_*`, `modrm_*` stay
+private); `elf` exports `elf_wrap_checked`/`elf_validate`
+(`elf_wrap`/`elf_base` private behind them); `lexer` exports
+`Lexed`, `arena_new`/`arena_in`, `tok_*` and `lex_text`
+(`TokTag`/`EscOut`/`lex_bytes` and `lx_*` private — token tags
+travel as numeric ordinals, the enums document them);
+`parser` exports `Parser`, `node_*`/`param_*` accessors
+(except the parser-internal `node_u32`/`node_span_e`/
+`param_total`), `ty_code_of`, `ast_count`, `parse_lexed`
+(`AstTag`, `ps_new`/`parse_program` behind `parse_lexed`, and
+`ps_*`/`parse_*` private); `checker` exports `Checked`,
+`check_program` and the helpers codegen reuses over `Checked`
+(`ck_idx`, `ck_buf_trunc`, `ck_name_eq`, `ck_word_eq`,
+`ck_suffix_start` — exported rather than duplicated in
+codegen); `codegen` exports `Codegen` and `cg_compile`.
+Each file's `use` lines name exactly its cross-module
+dependencies (see the §3 tree); a `use` of a module not in the
+input set is an error, so recipes must list the full subset.
+
+Recipes (run from `src/s1/`; `s0seed` = the binary above):
+
+```sh
+s0seed buffer.nova asm.nova elf.nova tests/asm_test_main.nova -o /tmp/s1_test && /tmp/s1_test
+s0seed buffer.nova lexer.nova parser.nova tests/lexparse_main.nova -o /tmp/s1stage2 && /tmp/s1stage2   # 0 91 0 46
+s0seed buffer.nova lexer.nova parser.nova checker.nova tests/check_main.nova -o /tmp/s1stage3 && /tmp/s1stage3  # 0 103 101
+s0seed buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova tests/codegen_main.nova -o /tmp/s1stage5 && /tmp/s1stage5
+s0seed main.nova -o /tmp/s1hello && /tmp/s1hello  # hello
+```
+
+The codegen recipe's driver set is the full seven-module library set.
+Verified 2026-12-12 against the pre-migration concatenation
+baselines run the same day: lexparse stdout `0/91/0/46`, check
+stdout `0/103/101`, asm-test stdout byte-identical, codegen
+driver stdout byte-identical, and its materialised 925 B fib
+ELF byte-identical (sha256 `6ab5daa8…69d`; runs
+`fib:`/`55`/`true`/`1`/`5`, exit 0); driver binaries are
+221530 B (lexparse), 250972 B (check), 307385 B (codegen) and
+pass `elf_check.py --strict`. Driver artifact bytes differ
+from the old concatenation builds (module-sorted fn order) —
+behaviour does not. **No s0seed multi-file limit was hit.**
+Known narrowed-seed properties the migration relies on (and
+that Stage 0 must not silently assume away): one merged
+namespace (a duplicate declaration anywhere is an error),
+forward/cross-file mutual references are legal, struct fields
+of a `pub` struct are reachable cross-module (visibility is
+checked on the type/ctor/call names, not per-field), and
+`use a.b;` without alias also imports that module's `pub`
+items bare — the `pub` sets above are pairwise disjoint, so
+no import collisions arise.
 
 ## 4. Which s0seed modules port first, and why
 
@@ -285,7 +376,7 @@ Python codegen / Rust O0 crates, per their READMEs.
 | ID | Blocker (anchor) | Current gap | Blocks | Resolution path |
 |---|---|---|---|---|
 | B1 | Gate0 signing + freeze DLOGs (BS-G0/G2; `spec/BOOTSTRAP.md:340-342,550-574`): manifest is **unsigned** (`signed FAIL` — `README.md:407-412`); S0 language/toolchain pin, PERF ceilings, F0 boundary ratification all still open DLOG proposals | Gate0 cannot PASS; no artifact may be called frozen | P0 for any PASS claim; Stage 0 exit | Provision `NOVA_CONFORMANCE_KEY`, sign head; DLOG: Rust-as-S0-language + pin, F0 boundary incl. B3/B14 shapes. Rehearsals may proceed labelled as such |
-| B2 | Multi-file modules: `pub`/`use`, per-file module mapping, pub-reach, explicit sorted file list (BOOT §3.1 decls; §4.3) | Seed: single file, `fn` only. Checker/oracle: no modules. Rust parser parses `mod`/`use` syntax only | P1 Stage 3+ (driver can be single-file through Stage 2) | Stage-0 design: file→module mapping + resolution order + cycle/pub errors (Q2); S1 driver takes the explicit list on argv (sorted before use) |
+| B2 | Multi-file modules: `pub`/`use`, per-file module mapping, pub-reach, explicit sorted file list (BOOT §3.1 decls; §4.3) | Seed (widened): multi-file `pub`/`use` implemented narrowed — explicit sorted file list = one TU, module = common-root-relative dotted path, merged namespace, cross-file forward/mutual refs legal, non-`pub` cross-module refs rejected SV205 (s1's seven library modules + all test drivers migrated and verified 2026-12-12, §3 build section). Checker/oracle (Python): still no modules. Rust parser: parses `mod`/`use` syntax only. Still open: pub-reach *re-export* semantics, cycle errors beyond duplicate-decl, and the S1 driver's own argv file-list handling | P1 Stage 3+ dossier closed for the seed subset; remains open Stage 6+ (S1-as-compiler multi-file input, B3) | Stage-0 design: file→module mapping + resolution order + cycle/pub errors (Q2), now with the seed's narrowed rules as the rehearsal reference; S1 driver takes the explicit list on argv (sorted before use) |
 | B3 | **Builtin I/O surface does not exist as a spec**: argv access, stdin/file read into `Bytes`, stderr write, stdout write-loop, temp+rename atomic publish, executable-bit creation (BOOT §3.2 names the syscall tier; no Nova-visible signatures anywhere in tree — grep: only host Rust/Python IO) | Seed/oracle/checker/codegen CLIs are host-language; emitted programs have `print` (stdout, single `write`, unchecked return — `src/s0seed/src/codegen.rs:715-723,773-776`) and `exit` only. BOOT tier has **no `chmod`** (§8.1) — mode must come from `openat` creation | **P0 Stage 2** (a compiler that cannot read its input cannot start) — but Stage 1 (asm/elf over in-memory buffers) does not need it | Stage-0 freeze of names/signatures/effects/exits (Q1): e.g. argv slice access, `read_all`/`write_all` builtins over `Bytes`, `eprint`→stderr, `print` kept for target compatibility. Until frozen S0 emits that runtime, Stage-2 code cannot be compiled by anything — sequence Stage 0 accordingly |
 | B4 | `Bytes`/`String`/`str`/`char`/`[u8]` operations: `push`, `b[i]=v`, `len` (bytes), slicing on scalar boundaries (trap), `chars()` iteration, UTF-8 validate/encode, `to_owned`/`from_utf8`/`bytes_of` (TX-OWN/LEN/SLICE/CONV, `spec/text.md:24-88`) | Seed emission: string *literals* as `print` args only (`str`/`Array` spellings parse in the widening parser, nothing emits). Oracle: `str+str` concat only; `src/oracle/stdlib.py` text helpers are Python-side, not language ops. Checker: `str` type tag, no ops/places | P1 Stages 1 (buffer growth), 5c | Frozen-S0 runtime implements builtin type ops; S1 codegen emits checked helpers. Grow-by-`brk`/`mmap` (BOOT tier 9/12) with domain-classified alloc sites |
 | B5 | Composite layouts: struct field offsets/alignment, enum tag+payload, tuple slots, multi-slot ABI for params/returns/fields/`Result` | Nothing anywhere lays out a struct/enum/tuple; seed/codegen/oracle values are single-word `i64`/`Bool`/str | P1 Stage 4 (checker types) / 5b (emission) | Freeze one layout scheme in Stage 0 (Q4): sizes/alignments, tag placement, return convention (RAX+… vs sret slot — consumer-sealed per SC-R4), field-place addressing. Checker and codegen consume the same table |
@@ -436,11 +527,15 @@ break/continue, calls/recursion, return, tail blocks, and
 into `Asm.code` (a `buf_big()` arena), with entry/trap-101 stubs,
 `[rbp-slot]` locals, one shared print-int subroutine, and literal
 data appended after the code — driven by `tests/codegen_main.nova`
-(concatenation order buffer+lexer+parser+checker+codegen+asm+elf;
+(multi-file set buffer+lexer+parser+checker+codegen+asm+elf +
+driver, §3 build section — driver stdout and the materialised
+fib ELF byte-identical to the retired concatenation build,
+re-verified 2026-12-12;
 fib snippet → 925 B ELF, all pipeline errs 0, `elf_check --strict`
 PASS, emitted program prints `fib:`/55/`true`/1/5 exit 0).
 `asm.nova` gained the needed encodings and `elf_wrap` grew via
-`buf_big()` (1024 slots; Stage 1/3 drivers re-verified green).
+`buf_big()` (1024 slots; Stage 1/3 drivers re-verified green
+multi-file).
 Still open for the Stage 5 exits: everything in 5b–5e above,
 plus the 5a limits in the `codegen.nova` header (no str values
 beyond a direct print literal, no other widths, no >6-arg stack

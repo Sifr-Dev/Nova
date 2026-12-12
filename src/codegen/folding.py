@@ -67,6 +67,14 @@ def literal_value(expr):
         return 1 if expr.value else 0
     if isinstance(expr, _A.UnitLit):
         return 0
+    # CharLit exists in both checker.ast_nodes and codegen.frontend
+    # (compiler canonicalises checker -> frontend, but folding may see
+    # either). Duck-type on the class name to avoid an import cycle.
+    if type(expr).__name__ == "CharLit":
+        value = getattr(expr, "value", None)
+        if isinstance(value, str) and len(value) == 1:
+            return ord(value)
+        return None
     if isinstance(expr, _A.Unary):
         v = literal_value(expr.operand)
         if v is None:
@@ -85,6 +93,9 @@ def is_pure_simple(expr) -> bool:
     """True if evaluating `expr` cannot trap or have side effects."""
     if isinstance(expr, (_A.IntLit, _A.BoolLit, _A.UnitLit, _A.Var)):
         return True
+    if type(expr).__name__ == "CharLit":
+        value = getattr(expr, "value", None)
+        return isinstance(value, str) and len(value) == 1
     if isinstance(expr, _A.Unary) and expr.op in ("-", "!"):
         return is_pure_simple(expr.operand)
     return False

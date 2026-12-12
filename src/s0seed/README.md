@@ -14,7 +14,8 @@ enums/`match`, builtin `Result`/`Option` with `?`/`fail`, arrays,
 string values with interpolation, `char`, distinct `Bytes`,
 multi-file modules with `pub`/`use`,
 integer widths `i8`–`u64`, `for` over arrays/ranges,
-`defer`, file write/read intrinsics, and a bump
+`defer`, file write/read intrinsics, `argv_len`/`argv_get`
+argv intrinsics (BUILTIN-IO §3), and a bump
 allocator** — chosen stepwise so each added feature is exercised
 end-to-end against oracle-pinned or spec-pinned expected output
 (see `tests/e2e.rs` header for which expectations the O0 oracle
@@ -67,17 +68,27 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   `i128`/`u128`/`isize`/`usize`), `Bool` (`bool` also accepted),
   `()`/unit (`Unit`
   also accepted as a type name; `()` literal expression),
-  `str` (spelled `str` or `String` — one type in this subset),
+  `str` (spelled `str`, `String`, or `Str` (BUILTIN-IO BIO-T3) —
+  one type in this subset),
   `char` (one Unicode scalar), `Bytes` (distinct owned byte buffer),
   `Array[T]` / `Array[T, N]` (indexed square spelling per GRAMMAR
   §3.3 exception; `N` length is enforced for `let`-bound array
   literals), declared struct/enum names, and the builtin angle
   generics `Result<T, E>` / `Option<T>`. At most 6 parameters (SysV
   registers); recursion and forward references work. Effect atoms
-  are parsed and checked against the BOOTSTRAP §3.1 list (`alloc
-  panic sync log Suspend IoRead IoWrite FsRead FsWrite FsMetadata`)
-  but **not enforced** (no checker yet): declaring `FsWrite` is
-  permitted, omitting it does not stop `write_file`.
+  are validated against the closed GRAMMAR §3.2 atom set (23 atoms)
+  and **enforced only when a `!{...}` clause is written**: a fn
+  whose clause is present must declare every inferred effect
+  (inferred ⊆ declared; over-declaration permitted), while an
+  omitted clause is unchecked (checker `has_effect_set=False`
+  parity). Charges in this subset: `print`→`IoWrite`,
+  `read_file`→`FsRead`+`alloc`, `write_file`→`FsWrite`+`alloc`,
+  `bump_alloc`→`alloc`, `spawn`→`ThreadSpawn` if present
+  (currently rejected as outside-subset), explicit `panic(...)`→
+  `panic`; user-fn calls propagate callees' inferred effects
+  transitively (plus their declared set when annotated). Implicit
+  trap paths (arithmetic overflow/div-by-zero, index/slice bounds,
+  conversion range) do **not** charge `panic` (DLOG-FREEZE Q8).
 - Statements: `let [mut] x [: T] = e;`, `fail e;` (only inside a
   `Result`-returning fn, see below), assignment and compound
   assignment to variables, struct fields (`p.x = e;`, `p.x += e;`)
@@ -168,6 +179,8 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   | `bump_alloc(n)` | `i64` → `i64` (pointer) | 8-aligned bump allocation of `n` bytes from the arena below; never freed; traps 101 if `n < 0` or the arena is exhausted. |
   | `read_file(path)` | `str` → `str` | `openat(O_RDONLY)` + read loop into a fresh bump buffer; content capped at 65536 bytes; traps 101 on open/read/close error or oversize. |
   | `write_file(path, data)` | `str, str` → `i64` | `openat(O_WRONLY|O_CREAT|O_TRUNC, 0644)` + write-all + close; returns bytes written; traps 101 on any IO error. |
+  | `argv_len()` | `() !{}` → `i64` | OS argument count parked at entry (BUILTIN-IO BIO-ARGV1; index 0 is the program name as invoked). Pure (`!{}` per BIO-E2): no effects charged. |
+  | `argv_get(i)` | `i64 !{}` → `Result<Str, ArgvError>` | Checked accessor (BIO-ARGV2): out-of-range (incl. negative) is `Err(.OutOfBounds(i, argv_len()))`, invalid-UTF-8 OS bytes at index `i` are `Err(.InvalidUtf8(i))` — both plain `Err` values, never traps, validated lazily per accessed index. `ArgvError` is a builtin enum (tags `OutOfBounds=0`, `InvalidUtf8=1`); a program may instead declare `enum ArgvError { .OutOfBounds(i64, i64), .InvalidUtf8(i64) }` at exactly that shape (any other shape is rejected). Narrowed divergence from BIO-ARGV3: the seed's header-prefixed `str` cannot view OS bytes in place, so a successful call copies into the arena — arena exhaustion there (or on the `Result` record) traps 101, like `read_file`. |
 
 - Checked arithmetic and bounds (SPEC-0001 Numerics / BOOTSTRAP
   BS-O3): overflow at the operand width, `x / 0`, `x % 0`,
@@ -200,7 +213,12 @@ width-independent; every producer (literal, operation, call,
 store, conversion) normalises. Extended values are pointers
 into a 256 KiB bump arena `mmap`ed at process entry
 (`PROT_READ|PROT_WRITE`, `MAP_PRIVATE|MAP_ANONYMOUS`), except
-string literals, which point into read-only data:
+string literals, which point into read-only data. The arena's
+first 16 bytes are reserved at entry for the parked OS argv pair
+(`[base+0]` = `argc`, `[base+8]` = `&argv[0]`, captured from the
+initial stack before they were discarded; the bump cursor starts
+at `base+16`, and the base is recoverable as arena-end − 256 KiB
+because the end register is invariant):
 
 - `str`: `[+0]=byte_len, [+8..]=bytes, NUL after` (NUL not counted).
   Interpolated strings build the same layout in the arena (the
@@ -250,7 +268,12 @@ bitwise/shift
 operators, string ordering comparisons, string interpolation
 format specifiers (`{expr:...}`), `Bytes[N]`/`[u8]` view types and
 `Bytes` mutation/conversions (`from_utf8`, `push`, index
-assignment), method calls (`x.len()` — use `len(x)`), labelled
+assignment), the rest of the BUILTIN-IO surface (`fs_*` file
+handles/`FsError`, `print_str`/`eprint_str`, the `Arena` builtins
+— the seed's trapping `read_file`/`write_file`/`bump_alloc`
+intrinsics remain its narrowed file/allocation spellings;
+`argv_get` copies instead of viewing OS bytes in place),
+method calls (`x.len()` — use `len(x)`), labelled
 arguments, `mut` parameters, destructuring `let` patterns,
 enum/`Result`/`Option` equality or ordering, nested `|`
 alternatives inside patterns, pattern modes (`&`/`move`/`inout`),
@@ -263,9 +286,9 @@ tuple patterns/expressions beyond `()`, redundant-arm analysis,
 and `From` conversions for `?` beyond identity.
 Type checking is minimal (subset validation plus the light
 inference documented in `src/codegen.rs`): conditions are tested
-for non-zero rather than proven `Bool`, effects are
-declared-but-unenforced, and `print` of a unit value is rejected
-instead of typed.
+for non-zero rather than proven `Bool`, `!{...}` effects are
+enforced only on fns that write the clause (omitted = unchecked),
+and `print` of a unit value is rejected instead of typed.
 
 ## F0 coverage checklist (BOOTSTRAP §3.1 vs this seed)
 
@@ -292,10 +315,11 @@ instead of typed.
 | Index/slice with checked bounds (trap 101) | Implemented (incl. str scalar-boundary check; `..=` rejected; `Bytes` index→`u8` and slices split at any byte) |
 | List literals (u8 byte buffers) | Implemented for homogeneous slots; distinct `Bytes` via `b"..."` (not a list literal) |
 | `match` (alternatives/guards/@/fail arms) | Implemented narrowed (`.Ctor`/literal incl. `char`/bind/`_`/`@`/struct patterns, arm-level `\|` only, `when` guards, `fail` arms; **static exhaustiveness required**, guarded arms do not count; interpolated-string and byte-string patterns rejected) |
-| Effects `!{...}` ⊆ declared | Parsed/validated, **not enforced** |
+| Effects `!{...}` ⊆ declared | Implemented narrowed (closed GRAMMAR §3.2 atoms validated; inferred ⊆ declared enforced only when `!{...}` is written, omitted clause unchecked; `print`→`IoWrite`, `read_file`→`FsRead`+`alloc`, `write_file`→`FsWrite`+`alloc`, `bump_alloc`→`alloc`, `spawn`→`ThreadSpawn` if present, explicit `panic`→`panic`; implicit traps charge no `panic` per DLOG-FREEZE Q8; transitive through user-fn calls) |
 | Checked numerics, literal range errors, default `i64` | Implemented per width (`i8`–`u64`; literal/mixed-width errors are compile errors, runtime overflow/div0 traps 101) |
 | Concurrency spellings rejected | Implemented (rejected as outside subset) |
 | Runtime: bump allocation, UTF-8 len/slice, file+stdout, exit 0/1/101 | Implemented narrowed (256 KiB arena, 64 KiB read cap; exit 1 is `main -> Result` `Err`, 101 is trap; see above) |
+| BUILTIN-IO argv (`argv_len`/`argv_get`, `ArgvError`) | Implemented narrowed (BIO-ARGV1/2 as written: bounds/UTF-8 are `Err` values, never traps, lazy per index; BIO-ARGV3 no-copy view narrowed to an arena copy for the header-prefixed `str`, trapping 101 only on arena exhaustion; `ArgvError` builtin enum, or user-declared at the exact §1 shape) |
 
 ## Layout
 
@@ -328,6 +352,12 @@ cargo run -- examples/multi/main.nova examples/multi/helper.nova -o /tmp/multi #
 python3 ../../tools/elf_check.py --strict /tmp/fib
 ```
 
+Provisional bootstrap binary (gitignored, never committed):
+`cargo build --release` then copy `target/release/s0seed` to
+`../../build/bootstrap/s0` (Nova-root `build/`, covered by the
+repo `.gitignore` `build/` rule) for the downstream S1 bootstrap
+chain; rebuild-and-recopy after any seed change.
+
 Milestone status: `hello` and `fib` (oracle-pinned), the
 struct/array/string examples, the first10 enum/`Option`/`Result`
 programs (oracle-pinned via `examples/first10` 02/09/01 and their
@@ -345,7 +375,14 @@ String interpolation, `char`, and distinct `Bytes` are pinned in
 oracle (first10/05 adapted only by replacing the outside-subset
 `push_str` method with `+`; oracle `char` is a 1-codepoint `str`,
 so `char`/`str` mixing is a deliberate spec-text divergence), and
-`Bytes` against GRAMMAR §2.3/text.md (the oracle has no `b"..."`). Differential testing over
-the F0 corpus (BS-G1), effect enforcement, and any fixpoint
+`Bytes` against GRAMMAR §2.3/text.md (the oracle has no `b"..."`).
+The BUILTIN-IO argv surface is pinned in `tests/e2e.rs` against
+§3.0/BIO-ARGV* (argc/argv[1] printing, `OutOfBounds` payloads for
+too-large and negative indices, lazy `InvalidUtf8` for raw
+non-UTF-8/truncated/surrogate argument bytes, `?` propagation
+under `Result<Str, ArgvError>`, and a user-declared exact-shape
+`enum ArgvError`); the oracle has no argv surface. Differential testing over
+the F0 corpus (BS-G1), full checker-parity effect enforcement
+beyond the narrowed charge table above, and any fixpoint
 statement (BS-G3/G4) remain future work; this crate is still
 **not** frozen F0 (see the checklist above).
