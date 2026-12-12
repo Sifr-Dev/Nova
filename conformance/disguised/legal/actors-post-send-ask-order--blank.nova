@@ -17,7 +17,7 @@ fn log_handler(state: str, msg: LogMsg) -> Result<(str, Option<str>), str> !{all
     }
 }
 
-fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc, Suspend} {
     scope {
         let log = spawn_actor(capacity: 8, init: "", log_handler) ?;
         post(&log, .Push("a")) ?;

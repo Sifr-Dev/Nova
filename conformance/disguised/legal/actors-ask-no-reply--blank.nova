@@ -18,7 +18,7 @@ fn silent_handler(state: i64, msg: SilentMsg) -> Result<(i64, Option<i64>), str>
     }
 }
 
-fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc, Suspend} {
     scope {
         let silent = spawn_actor(capacity: 4, init: 0, silent_handler) ?;
         let first = ask(&silent, .Get);

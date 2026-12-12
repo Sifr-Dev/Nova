@@ -175,6 +175,12 @@ except ImportError:  # direct-module load fallback
         TensorIndex, parse_extended,
     )
 
+# Checker-AST ranges (checker.ast_nodes.RangeExpr) and frontend ranges
+# (frontend.RangeExpr) are distinct classes with identical fields; the
+# checker parser now accepts ranges, so _analyze_for/_gen_for must
+# recognise both (the frontend fallback only fires for unparsed forms).
+_RANGE_TYPES = (RangeExpr, _A.RangeExpr)
+
 __all__ = [
     "CodegenError",
     "CompiledProgram",
@@ -2549,7 +2555,7 @@ class _GeneralCompiler:
             "break/continue/expression statements)")
 
     def _analyze_for(self, stmt, env, fn_name, ret_t, counter):
-        if isinstance(stmt.iterable, RangeExpr):
+        if isinstance(stmt.iterable, _RANGE_TYPES):
             for bound in (stmt.iterable.start, stmt.iterable.end):
                 bt = self._analyze_expr(bound, env, fn_name, ret_t,
                                         counter=counter)
@@ -2735,7 +2741,7 @@ class _GeneralCompiler:
         l_cond = self._new_label()
         l_inc = self._new_label()
         l_end = self._new_label()
-        if isinstance(stmt.iterable, RangeExpr):
+        if isinstance(stmt.iterable, _RANGE_TYPES):
             rng = stmt.iterable
             loop_mag = self._alloc_region(8)
             end_mag = self._alloc_region(8)

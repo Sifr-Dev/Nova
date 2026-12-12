@@ -20,7 +20,7 @@ fn stop_handler_disguised(state: i64, msg: StopMsg) -> Result<(i64, Option<i64>)
     }
 }
 
-fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc, Suspend} {
     scope {
         let counter_disguised = spawn_actor(capacity: 4, init: 0, stop_handler_disguised) ?;
         post(&counter_disguised, .Inc(1)) ?;

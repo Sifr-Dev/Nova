@@ -1,6 +1,10 @@
 // Stage 1a: tiny x86-64 encoder over Buffer, restricted to the
 // requested subset: mov (imm/reg), add/sub (reg/reg and imm),
 // call (by name hash, rel32 fixup), ret, syscall, push/pop.
+// Stage 5a (codegen.nova) appends the seed-shaped extensions below
+// asm_finish's original position: cmp/test/xor, imul/div/idiv/neg,
+// cqo, setcc, [base+disp] load/store/lea, jmp/jcc/lea-label rel32,
+// leave, and byte stores (for the print-int scratch buffer).
 // Byte-identical encodings to src/s0seed/src/asm.rs for the forms it
 // shares (same REX/ModRM choices), but implemented with + - * / %
 // only, because s0seed has no &, |, <<, >> operators.
@@ -271,7 +275,250 @@ fn asm_syscall(a: Asm) -> Asm {
     return out;
 }
 
-// Patch all call fixups. Sets err=4 if any label is undefined.
+// -------------------------------------------------------------------
+// Stage 5a extensions (codegen.nova): the additional encodings the
+// seed-shape codegen needs, byte-identical to src/s0seed/src/asm.rs
+// for the shared forms. Same sticky err codes as above (1 = bad
+// register/cc). The jmp/jcc/lea label forms record fixups in the
+// same [pos, hash] table asm_call uses, so asm_finish patches them
+// all (rel32 = target - (pos + 4), where pos is the disp32 offset).
+// Condition codes: 0=JO 1=JNO 2=JB 3=JAE 4=JE 5=JNE 6=JBE 7=JA
+// 8=JS 9=JNS 12=JL 13=JGE 14=JLE 15=JG.
+
+fn modrm_mem(mode: i64, reg: i64, rm: i64) -> i64 {
+    return mode * 64 + (reg % 8) * 8 + (rm % 8);
+}
+
+fn asm_alu2_r64_r64(a: Asm, opcode: i64, dst: i64, src: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(dst) || !reg_ok(src) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_byte(src >= 8, dst >= 8));
+    out = asm_emit(out, opcode);
+    out = asm_emit(out, modrm_rr(src, dst));
+    return out;
+}
+
+fn asm_cmp_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+    return asm_alu2_r64_r64(a, 57, dst, src);
+}
+
+fn asm_test_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+    return asm_alu2_r64_r64(a, 133, dst, src);
+}
+
+fn asm_xor_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+    return asm_alu2_r64_r64(a, 49, dst, src);
+}
+
+fn asm_cmp_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
+    return asm_alu_r64_imm(a, reg, imm, 7);
+}
+
+fn asm_and_r64_imm(a: Asm, reg: i64, imm: i64) -> Asm {
+    return asm_alu_r64_imm(a, reg, imm, 4);
+}
+
+fn asm_imul_r64_r64(a: Asm, dst: i64, src: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(dst) || !reg_ok(src) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_byte(dst >= 8, src >= 8));
+    out = asm_emit(out, 15);
+    out = asm_emit(out, 175);
+    out = asm_emit(out, modrm_rr(dst, src));
+    return out;
+}
+
+fn asm_unary_r64(a: Asm, ext: i64, reg: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(reg) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_byte(false, reg >= 8));
+    out = asm_emit(out, 247);
+    out = asm_emit(out, modrm_rr(ext, reg));
+    return out;
+}
+
+fn asm_neg_r64(a: Asm, reg: i64) -> Asm {
+    return asm_unary_r64(a, 3, reg);
+}
+
+fn asm_div_r64(a: Asm, reg: i64) -> Asm {
+    return asm_unary_r64(a, 6, reg);
+}
+
+fn asm_idiv_r64(a: Asm, reg: i64) -> Asm {
+    return asm_unary_r64(a, 7, reg);
+}
+
+fn asm_cqo(a: Asm) -> Asm {
+    let mut out: Asm = a;
+    out = asm_emit(out, 72);
+    out = asm_emit(out, 153);
+    return out;
+}
+
+// setcc on the low byte of reg. Does NOT zero reg and does NOT touch
+// flags itself: callers zero reg with `mov` (which preserves flags)
+// after the cmp/test, then setcc. (The seed zeroes first with xor,
+// which would clobber the flags the setcc reads.)
+fn asm_setcc_r64(a: Asm, cc: i64, reg: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(reg) || cc < 0 || cc > 15 {
+        return asm_fail(out, 1);
+    }
+    if reg >= 8 {
+        out = asm_emit(out, 65);
+    }
+    out = asm_emit(out, 15);
+    out = asm_emit(out, 144 + cc);
+    out = asm_emit(out, modrm_rr(0, reg));
+    return out;
+}
+
+// Generic [base+disp] form (mov load/store, lea): mod selection and
+// the SIB byte for rsp/r12 bases match the seed mem() helper.
+fn asm_mem(a: Asm, opcode: i64, reg: i64, base: i64, disp: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(reg) || !reg_ok(base) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_byte(reg >= 8, base >= 8));
+    out = asm_emit(out, opcode);
+    let mut mode: i64 = 2;
+    if disp == 0 && (base % 8) != 5 {
+        mode = 0;
+    } else if disp >= 0 - 128 && disp <= 127 {
+        mode = 1;
+    }
+    out = asm_emit(out, modrm_mem(mode, reg, base));
+    if (base % 8) == 4 {
+        out = asm_emit(out, 36);
+    }
+    if mode == 1 {
+        out = asm_emit(out, byte_mod(disp));
+    } else if mode == 2 {
+        out = asm_emit_u32(out, disp);
+    }
+    return out;
+}
+
+fn asm_mov_r64_load(a: Asm, dst: i64, base: i64, disp: i64) -> Asm {
+    return asm_mem(a, 139, dst, base, disp);
+}
+
+fn asm_mov_r64_store(a: Asm, base: i64, disp: i64, src: i64) -> Asm {
+    return asm_mem(a, 137, src, base, disp);
+}
+
+fn asm_lea_r64_mem(a: Asm, dst: i64, base: i64, disp: i64) -> Asm {
+    return asm_mem(a, 141, dst, base, disp);
+}
+
+fn asm_rel32(a: Asm, h: i64) -> Asm {
+    let mut out: Asm = a;
+    let mut pos: i64 = buf_len(out.code);
+    out = asm_emit_u32(out, 0);
+    out = asm_put_pair(out, 1, pos, h);
+    return out;
+}
+
+fn asm_jmp_label(a: Asm, h: i64) -> Asm {
+    let mut out: Asm = a;
+    out = asm_emit(out, 233);
+    out = asm_rel32(out, h);
+    return out;
+}
+
+fn asm_jcc_label(a: Asm, cc: i64, h: i64) -> Asm {
+    let mut out: Asm = a;
+    if cc < 0 || cc > 15 {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, 15);
+    out = asm_emit(out, 128 + cc);
+    out = asm_rel32(out, h);
+    return out;
+}
+
+// lea dst, [rip + rel32(label)]
+fn asm_lea_r64_label(a: Asm, dst: i64, h: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(dst) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_byte(false, false));
+    out = asm_emit(out, 141);
+    out = asm_emit(out, modrm_mem(0, dst, 5));
+    out = asm_rel32(out, h);
+    return out;
+}
+
+fn asm_leave(a: Asm) -> Asm {
+    return asm_emit(a, 201);
+}
+
+fn rex_no_w(want_r: Bool, want_b: Bool) -> i64 {
+    let mut r: i64 = 64;
+    if want_r {
+        r = r + 4;
+    }
+    if want_b {
+        r = r + 1;
+    }
+    return r;
+}
+
+// mov byte [base], src8 (disp 0; [rbp]/[r13] use mod=01 + disp8 0).
+fn asm_store_byte_r64(a: Asm, base: i64, src: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(base) || !reg_ok(src) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_no_w(src >= 8, base >= 8));
+    out = asm_emit(out, 136);
+    let mut mode: i64 = 0;
+    if (base % 8) == 5 {
+        mode = 1;
+    }
+    out = asm_emit(out, modrm_mem(mode, src, base));
+    if (base % 8) == 4 {
+        out = asm_emit(out, 36);
+    }
+    if mode == 1 {
+        out = asm_emit(out, 0);
+    }
+    return out;
+}
+
+// mov byte [base], imm8 (same addressing as asm_store_byte_r64).
+fn asm_store_byte_imm(a: Asm, base: i64, value: i64) -> Asm {
+    let mut out: Asm = a;
+    if !reg_ok(base) {
+        return asm_fail(out, 1);
+    }
+    out = asm_emit(out, rex_no_w(false, base >= 8));
+    out = asm_emit(out, 198);
+    let mut mode: i64 = 0;
+    if (base % 8) == 5 {
+        mode = 1;
+    }
+    out = asm_emit(out, modrm_mem(mode, 0, base));
+    if (base % 8) == 4 {
+        out = asm_emit(out, 36);
+    }
+    if mode == 1 {
+        out = asm_emit(out, 0);
+    }
+    out = asm_emit(out, byte_mod(value));
+    return out;
+}
+
+// Patch all rel32 fixups (call/jmp/jcc/lea-label).
 fn asm_finish(a: Asm) -> Asm {
     let mut out: Asm = a;
     let mut i: i64 = 0;

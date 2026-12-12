@@ -90,19 +90,36 @@ const BUILTIN_NAMES: &[&str] = &[
     "u64",
 ];
 
-/// Effects a declaration may list in this subset (BOOTSTRAP SS3.1).
-/// Parsed and membership-checked; not otherwise enforced.
+/// Effects a declaration may list: the closed atom set of
+/// GRAMMAR SS3.2 (retained `alloc`/`panic`/`sync`/`log`/`Suspend`
+/// plus the 18 granular atoms). Membership is checked for every
+/// declared atom, and (when a `!{...}` clause is present at all)
+/// inferred effects must be a subset of the declared set; see
+/// [`check_effects`].
 const ALLOWED_EFFECTS: &[&str] = &[
     "alloc",
     "panic",
     "sync",
     "log",
     "Suspend",
-    "IoRead",
-    "IoWrite",
+    "ClockRead",
+    "EnvRead",
+    "EnvWrite",
+    "FsCreate",
+    "FsDelete",
+    "FsMetadata",
     "FsRead",
     "FsWrite",
-    "FsMetadata",
+    "IoRead",
+    "IoWrite",
+    "NetConnect",
+    "NetListen",
+    "NetRecv",
+    "NetSend",
+    "ProcessControl",
+    "ProcessSpawn",
+    "RandomRead",
+    "ThreadSpawn",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1598,6 +1615,271 @@ fn normalize_program(prog: &Program) -> Result<Program> {
     Ok(out)
 }
 
+/// Inherent effect charge for a builtin (non-user-fn) call name in
+/// this subset. `len`, integer conversions and the `Ok`/`Err`/
+/// `Some`/`None` constructors charge nothing. Implicit trap paths
+/// (checked-arithmetic overflow/div-by-zero, index/slice bounds,
+/// conversion range, IO write failure) deliberately charge no
+/// `panic`: per `spec/DLOG-FREEZE.md` Q8 a trap exit is ambient
+/// language semantics, and `panic` is charged only by explicit
+/// panicking operations. `spawn`/`panic` are not parseable
+/// constructs in this subset today, but are charged here if such a
+/// call node is ever present.
+fn builtin_call_effects(name: &str) -> &'static [&'static str] {
+    match name {
+        "print" => &["IoWrite"],
+        "read_file" => &["FsRead", "alloc"],
+        "write_file" => &["FsWrite", "alloc"],
+        "bump_alloc" => &["alloc"],
+        "spawn" => &["ThreadSpawn"],
+        "panic" => &["panic"],
+        _ => &[],
+    }
+}
+
+fn collect_effects_block(
+    block: &Block,
+    user_fns: &BTreeSet<String>,
+    direct: &mut BTreeSet<String>,
+    callees: &mut BTreeSet<String>,
+) {
+    for stmt in &block.stmts {
+        collect_effects_stmt(stmt, user_fns, direct, callees);
+    }
+    if let Some(tail) = &block.tail {
+        collect_effects_expr(tail, user_fns, direct, callees);
+    }
+}
+
+fn collect_effects_stmt(
+    stmt: &Stmt,
+    user_fns: &BTreeSet<String>,
+    direct: &mut BTreeSet<String>,
+    callees: &mut BTreeSet<String>,
+) {
+    match stmt {
+        Stmt::Let { value, .. } => collect_effects_expr(value, user_fns, direct, callees),
+        Stmt::Assign { place, value, .. } => {
+            collect_effects_expr(place, user_fns, direct, callees);
+            collect_effects_expr(value, user_fns, direct, callees);
+        }
+        Stmt::Return(value) => {
+            if let Some(value) = value {
+                collect_effects_expr(value, user_fns, direct, callees);
+            }
+        }
+        Stmt::While { cond, body } => {
+            collect_effects_expr(cond, user_fns, direct, callees);
+            collect_effects_block(body, user_fns, direct, callees);
+        }
+        Stmt::For {
+            iterable, body, ..
+        } => {
+            collect_effects_expr(iterable, user_fns, direct, callees);
+            collect_effects_block(body, user_fns, direct, callees);
+        }
+        Stmt::Defer(body) => match body {
+            DeferBody::Expr(expr) => collect_effects_expr(expr, user_fns, direct, callees),
+            DeferBody::Block(block) => {
+                collect_effects_block(block, user_fns, direct, callees)
+            }
+        },
+        Stmt::Break | Stmt::Continue => {}
+        Stmt::ExprStmt(expr) => collect_effects_expr(expr, user_fns, direct, callees),
+    }
+}
+
+fn collect_effects_expr(
+    expr: &Expr,
+    user_fns: &BTreeSet<String>,
+    direct: &mut BTreeSet<String>,
+    callees: &mut BTreeSet<String>,
+) {
+    match expr {
+        Expr::Int(_)
+        | Expr::UInt(_)
+        | Expr::Bool(_)
+        | Expr::Unit
+        | Expr::Str(_)
+        | Expr::Char(_)
+        | Expr::Bytes(_)
+        | Expr::Var(_) => {}
+        Expr::Fail(inner) | Expr::Try(inner) => {
+            collect_effects_expr(inner, user_fns, direct, callees)
+        }
+        Expr::Range { lo, hi, .. } => {
+            collect_effects_expr(lo, user_fns, direct, callees);
+            collect_effects_expr(hi, user_fns, direct, callees);
+        }
+        Expr::Ctor { args, .. } => match args {
+            CtorArgs::Unit => {}
+            CtorArgs::Tuple(args) => {
+                for arg in args {
+                    collect_effects_expr(arg, user_fns, direct, callees);
+                }
+            }
+            CtorArgs::Struct(fields) => {
+                for (_, value) in fields {
+                    collect_effects_expr(value, user_fns, direct, callees);
+                }
+            }
+        },
+        Expr::Match { scrutinee, arms } => {
+            collect_effects_expr(scrutinee, user_fns, direct, callees);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_effects_expr(guard, user_fns, direct, callees);
+                }
+                collect_effects_expr(&arm.result, user_fns, direct, callees);
+            }
+        }
+        Expr::Interp(parts) => {
+            for part in parts {
+                if let InterpPart::Hole(hole) = part {
+                    collect_effects_expr(hole, user_fns, direct, callees);
+                }
+            }
+        }
+        Expr::Field { base, .. } => collect_effects_expr(base, user_fns, direct, callees),
+        Expr::Index { base, index } => {
+            collect_effects_expr(base, user_fns, direct, callees);
+            collect_effects_expr(index, user_fns, direct, callees);
+        }
+        Expr::Slice { base, lo, hi } => {
+            collect_effects_expr(base, user_fns, direct, callees);
+            if let Some(lo) = lo {
+                collect_effects_expr(lo, user_fns, direct, callees);
+            }
+            if let Some(hi) = hi {
+                collect_effects_expr(hi, user_fns, direct, callees);
+            }
+        }
+        Expr::ArrayLit(elems) => {
+            for elem in elems {
+                collect_effects_expr(elem, user_fns, direct, callees);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, value) in fields {
+                collect_effects_expr(value, user_fns, direct, callees);
+            }
+        }
+        Expr::Call { name, args } => {
+            let bare = bare_item_name(name);
+            if user_fns.contains(bare) {
+                callees.insert(bare.to_string());
+            } else {
+                for atom in builtin_call_effects(bare) {
+                    direct.insert((*atom).to_string());
+                }
+            }
+            for arg in args {
+                collect_effects_expr(arg, user_fns, direct, callees);
+            }
+        }
+        Expr::Unary { expr, .. } => collect_effects_expr(expr, user_fns, direct, callees),
+        Expr::Binary { left, right, .. } => {
+            collect_effects_expr(left, user_fns, direct, callees);
+            collect_effects_expr(right, user_fns, direct, callees);
+        }
+        Expr::If { cond, then, els } => {
+            collect_effects_expr(cond, user_fns, direct, callees);
+            collect_effects_block(then, user_fns, direct, callees);
+            match els {
+                Some(Else::Block(block)) => {
+                    collect_effects_block(block, user_fns, direct, callees)
+                }
+                Some(Else::If(expr)) => collect_effects_expr(expr, user_fns, direct, callees),
+                None => {}
+            }
+        }
+        Expr::Block(block) => collect_effects_block(block, user_fns, direct, callees),
+    }
+}
+
+/// Enforce inferred-subset-of-declared effects (GRAMMAR SS3.2) for
+/// every fn that writes a `!{...}` clause. Inferred effects are the
+/// transitive closure over the call graph of each fn's direct
+/// builtin charges (see [`builtin_call_effects`]); a call also
+/// charges the callee's declared set when the callee is annotated
+/// (the checker's contract rule), so effects propagate through
+/// helpers — including unannotated helpers, via their inferred
+/// sets. A fn with no `!{...}` written (`has_effect_set == false`,
+/// checker parity) is recorded but not enforced. Over-declaration
+/// is permitted.
+fn check_effects(prog: &Program) -> Result<()> {
+    let user_fns: BTreeSet<String> = prog.fns.iter().map(|f| f.name.clone()).collect();
+    let index: BTreeMap<String, usize> = prog
+        .fns
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.clone(), i))
+        .collect();
+    let mut direct: Vec<BTreeSet<String>> = Vec::with_capacity(prog.fns.len());
+    let mut callees: Vec<Vec<usize>> = Vec::with_capacity(prog.fns.len());
+    for f in &prog.fns {
+        let mut d: BTreeSet<String> = BTreeSet::new();
+        let mut c: BTreeSet<String> = BTreeSet::new();
+        collect_effects_block(&f.body, &user_fns, &mut d, &mut c);
+        callees.push(
+            c.iter()
+                .filter_map(|name| index.get(name).copied())
+                .collect(),
+        );
+        direct.push(d);
+    }
+    let mut inferred = direct;
+    loop {
+        let mut changed = false;
+        for i in 0..prog.fns.len() {
+            let mut next = inferred[i].clone();
+            for &j in &callees[i] {
+                next.extend(inferred[j].iter().cloned());
+                if prog.fns[j].has_effect_set {
+                    next.extend(prog.fns[j].effects.iter().cloned());
+                }
+            }
+            if next != inferred[i] {
+                inferred[i] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (f, inf) in prog.fns.iter().zip(&inferred) {
+        if !f.has_effect_set {
+            continue;
+        }
+        let declared: BTreeSet<&str> = f.effects.iter().map(|a| a.as_str()).collect();
+        let missing: Vec<&String> = inf
+            .iter()
+            .filter(|atom| !declared.contains(atom.as_str()))
+            .collect();
+        if !missing.is_empty() {
+            let missing_list = missing
+                .iter()
+                .map(|atom| format!("'{atom}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let declared_list = declared.iter().copied().collect::<Vec<_>>().join(", ");
+            let add_list = missing
+                .iter()
+                .map(|atom| atom.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(codegen_error(format!(
+                "fn '{}'() uses effect{} {} but its signature declares !{{{declared_list}}} -- add {add_list} to the effect set",
+                f.name,
+                if missing.len() == 1 { "" } else { "s" },
+                missing_list,
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_program(prog: &Program) -> Result<()> {
     let enum_names: Vec<String> = prog.enums.iter().map(|e| e.name.clone()).collect();
     let registry = build_registry(prog, &enum_names)?;
@@ -1692,7 +1974,7 @@ fn validate_program(prog: &Program) -> Result<()> {
         for atom in &f.effects {
             if !ALLOWED_EFFECTS.contains(&atom.as_str()) {
                 return Err(codegen_error(format!(
-                    "outside the S0 subset: effect `{atom}` on fn `{}`() (only alloc/panic/sync/log/Suspend/IoRead/IoWrite/FsRead/FsWrite/FsMetadata may be declared)",
+                    "outside the S0 subset: effect `{atom}` on fn `{}`() is not in the closed GRAMMAR 3.2 effect atom set",
                     f.name
                 )));
             }
@@ -1709,7 +1991,7 @@ fn validate_program(prog: &Program) -> Result<()> {
             "fn main() must take no parameters in the S0 subset",
         ));
     }
-    Ok(())
+    check_effects(prog)
 }
 
 struct Compiler<'a> {

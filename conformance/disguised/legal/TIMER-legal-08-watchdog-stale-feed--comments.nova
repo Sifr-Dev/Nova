@@ -7,7 +7,7 @@
 // expect-output:
 //   expired
 //   rejected
-fn run() -> Result<i64, WatchdogError> !{ClockRead} {
+fn run() -> Result<i64, WatchdogError> !{ClockRead, IoWrite} {
     let mut wd = watchdog(slot: SLOT_0, timeout: Duration::millis_const(10))?;
     advance_fake_clock(Duration::millis_const(20));
     print("expired");

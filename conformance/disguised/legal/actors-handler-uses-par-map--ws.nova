@@ -20,7 +20,7 @@ fn sum_handler(state: i64, msg: SumMsg) -> Result<(i64, Option<i64>), str> !{all
  }
 }
 
-fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc, Suspend} {
  scope {
  let summer = spawn_actor(capacity: 4, init: 0, sum_handler) ?;
  let total = ask(&summer, .Sum([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])) ?;

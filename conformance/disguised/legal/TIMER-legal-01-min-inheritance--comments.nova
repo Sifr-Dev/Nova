@@ -7,7 +7,7 @@
 //   100
 //   inner-expired
 //   outer-expired
-fn run() -> Result<i64, TimeError> !{ClockRead} {
+fn run() -> Result<i64, TimeError> !{ClockRead, IoWrite, Suspend} {
     let outer = timeout(Duration::millis_const(100)) {
         let r = timeout(Duration::millis_const(500)) {
             match remaining() {

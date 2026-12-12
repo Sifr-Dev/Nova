@@ -1,0 +1,68 @@
+// Stage 5a test driver: lex + parse + check + codegen one embedded
+// snippet, wrap the emitted bytes with elf_wrap_checked, and print
+// the pipeline verdicts plus the ELF bytes (decimal, one per line
+// after the "ELF" marker) so a harness can materialise the file:
+// there is no file-write builtin in the Source-F0 subset yet (B3),
+// so the driver validates the magic bytes in the arena and emits
+// the byte stream on stdout instead of writing the file itself.
+//
+// Snippet coverage: recursion (fib), if without else + if/else
+// (sign), arithmetic/comparison, let mut + assign + while, print of
+// a string literal, an i64 expression, and a Bool literal.
+// Expected output of the EMITTED program (fib: / 55 / true / 1 / 5):
+//   fib:
+//   55
+//   true
+//   1
+//   5
+//
+// s0seed multi-file compilation rejects cross-module references to
+// non-`pub` items (SV205) and the Stage 1-5 fragments carry no `pub`
+// yet, so build by concatenation (Stage 1/2/3 precedent). Order:
+// buffer, lexer, parser, checker, codegen, asm, elf, then driver:
+//   cat buffer.nova lexer.nova parser.nova checker.nova codegen.nova asm.nova elf.nova tests/codegen_main.nova > /tmp/s1stage5.nova
+//   s0seed /tmp/s1stage5.nova -o /tmp/s1stage5 && /tmp/s1stage5
+// Expected driver output (first lines):
+//   0            (checker err)
+//   0            (codegen err)
+//   0            (elf err)
+//   0            (elf_validate)
+//   <elf len>    (176 + code/data bytes)
+//   127 69 76 70 (ELF magic, one per line)
+//   ELF
+//   <elf bytes, decimal, one per line>
+//
+// The snippet is a Nova string literal, so its braces are doubled
+// (`{{`/`}}`) for the interpolation lexer and inner quotes escaped.
+
+fn print_bytes(b: Buffer) {
+    let mut i: i64 = 0;
+    while i < b.len {
+        print(buf_get(b, i));
+        i = i + 1;
+    }
+}
+
+fn cg_snippet(s: str) -> Codegen {
+    let lx: Lexed = lex_text(s);
+    let p: Parser = parse_lexed(lx);
+    let ck: Checked = check_program(p);
+    return cg_compile(ck);
+}
+
+fn main() {
+    let s: str = "fn fib(n: i64) -> i64 {{ if n < 2 {{ return n; }} return fib(n - 1) + fib(n - 2); }} fn sign(n: i64) -> i64 {{ if n < 0 {{ return 0 - 1; }} else {{ return 1; }} }} fn main() {{ print(\"fib:\"); print(fib(10)); print(true); print(sign(3)); let mut x: i64 = 0; while x < 5 {{ x = x + 1; }} print(x); }}";
+    let cg: Codegen = cg_snippet(s);
+    print(cg.ck.err);
+    print(cg.err);
+    let mut elf: Buffer = elf_wrap_checked(cg.a.code, 0);
+    print(elf.err);
+    print(elf_validate(elf));
+    print(buf_len(elf));
+    print(buf_get(elf, 0));
+    print(buf_get(elf, 1));
+    print(buf_get(elf, 2));
+    print(buf_get(elf, 3));
+    print("ELF");
+    print_bytes(elf);
+}

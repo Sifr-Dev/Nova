@@ -21,7 +21,7 @@ fn rec_handler_disguised(state: i64, msg: RecMsg) -> Result<(i64, Option<i64>), 
     }
 }
 
-fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc, Suspend} {
     scope {
         let rec_disguised = spawn_actor(capacity: 1, init: 0, rec_handler_disguised) ?;
         post(&rec_disguised, .Block) ?;

@@ -269,8 +269,6 @@ fn main() -> i64 !{} { let p = P { x: 4 }; p.show() }
 
     def test_unsupported_nodes_raise_clearly(self):
         cases = {
-            "slice": ("fn f(a: Array[i64, 3]) -> i64 !{} { a[0..1] }",
-                      "Slice"),
             "closure": ("fn f() -> i64 !{} { let g = |x: i64| x + 1; g(1) }",
                         "Closure"),
             "cast": ("fn f(x: i64) -> i64 !{} { x as i64 }", "Cast"),
@@ -290,6 +288,19 @@ fn main() -> i64 !{} { let p = P { x: 4 }; p.show() }
                 with self.assertRaises(UnsupportedCstNodeError) as cm:
                     check_source_json(stdout)
                 self.assertEqual(cm.exception.kind, kind)
+
+    def test_slice_and_range_roundtrip(self):
+        # Slices `a[0..1]` and ranges `0..2` convert on both paths now.
+        bad = "fn f(a: Array[i64, 3]) -> i64 !{} { a[0..1] }"
+        d, j = self.outcome_pair(bad)
+        self.assertFalse(d.accepted or j.accepted, (d, j))
+        self.assertEqual(d.codes, j.codes)
+        ok = "fn f(a: Array[i64, 3]) -> Array[i64, 3] !{} { a[0..1] }"
+        d, j = self.outcome_pair(ok)
+        self.assertTrue(d.accepted and j.accepted, (d, j))
+        rng = "fn f() -> i64 !{} { let mut s: i64 = 0; for i in 0..2 { s = s + i; } s }"
+        d, j = self.outcome_pair(rng)
+        self.assertTrue(d.accepted and j.accepted, (d, j))
 
     def test_deref_is_pinned_synthetic_gap(self):
         # Python checker parses `*r`; Rust parser has no `*` unary.

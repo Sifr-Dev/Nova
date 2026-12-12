@@ -12,7 +12,7 @@ impl CommitToken {
         return self.staged + 1;
     }
 }
-fn main() !{ThreadSpawn, Suspend} {
+fn main() !{ThreadSpawn, Suspend, IoWrite, sync} {
     scope {
         let tok = CommitToken::begin(41);
         let h: Handle<i64> = spawn {

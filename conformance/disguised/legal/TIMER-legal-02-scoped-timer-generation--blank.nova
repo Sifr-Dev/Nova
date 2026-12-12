@@ -8,7 +8,7 @@
 // expect-output:
 //   fired
 //   fired
-fn run() -> Result<i64, TimerError> !{ClockRead} {
+fn run() -> Result<i64, TimerError> !{ClockRead, IoWrite, Suspend} {
     for i in 0..2 {
         scope {
             let t = Timer::after(Duration::millis_const(10))?;

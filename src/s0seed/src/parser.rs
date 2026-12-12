@@ -202,10 +202,15 @@ pub struct FnDecl {
     /// Dotted module this item was declared in (file-derived in a
     /// multi-file compilation; `""` for a single root source).
     pub module: String,
-    /// Effect atoms from a trailing `!{...}`, if present. Parsed here;
-    /// membership in the F0 atom whitelist is checked in codegen and
-    /// effects are otherwise not enforced (documented limitation).
+    /// Effect atoms from a trailing `!{...}` (empty when omitted or
+    /// `!{}` is written). Membership in the closed GRAMMAR SS3.2 atom
+    /// set is checked in codegen; inferred effects are enforced
+    /// against this set only when `has_effect_set` is true (an omitted
+    /// clause is unchecked, mirroring the checker).
     pub effects: Vec<String>,
+    /// True iff a `!{...}` clause was written (even `!{}`): only then
+    /// is inferred-subset-of-declared enforced for this fn.
+    pub has_effect_set: bool,
     pub body: Block,
 }
 
@@ -663,7 +668,8 @@ impl Parser {
             None
         };
         let mut effects = Vec::new();
-        if self.eat(&Kind::Bang) {
+        let has_effect_set = self.eat(&Kind::Bang);
+        if has_effect_set {
             self.expect(&Kind::LBrace, "`{` after `!` (effect set)")?;
             if self.peek() != &Kind::RBrace {
                 loop {
@@ -686,6 +692,7 @@ impl Parser {
             is_pub,
             module: String::new(),
             effects,
+            has_effect_set,
             body,
         })
     }

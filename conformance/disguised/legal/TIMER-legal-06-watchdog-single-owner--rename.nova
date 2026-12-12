@@ -7,7 +7,7 @@
 //   fed
 //   fed
 //   reacquired
-fn feeder(mut wd: Watchdog) -> Result<Unit, WatchdogError> !{ClockRead} {
+fn feeder(mut wd: Watchdog) -> Result<Unit, WatchdogError> !{ClockRead, IoWrite} {
     wd.feed()?;
     print("fed");
     wd.feed()?;
@@ -16,7 +16,7 @@ fn feeder(mut wd: Watchdog) -> Result<Unit, WatchdogError> !{ClockRead} {
     return Ok(());
 }
 
-fn run() -> Result<i64, WatchdogError> !{ClockRead, ThreadSpawn, Suspend} {
+fn run() -> Result<i64, WatchdogError> !{ClockRead, ThreadSpawn, Suspend, IoWrite, sync} {
     scope {
         let wd = watchdog(slot: SLOT_0, timeout: Duration::millis_const(100))?;
         let t_disguised = spawn { feeder(wd) };

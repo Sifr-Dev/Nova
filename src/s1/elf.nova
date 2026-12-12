@@ -16,7 +16,7 @@ fn elf_base() -> i64 {
 }
 
 fn elf_wrap(code: Buffer, entry_offset: i64) -> Buffer {
-    let mut out: Buffer = buf_new();
+    let mut out: Buffer = buf_big();
     if buf_len(code) == 0 {
         out.err = 1;
         return out;

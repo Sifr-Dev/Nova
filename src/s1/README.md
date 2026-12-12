@@ -1,6 +1,6 @@
-# S1 — self-hosted compiler (plan; Stage 1 + Stage 2 + Stage 3 checker skeleton fragments, no S1 binary yet)
+# S1 — self-hosted compiler (plan; Stage 1 + Stage 2 + Stage 3 checker + Stage 5a codegen skeleton fragments, no S1 binary yet)
 
-**Status: plan + hello/Stage 1/Stage 2/Stage 3-checker skeleton fragments. There is no S1 compiler.**
+**Status: plan + hello/Stage 1/Stage 2/Stage 3-checker/Stage 5a codegen skeleton fragments. There is no S1 compiler.**
 `main.nova` in this directory began as the full extent of S1 code: the
 hello program of the oracle/Python-codegen/pre-freeze seed
 (`src/s0seed/examples/hello.nova`), plus the explicit `!{IoWrite}` the
@@ -19,12 +19,39 @@ an embedded snippet (91 tokens incl. EOF, 46 AST nodes, both errors
 snippets (valid → checker err 0, duplicate fn → 103, undefined name
 → 101; see `checker.nova` header for codes 101–108 and limits);
 both emitted binaries pass `elf_check.py --strict` (Stage 3 driver
-re-verified 2026-12-12, 234434 B). The parser now also retains fn
+re-verified 2026-12-12, 234434 B). A Stage 5a codegen skeleton
+(`codegen.nova` + `tests/codegen_main.nova`, 2026-12-12) now walks
+the checker/parser arena and emits seed-shaped x86-64 (entry/trap
+stubs, `[rbp-slot]` locals, checked i64 arithmetic trapping 101,
+one shared print-int subroutine, string-literal `print` via data
+appended after the code) into a 1024-byte `buf_big()` code arena;
+`asm.nova` gained the Stage 5 encodings (cmp/test, imul/div, mem
+load/store/lea, jmp/jcc/lea-label rel32, setcc, byte stores) and
+`elf_wrap` now allocates its output from `buf_big()` too. The
+driver lexes/parses/checks/codegens an embedded fib snippet to a
+925 B ELF in-arena (checker/codegen/elf errs 0, `elf_validate` 0,
+magic `127 69 76 70`), which passes `elf_check.py --strict` and
+when run prints `fib:` / `55` / `true` / `1` / `5`, exit 0;
+temporary one-snippet driver variants (not checked in as fixtures)
+also verified div/mod, negative print, `&&`, break/continue, and
+overflow/div-by-zero/`INT64_MIN/-1` traps exiting 101 after any
+prior stdout. This is **not** a Stage 5 exit: str *values* (beyond
+a direct `print` literal), other widths, >6 args, field/index/
+slice/array/struct/enum/match/for/defer, and >35 asm labels/fixups
+are diagnosed limits (codegen errs 201/205/208–212, see its
+header), the emitted code must fit the 1024-slot buffers
+(ELF ≤1024 B ⇒ code ≤848 B), and there is still no file/argv
+driver (B3 — the test driver prints ELF bytes to stdout for the
+harness to materialise). Compound assign (`+=` etc.) is handled
+in `codegen.nova` but unreachable today: the parser skeleton
+rejects those forms itself (err 8, verified), a pre-existing
+parser gap. The parser now also retains fn
 parameter records and flat type codes (let annotations, param and
 return types) in its arena records so the checker can resolve
-names — node counts are unchanged. This is **not** a Stage 2 or
-Stage 3 exit and not an S1 binary: there is no file/argv driver
-(B3), no codegen, multi-file `pub`/`use` compilation is blocked
+names — node counts are unchanged. This is **not** a Stage 2,
+Stage 3, or Stage 5 exit and not an S1 binary: there is no
+file/argv driver (B3), codegen covers only the 5a subset above,
+multi-file `pub`/`use` compilation is blocked
 SV205 until the Stage 1 fragments gain `pub`, arenas are fixed
 literals sized per purpose for the seed's 256 KiB bump-arena budget
 (src 1024 slots, tokens 3072 = 128 tokens, pool/params/checker
@@ -178,7 +205,7 @@ src/s1/
   lexer.nova       bytes -> tokens + LEX diagnostics                     [Stage 2 skeleton]
   parser.nova      tokens -> arena AST + SV/PARSE diagnostics            [Stage 2/3 skeleton]
   checker.nova     name resolution + simple types (skeleton)        [Stage 3 skeleton; full types/effects/borrows Stage 4]
-  codegen.nova     AST -> asm bytes; target-runtime emission             [Stage 5]
+  codegen.nova     AST -> asm bytes; target-runtime emission             [Stage 5a skeleton]
   diag.nova        diagnostic record + rendering (stderr, BS-*/NOVA-*)   [Stage 2+]
   tests/           .nova fixtures + expected stdout/exit, harness spec §7 [per stage]
 ```
@@ -400,6 +427,27 @@ every artifact; trap fixtures for each checked op (overflow, div0,
 bad shift, OOB index, non-boundary slice). *Exit (5e):* defer/drop
 probe corpus (SC-L/SC-R/SC-U traces pinned as stdout) passes; no
 program with observable cleanup exits via the old immediate trap stub.
+*Status 2026-12-12 (5a skeleton fragment only, not this exit):*
+`codegen.nova` walks the checker/parser arena records (fn decls
+with i64/Bool params ≤6 and i64/Bool/Unit returns, `let`/assign,
+checked i64 arithmetic/comparison/logic, if/else, while with
+break/continue, calls/recursion, return, tail blocks, and
+`print` of int/Bool/string-literal) emitting seed-shaped x86-64
+into `Asm.code` (a `buf_big()` arena), with entry/trap-101 stubs,
+`[rbp-slot]` locals, one shared print-int subroutine, and literal
+data appended after the code — driven by `tests/codegen_main.nova`
+(concatenation order buffer+lexer+parser+checker+codegen+asm+elf;
+fib snippet → 925 B ELF, all pipeline errs 0, `elf_check --strict`
+PASS, emitted program prints `fib:`/55/`true`/1/5 exit 0).
+`asm.nova` gained the needed encodings and `elf_wrap` grew via
+`buf_big()` (1024 slots; Stage 1/3 drivers re-verified green).
+Still open for the Stage 5 exits: everything in 5b–5e above,
+plus the 5a limits in the `codegen.nova` header (no str values
+beyond a direct print literal, no other widths, no >6-arg stack
+ABI, 35-entry asm label/fixup tables, code ≤848 B for the ELF
+buffer, uniform-frame slot accounting, immediate trap stub with
+no defer unwinding, and compound assign unreachable until the
+parser accepts it — its forms fail parser err 8 today).
 
 **Stage 6 — self-compile rehearsal, then F0 fixpoint (S1a).**
 `S0(src/s1) → S1_bin`; run S1_bin over (a) its own source, (b) Stages

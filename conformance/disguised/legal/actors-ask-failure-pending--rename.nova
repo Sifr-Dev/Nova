@@ -26,7 +26,7 @@ fn fail_handler_disguised(state: i64, msg: FailMsg) -> Result<(i64, Option<i64>)
     }
 }
 
-fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc, Suspend} {
     scope {
         let direct_disguised = spawn_actor(capacity: 8, init: 0, fail_handler_disguised) ?;
         let boomed_disguised = ask(&direct_disguised, .Boom);

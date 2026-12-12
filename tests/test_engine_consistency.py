@@ -150,6 +150,12 @@ def probe_oracle(src: str) -> dict:
 # Bytes slice -> Bytes, const-boundary check), text builtins
 # (`from_utf8`/`chars`/`to_owned`/`push_str`), and `Head::assoc(..)`
 # path calls (impl associated fns -- `opaque_brand` now both-accepts).
+# Re-probed after the actor/TIMER/linear fixtures' schematic effect sets
+# were corrected to declare the checker's actual charges (scope -> Suspend
+# on the actor mains; print -> IoWrite, sleep/wait/join -> Suspend/sync,
+# Cell(..) -> alloc on the TIMER runs; print/join -> IoWrite/sync on
+# linear_token_commit; TIMER-03's `flaky` takes `&Cell` to match the
+# `&state` call site): those 13 fixtures now both-accept.
 LEGAL_SUPPORTED: frozenset[str] = frozenset({
     "ALLOC-legal-03-explicit-heap",
     "ALLOC-legal-05-shared-handles",
@@ -174,46 +180,31 @@ LEGAL_SUPPORTED: frozenset[str] = frozenset({
     "text_len_slice",
     "text_owned_borrowed",
     "text_slice_mid_scalar_panics",
+    "actors-ask-failure-pending",
+    "actors-ask-no-reply",
+    "actors-handler-uses-par-map",
+    "actors-mailbox-full-post",
+    "actors-post-send-ask-order",
+    "actors-send-blocks-backpressure",
+    "actors-stop-semantics",
+    "TIMER-legal-01-min-inheritance",
+    "TIMER-legal-02-scoped-timer-generation",
+    "TIMER-legal-03-timeout-retry-budget",
+    "TIMER-legal-06-watchdog-single-owner",
+    "TIMER-legal-08-watchdog-stale-feed",
+    "linear_token_commit",
 })
 
 # Checker rejects, oracle parses (checker-subset gaps), grouped by the
 # actual diagnostic/parse error that blocks the checker (probed; where
 # removing the cited construct makes check_source return [], it is the
-# sole blocker). Re-probed after the checker grew actor stdlib
-# (spawn_actor/post/send/ask/stop), `::` path calls (Duration/Timer/
-# RetryBudget associations, impl associated fns, qualified enum
-# ctors), trailing-block timeout/retry/every calls, slices `x[a..b]`,
-# and the text builtins: the constructs below now typecheck in the
-# checker, and the fixtures that fully accept moved to
-# LEGAL_SUPPORTED (text_*, opaque_brand). What remains is the
-# schematic effect sets of the CL-2/CL-3 fixtures (checker:
-# MISSING_EFFECT for print/scope/join/Cell charges the fixture
-# signatures do not declare), plus TIMER-legal-03's `&Cell` passed
-# where `&mut Cell` is declared.
-LEGAL_KNOWN_MISMATCHES: dict[str, str] = {
-    # actor stdlib resolves; sole blocker is scope{} -> Suspend, which
-    # the actor mains' !{ThreadSpawn, sync, alloc} sets do not declare
-    "actors-ask-failure-pending": "checker-actor-scope-effect",
-    "actors-ask-no-reply": "checker-actor-scope-effect",
-    "actors-handler-uses-par-map": "checker-actor-scope-effect",
-    "actors-mailbox-full-post": "checker-actor-scope-effect",
-    "actors-post-send-ask-order": "checker-actor-scope-effect",
-    "actors-send-blocks-backpressure": "checker-actor-scope-effect",
-    "actors-stop-semantics": "checker-actor-scope-effect",
-    # `::` paths / trailing timeout-retry / Timer / watchdog resolve;
-    # sole blockers are the fixtures' schematic effect sets
-    # (print -> IoWrite, sleep/wait -> Suspend, join -> sync,
-    # Cell(..) -> alloc; TIMER-03 also passes &Cell for &mut Cell)
-    "TIMER-legal-01-min-inheritance": "checker-timer-schematic-effects",
-    "TIMER-legal-02-scoped-timer-generation": "checker-timer-schematic-effects",
-    "TIMER-legal-03-timeout-retry-budget": "checker-timer-schematic-effects",
-    "TIMER-legal-06-watchdog-single-owner": "checker-timer-schematic-effects",
-    "TIMER-legal-08-watchdog-stale-feed": "checker-timer-schematic-effects",
-    # impl associated call `CommitToken::begin(..)` resolves; sole
-    # blockers are main's schematic effect set (print -> IoWrite,
-    # join -> sync)
-    "linear_token_commit": "checker-qualified-call-effects",
-}
+# sole blocker). Empty today: re-probed, every legal fixture the oracle
+# parses is now accepted by the checker. The last pins (actors x7
+# checker-actor-scope-effect, TIMER x5 checker-timer-schematic-effects,
+# linear_token_commit checker-qualified-call-effects) cleared when the
+# fixtures' schematic effect sets were corrected to declare the
+# checker's actual charges; they moved to LEGAL_SUPPORTED.
+LEGAL_KNOWN_MISMATCHES: dict[str, str] = {}
 
 # Both engines reject (checker also rejects, so this is not a
 # checker-vs-oracle *mismatch*, but the fixture is legal and outside the
@@ -229,15 +220,13 @@ LEGAL_ORACLE_GAPS: dict[str, str] = {
     # `every(...) { |tick| ... }` trailing closures (the checker now
     # parses the pipe form but still rejects on the fixtures' schematic
     # effect sets; the oracle parser rejects the pipe itself.
-    # 01/02/03/06/08 pin in LEGAL_KNOWN_MISMATCHES: oracle parses,
-    # checker rejects on schematic effects)
+    # 01/02/03/06/08 now both-accept -- see LEGAL_SUPPORTED)
     "TIMER-legal-04-periodic-skip-and-coalesce": "oracle-closure-pipe",
     "TIMER-legal-05-periodic-catchup-and-fail": "oracle-closure-pipe",
     # `wcet[...]` tier attribute on fn declarations
     "TIMER-legal-07-wcet-tiers": "oracle-wcet-attribute",
     # actor ops, slices, and `::` paths are now supported by both
-    # engines (text_*/opaque_brand in LEGAL_SUPPORTED; the rest pin in
-    # LEGAL_KNOWN_MISMATCHES on schematic effect sets)
+    # engines (text_*/opaque_brand/actors_* in LEGAL_SUPPORTED)
     # comptime fn / `type` decl / `trait` decl (oracle program = fn/struct/enum)
     "dynamic_comptime_reflect": "oracle-comptime-type-trait-decl",
     "dynamic_typeid": "oracle-comptime-type-trait-decl",
@@ -251,8 +240,7 @@ LEGAL_ORACLE_GAPS: dict[str, str] = {
     # (indexed_generic_shape now both-accepts -- see LEGAL_SUPPORTED)
     "indexed_successor": "oracle-square-generic-fn-params",
     # `impl` associated calls `Ns::m(..)` are now supported by both
-    # engines (opaque_brand in LEGAL_SUPPORTED; linear_token_commit
-    # pins in LEGAL_KNOWN_MISMATCHES on schematic effects)
+    # engines (opaque_brand/linear_token_commit in LEGAL_SUPPORTED)
     # closures `|x| ...`
     "par-nested-helping-progress": "oracle-closure-pipe",
     "par-trailing-closure-form": "oracle-closure-pipe",

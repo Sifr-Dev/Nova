@@ -23,7 +23,7 @@ fn rec2_handler(state: i64, msg: Rec2Msg) -> Result<(i64, Option<i64>), str> !{a
  }
 }
 
-fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc} {
+fn main() -> Result<Unit, str> !{ThreadSpawn, sync, alloc, Suspend} {
  scope {
  let rec = spawn_actor(capacity: 1, init: 0, rec2_handler) ?;
  post(&rec, .Block) ?;
