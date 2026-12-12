@@ -10,7 +10,7 @@
 //   coal tick=0 missed_before=0
 //   coal tick=2 missed_before=1
 //   coal tick=3 missed_before=1
-fn run() -> i64 !{ClockRead, Suspend} {
+fn run() -> i64 !{ClockRead, Suspend, IoWrite, alloc} {
     let n_disguised = Cell<i64>(0);
     let a_disguised = every(start: now(), period: Duration::millis_const(10),
         policy: .SkipMissed,) { |tick|

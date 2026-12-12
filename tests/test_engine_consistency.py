@@ -156,6 +156,18 @@ def probe_oracle(src: str) -> dict:
 # Cell(..) -> alloc on the TIMER runs; print/join -> IoWrite/sync on
 # linear_token_commit; TIMER-03's `flaky` takes `&Cell` to match the
 # `&state` call site): those 13 fixtures now both-accept.
+# Re-probed after the checker gained DY-* casts (`is`/`as`/`as?`/`as!`,
+# plain-`as` numeric + `dyn` upcasts, `unsafe_cast` E-DYN011), `dyn Trait`
+# dispatch + `Erased`/`TypeId` builtins, top-level `type` aliases,
+# `comptime fn` + `reflect<T>`/`type_id<T>()` typing, pipe closures as fn
+# values (standalone and trailing `par_map`/`par_reduce`/`retry`), square
+# fn generic params `fn f[T, N: Nat]` with `Succ(N)` index terms (plus
+# `cons`/`tail`), and `wcet[...]` fn attributes (parse-carried, acyclic
+# annotated graph): the final 14 legal fixtures now both-accept
+# (supported 36 -> 50). The schematic effect sets on ALLOC-legal-01
+# (scope -> Suspend), TIMER-legal-04/05 (print -> IoWrite, Cell -> alloc)
+# and dynamic_as_bang_panics (print -> IoWrite) were corrected in the
+# fixtures (annotation-only; manifest/disguise regenerated + resigned).
 LEGAL_SUPPORTED: frozenset[str] = frozenset({
     "ALLOC-legal-03-explicit-heap",
     "ALLOC-legal-05-shared-handles",
@@ -193,57 +205,28 @@ LEGAL_SUPPORTED: frozenset[str] = frozenset({
     "TIMER-legal-06-watchdog-single-owner",
     "TIMER-legal-08-watchdog-stale-feed",
     "linear_token_commit",
+    "ALLOC-legal-01-scope-arena",
+    "ALLOC-legal-02-task-promote-join",
+    "ALLOC-legal-04-sealed-publish",
+    "TIMER-legal-04-periodic-skip-and-coalesce",
+    "TIMER-legal-05-periodic-catchup-and-fail",
+    "TIMER-legal-07-wcet-tiers",
+    "dynamic_comptime_reflect",
+    "dynamic_typeid",
+    "dynamic_dyn_trait",
+    "dynamic_as_bang_panics",
+    "dynamic_erased_roundtrip",
+    "indexed_successor",
+    "par-nested-helping-progress",
+    "par-trailing-closure-form",
 })
 
-# Checker rejects, oracle parses (checker-subset gaps), grouped by the
-# actual diagnostic/parse error that blocks the checker (probed; where
-# removing the cited construct makes check_source return [], it is the
-# sole blocker).
-#
-# Re-probed after the oracle gained the DY-* dynamic surface (comptime
-# reflect<T> static info, TypeId nominal identity, single-trait dyn
-# dispatch, checked is/as?/as! casts with CastError traps), trailing
-# pipe closures for par_map/par_reduce/retry/every, numeric `as i64`
-# conversion, Succ(N)/square-generic tolerance, and wcet[...] parsing:
-# every former LEGAL_ORACLE_GAPS fixture now parses in the oracle, and
-# the checker rejects each one (parse SV201/SV205 at the cited site, or
-# MISSING_EFFECT diagnostics), so all 14 moved here and none became
-# both-accept (LEGAL_SUPPORTED unchanged at 36). The previous pins
-# (actors x7 checker-actor-scope-effect, TIMER x5
-# checker-timer-schematic-effects, linear_token_commit
-# checker-qualified-call-effects) cleared earlier when the fixtures'
-# schematic effect sets were corrected; they moved to LEGAL_SUPPORTED.
-LEGAL_KNOWN_MISMATCHES: dict[str, str] = {
-    # checker parser has no `as` cast form (SV205 inside call args /
-    # SV201 at `sealed.len() as i64`); oracle numeric `as` converts and
-    # traps out-of-range
-    "ALLOC-legal-01-scope-arena": "checker-cast-as",
-    "ALLOC-legal-02-task-promote-join": "checker-cast-as",
-    "ALLOC-legal-04-sealed-publish": "checker-cast-as",
-    # checker parses the every pipe form but rejects on the fixtures'
-    # schematic effect sets (MISSING_EFFECT IoWrite x2); oracle runs
-    # the periodic simulation to the goldens
-    "TIMER-legal-04-periodic-skip-and-coalesce":
-        "checker-timer-schematic-effects",
-    "TIMER-legal-05-periodic-catchup-and-fail":
-        "checker-timer-schematic-effects",
-    # `wcet[...]` tier attribute: checker SV205 at `wcet`
-    "TIMER-legal-07-wcet-tiers": "checker-wcet-attribute",
-    # comptime fn / top-level `type` alias decls: checker SV205
-    "dynamic_comptime_reflect": "checker-comptime-type-trait-decl",
-    "dynamic_typeid": "checker-comptime-type-trait-decl",
-    "dynamic_dyn_trait": "checker-comptime-type-trait-decl",
-    # dynamic cast/test surface (`is`, `as?`, `as!`, `.erased()`, dyn):
-    # checker SV205/SV201 at the cast sites
-    "dynamic_as_bang_panics": "checker-is-as-cast-dynamic",
-    "dynamic_erased_roundtrip": "checker-is-as-cast-dynamic",
-    # `Succ(N)` const type terms / square generic params: checker
-    # SV205 "expected ']', got '('" at Succ(N)
-    "indexed_successor": "checker-square-generic-fn-params",
-    # trailing pipe closures `par_map(...) { |x| .. }`: checker SV201
-    "par-nested-helping-progress": "checker-closure-pipe",
-    "par-trailing-closure-form": "checker-closure-pipe",
-}
+# Checker rejects, oracle parses (checker-subset gaps). Empty today:
+# re-probed, the checker now accepts every legal fixture the oracle
+# parses (DY-* casts/erasure, dyn dispatch, TypeId/reflect/comptime,
+# type aliases, pipe closures, Succ/square generics, wcet[...] -- see
+# the LEGAL_SUPPORTED note; supported 36 -> 50).
+LEGAL_KNOWN_MISMATCHES: dict[str, str] = {}
 
 # Both engines reject (checker also rejects, so this is not a
 # checker-vs-oracle *mismatch*, but the fixture is legal and outside the

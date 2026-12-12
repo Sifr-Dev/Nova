@@ -50,7 +50,7 @@ class Diagnostic:
 @dataclass(frozen=True)
 class Ty:
     # unknown|int|bool|str|char|float|unit|tuple|result|option|handle|chan
-    # |ref|named|param|array|tensor|bytes|vec
+    # |ref|named|param|array|tensor|bytes|vec|dyn|reflect|closure
     kind: str = "unknown"
     args: tuple = ()        # result:(ok,err) ref:(inner,) handle:(T,) tuple:elems named:type-args
     mutable: bool = False   # refs only
@@ -83,6 +83,15 @@ class Ty:
             return "Bytes"
         if self.kind == "vec":
             return f"Vec<{self.args[0]}>"
+        if self.kind == "dyn":
+            if self.args:
+                return f"dyn {self.name}<{', '.join(str(a) for a in self.args)}>"
+            return f"dyn {self.name}"
+        if self.kind == "reflect":
+            return f"reflect<{self.args[0]}>" if self.args else "reflect"
+        if self.kind == "closure":
+            params = ", ".join(str(a) for a in self.args[:-1])
+            return f"fn({params}) -> {self.args[-1]}" if self.args else "closure"
         if self.kind == "alloc":
             return str(self.args[0]) if self.args else "alloc"
         if self.kind == "tuple":
@@ -110,6 +119,31 @@ def _shape_unifies(a, b) -> bool:
         return False
     return all(x == y or not isinstance(x, int) or not isinstance(y, int)
                for x, y in zip(a, b))
+
+
+def _succ_shape(shape):
+    """`Succ(..)` applied to a leading shape entry (cons): closed ints
+    increment, binder strings wrap as `Succ(N)`, nested wraps nest."""
+    if not shape:
+        return ()
+    head, rest = shape[0], shape[1:]
+    if isinstance(head, int):
+        return (head + 1,) + rest
+    return (f"Succ({head})",) + rest
+
+
+def _pred_shape(shape):
+    """Predecessor of a leading shape entry (tail): closed ints
+    decrement, `Succ(X)` unwraps to X, a bare binder becomes symbolic."""
+    if not shape:
+        return ()
+    head, rest = shape[0], shape[1:]
+    if isinstance(head, int):
+        return (head - 1,) + rest
+    if isinstance(head, str) and head.startswith("Succ(") \
+            and head.endswith(")"):
+        return (head[5:-1],) + rest
+    return ("?",) + rest
 
 
 def _numel(shape):
@@ -148,6 +182,8 @@ def _unifies(a: Ty, b: Ty) -> bool:
     if a.kind != b.kind:
         return False
     if a.kind == "named" and a.name != b.name:
+        return False
+    if a.kind == "dyn" and a.name != b.name:
         return False
     if a.kind == "ref" and a.mutable != b.mutable:
         return False
@@ -200,7 +236,7 @@ def _contains_param(ty: Ty) -> bool:
 
 
 def _contains_named(ty: Ty, name: str) -> bool:
-    return (ty.kind == "named" and ty.name == name) \
+    return (ty.kind in ("named", "dyn") and ty.name == name) \
         or any(_contains_named(a, name) for a in ty.args)
 
 
@@ -220,7 +256,7 @@ def _capture_ty(pattern: Ty, concrete: Ty, env: dict) -> bool:
         return True
     if pattern.kind != concrete.kind:
         return False
-    if pattern.kind == "named" and pattern.name != concrete.name:
+    if pattern.kind in ("named", "dyn") and pattern.name != concrete.name:
         return False
     if pattern.kind == "ref" and pattern.mutable != concrete.mutable:
         return False
@@ -366,6 +402,7 @@ class _Sig:
     ret: Ty = UNIT
     effects: frozenset = frozenset()
     has_effect_set: bool = True     # False == no `!{...}` written: unchecked
+    generics: tuple = ()            # generic param names (for turbofish calls)
 
 
 @dataclass
@@ -423,6 +460,8 @@ class Checker:
         self._current_trait = None  # trait whose method body is being checked
         self._scope_depth = 0       # enclosing `scope {}` count (actor/timer rules)
         self._consumed: set = set()  # Timer/Watchdog handles consumed (disarm/wait)
+        self.aliases: dict = {}     # type alias name -> (generics tuple, Ty template)
+        self._comptime_ctx = False  # inside a `comptime fn` body (DY-REFL)
 
     # -- diagnostics / lookup --
     def _diag(self, code, message, node=None):
@@ -487,6 +526,11 @@ class Checker:
         if isinstance(node, A.PathType) and not node.args \
                 and not getattr(node, "square_args", []):
             return node.name  # const binder (e.g. the `N` in `Array[T, N]`)
+        if isinstance(node, A.SuccTypeArg):
+            inner = self._const_term(node.inner, want_name)
+            if isinstance(inner, int):
+                return inner + 1
+            return f"Succ({inner})"
         self._diag("TYPE_MISMATCH",
                    f"index term in {want_name} must be a const-expr "
                    f"(integer literal or binder; NOVA-I001)", node)
@@ -535,6 +579,58 @@ class Checker:
         shape = self._shape_of(nodes[1], name == "Tensor", f"{name}[..]")
         return Ty(kind, (elem,), shape=shape)
 
+    def _dyn_ty_of(self, texpr: A.DynType, genv) -> Ty:
+        """`dyn Trait` conversion (DY-DYN): exactly one fully-applied
+        trait; multi-trait/bare forms are E-DYN004 and a dyn-ineligible
+        trait (associated type, generic method, by-value Self) E-DYN005."""
+        if texpr.trait_ref is None or texpr.extra_traits:
+            self._diag("E-DYN004",
+                       "malformed `dyn` type: exactly one trait is required "
+                       "(no bare `dyn`, no `dyn A + B`; E-DYN004)", texpr)
+            if texpr.trait_ref is None:
+                return Ty("dyn", (), name="")
+        ref = texpr.trait_ref
+        trait_name = ref.name if isinstance(ref, A.PathType) else None
+        if trait_name is None:
+            self._diag("E-DYN004", "malformed `dyn` type (E-DYN004)", texpr)
+            return Ty("dyn", (), name="")
+        tinfo = self.traits.get(trait_name)
+        if tinfo is None:
+            self._diag("UNKNOWN_TRAIT",
+                       f"unknown trait {trait_name!r} in `dyn` type", texpr)
+            return Ty("dyn", (), name=trait_name)
+        arg_nodes = list(getattr(ref, "args", []) or [])
+        if tinfo.generics and len(arg_nodes) != len(tinfo.generics):
+            self._diag("E-DYN004",
+                       f"`dyn {trait_name}` must be fully applied "
+                       f"({len(tinfo.generics)} trait argument(s)); E-DYN004",
+                       texpr)
+        if tinfo.assoc_names:
+            self._diag("E-DYN005",
+                       f"trait {trait_name!r} is not dyn-eligible: it "
+                       f"declares associated type(s) {list(tinfo.assoc_names)} "
+                       f"(E-DYN005)", texpr)
+        else:
+            for mname, (mdecl, _msig) in tinfo.methods.items():
+                def _is_self(texpr2):
+                    return isinstance(texpr2, A.PathType) \
+                        and texpr2.name == "Self"
+                bad = None
+                if mdecl.generics:
+                    bad = "a generic method"
+                elif mdecl.has_receiver and not mdecl.receiver_ref:
+                    bad = "a by-value `self` receiver"
+                elif _is_self(mdecl.ret) or any(
+                        _is_self(p.ty) for p in mdecl.params):
+                    bad = "a by-value `Self` parameter/return"
+                if bad:
+                    self._diag("E-DYN005",
+                               f"trait {trait_name!r} is not dyn-eligible: "
+                               f"method {mname!r} has {bad} (E-DYN005)", texpr)
+                    break
+        return Ty("dyn", tuple(self._ty_of(a, genv) for a in arg_nodes),
+                  name=trait_name)
+
     def _ty_of(self, texpr, genv=None) -> Ty:
         if genv is None:
             genv = self._genv
@@ -552,6 +648,10 @@ class Checker:
             self_ty = self._ty_of(texpr.self_ty, genv)
             trait_name = texpr.trait_ref.name if isinstance(texpr.trait_ref, A.PathType) else None
             return self._resolve_projection(self_ty, trait_name, texpr.assoc, texpr)
+        if isinstance(texpr, A.DynType):
+            return self._dyn_ty_of(texpr, genv)
+        if isinstance(texpr, A.SuccTypeArg):
+            return UNKNOWN  # const index term: only meaningful inside a shape
         if isinstance(texpr, A.PathType):
             name = texpr.name
             segments = tuple(getattr(texpr, "segments", ()) or ())
@@ -610,6 +710,24 @@ class Checker:
                     self._diag("TYPE_MISMATCH",
                                f"type {name!r} takes no type arguments", texpr)
                 return _named(name)
+            if name == "TypeId":
+                if arg_nodes:
+                    self._diag("E-DYN012",
+                               "`TypeId` is not generic (write "
+                               "`type_id<T>()`; E-DYN012)", texpr)
+                return _named("TypeId")
+            if name in self.aliases:
+                generics, target = self.aliases[name]
+                if len(arg_nodes) != len(generics):
+                    self._diag("TYPE_MISMATCH",
+                               f"type alias {name!r} takes {len(generics)} "
+                               f"type argument(s), got {len(arg_nodes)}", texpr)
+                    args = tuple(self._ty_of(a, genv) for a in arg_nodes)
+                    env = dict(zip(generics, args))
+                    return _subst_ty(target, env, unknown_unbound=True)
+                env = dict(zip(generics,
+                               (self._ty_of(a, genv) for a in arg_nodes)))
+                return _subst_ty(target, env, unknown_unbound=True)
             if name in ("Shared", "Sealed", "SendOwner", "Cell") \
                     and len(arg_nodes) == 1:
                 return _named(name, (self._ty_of(arg_nodes[0], genv),))
@@ -734,7 +852,8 @@ class Checker:
                            f"(GRAMMAR.md §3.2)", decl)
         return _Sig(params, self._ty_of(decl.ret, genv),
                     frozenset(a for a in decl.effects if a in KNOWN_EFFECTS),
-                    getattr(decl, "has_effect_set", True))
+                    getattr(decl, "has_effect_set", True),
+                    tuple(getattr(decl, "generics", []) or ()))
 
     # -- declaration registration --
     def _head_key(self, ty: Ty) -> str:
@@ -750,6 +869,8 @@ class Checker:
             return "Option"
         if ty.kind == "param":
             return ty.name
+        if ty.kind == "dyn":
+            return f"dyn {ty.name}"
         return {"int": "i64", "bool": "Bool", "str": "str", "char": "char",
                 "float": "f64", "tuple": "tuple", "unit": "Unit",
                 "handle": "Handle", "chan": "Chan", "array": "Array",
@@ -845,6 +966,26 @@ class Checker:
     def _convert_type_decls(self, decls):
         """Convert struct fields / enum payloads now that impl headers and
         associated bindings exist for projection resolution."""
+        # Type aliases (DY-ID): shells above already know struct/enum names,
+        # so alias targets convert against them by name.
+        for d in decls:
+            if not isinstance(d, A.TypeAliasDecl):
+                continue
+            if d.name in _REDECLARED_BUILTIN_TYPES:
+                self._diag("E-DYN002",
+                           f"builtin type name {d.name!r} may not be "
+                           f"redeclared (E-DYN002 / DY-BAN)", d)
+                continue
+            if d.name in self.structs or d.name in self.enums \
+                    or d.name in self.traits or d.name in self.aliases \
+                    or d.name in self._BUILTIN_TYPE_NAMES:
+                self._diag("DUPLICATE_DECL",
+                           f"type alias {d.name!r} conflicts with an "
+                           f"existing declaration", d)
+                continue
+            genv = self._param_env(d.generics)
+            self.aliases[d.name] = (tuple(d.generics),
+                                    self._ty_of(d.target, genv))
         for name, (_gens, _fields, d) in list(self.structs.items()):
             genv = self._param_env(d.generics)
             seen, fields = set(), []
@@ -924,6 +1065,9 @@ class Checker:
             "AttemptsErr": ((), [U("Io")]),
             "UnitErr": ((), [U("Stop")]),
             "Utf8Error": ((), [U("Invalid")]),
+            # Nat index patterns (IX-PAT): comptime `match` on a Nat binder
+            # covers `.Zero` / `.Succ(_)`; registered so coverage works.
+            "Nat": ((), [U("Zero"), T("Succ", (_named("Nat"),))]),
         }
         for name, (generics, variants) in enums.items():
             if name not in self.structs and name not in self.enums:
@@ -1095,6 +1239,58 @@ class Checker:
                                f"defines {mname!r}, which the trait does not declare",
                                impl.methods[mname])
 
+    def _collect_call_names(self, node, out):
+        """All bare/path call target names in an AST subtree."""
+        if isinstance(node, A.Call):
+            callee = node.callee
+            if isinstance(callee, A.Var):
+                out.add(callee.name)
+        if isinstance(node, list):
+            for item in node:
+                self._collect_call_names(item, out)
+            return
+        for attr in getattr(node, "__dict__", {}).values():
+            if isinstance(attr, (list, tuple)):
+                for item in attr:
+                    self._collect_call_names(item, out)
+            elif hasattr(attr, "__dict__"):
+                self._collect_call_names(attr, out)
+
+    def _check_wcet_graph(self, decls):
+        """WCET tiers (TC-V1): the annotated call graph must be acyclic --
+        recursion (direct or mutual) in either annotated tier is rejected.
+        Budgets themselves are parse-dropped measurements in this skeleton
+        (structural sums over branches are not modelled)."""
+        annotated = {}
+        for d in decls:
+            if isinstance(d, A.FnDecl) and getattr(d, "wcet", None):
+                annotated.setdefault(d.name, d)
+        if not annotated:
+            return
+        graph = {}
+        for name, d in annotated.items():
+            calls: set = set()
+            self._collect_call_names(d.body, calls)
+            graph[name] = calls & set(annotated)
+        # A fn is cyclic when it can reach itself through annotated calls.
+        for name, d in annotated.items():
+            seen, stack = set(), list(graph.get(name, ()))
+            cyclic = name in stack
+            while stack and not cyclic:
+                cur = stack.pop()
+                if cur == name:
+                    cyclic = True
+                    break
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                stack.extend(graph.get(cur, ()))
+            if cyclic:
+                self._diag("WCET_CYCLE",
+                           f"wcet-annotated fn {name!r} is recursive: the "
+                           f"annotated call graph must be acyclic "
+                           f"(timers.md TC-V1, NOVA-T007)", d)
+
     # -- entry point --
     def check_program(self, decls) -> list[Diagnostic]:
         decls = list(decls)
@@ -1116,6 +1312,7 @@ class Checker:
             genv = self._param_env(getattr(d, "generics", []) or [])
             self.sigs[d.name] = self._sig_of_decl(d, genv)
             checked.append(d)
+        self._check_wcet_graph(decls)
         # Only the first decl per name is checked: a duplicate's body was
         # already rejected above, and checking it against the first decl's
         # signature would mask/fabricate its effect diagnostics.
@@ -1149,13 +1346,21 @@ class Checker:
     def _check_fn_body(self, decl, sig, display_name, self_binding, genv, current_trait):
         self._fn_name, self._ret_ty = display_name, sig.ret
         saved_genv, saved_trait = self._genv, self._current_trait
+        saved_comptime = self._comptime_ctx
         self._genv, self._current_trait = dict(genv or {}), current_trait
+        self._comptime_ctx = bool(getattr(decl, "comptime", False))
         self._declared, self._inferred = sig.effects, set()
         initial = {}
         if self_binding is not None:
             initial["self"] = self_binding
         for name, mutable, ty in sig.params:
             initial[name] = _Binding(ty, mutable)
+        if self._comptime_ctx:
+            # IX-PAT: a comptime fn may `match` a Nat index binder; bind
+            # generic names as Nat values in comptime bodies only (a
+            # runtime match on the erased binder stays UNKNOWN_NAME).
+            for gname in getattr(decl, "generics", []) or []:
+                initial.setdefault(gname, _Binding(_named("Nat"), False))
         self.scopes = [initial]
         self.borrows, self._temps, self._loop_depth = {}, [], 0
         self._spawn_depth = 0
@@ -1185,6 +1390,7 @@ class Checker:
                            f"add {atom} to the effect set", decl)
         self.scopes = []
         self._genv, self._current_trait = saved_genv, saved_trait
+        self._comptime_ctx = saved_comptime
 
     def _tail_diverges(self, tail) -> bool:
         if isinstance(tail, (A.Scope, A.BlockExpr)):
@@ -1329,9 +1535,20 @@ class Checker:
             ty = self._check_expr(stmt.value, want)
         if want is not None:
             if not _unifies(ty, want):
-                self._diag("TYPE_MISMATCH",
-                           f"let {stmt.name!r}: initializer type {ty} != annotated {want}",
-                           stmt)
+                code = self._erasure_mismatch_code(ty, want)
+                if code == "E-DYN003":
+                    self._diag(code,
+                               f"let {stmt.name!r}: implicit erasure to "
+                               f"Erased (write `.erased()`; E-DYN003)", stmt)
+                elif code == "E-DYN006":
+                    self._diag(code,
+                               f"let {stmt.name!r}: implicit creation of "
+                               f"`dyn` trait object (write `as dyn ..`; "
+                               f"E-DYN006)", stmt)
+                else:
+                    self._diag("TYPE_MISMATCH",
+                               f"let {stmt.name!r}: initializer type {ty} != annotated {want}",
+                               stmt)
             ty = want if want.kind != "unknown" else ty
         const_str = stmt.value.value if isinstance(stmt.value, A.StrLit) else None
         if pattern is None:
@@ -1408,8 +1625,14 @@ class Checker:
                            f"cannot assign to {place.name!r} while it is borrowed", place)
                 return
             if not _unifies(value_ty, bind.ty):
-                self._diag("TYPE_MISMATCH",
-                           f"assignment type {value_ty} != {bind.ty} for {place.name!r}", stmt)
+                code = self._erasure_mismatch_code(value_ty, bind.ty)
+                if code in ("E-DYN003", "E-DYN006"):
+                    self._diag(code,
+                               f"assignment to {place.name!r} crosses into "
+                               f"an erasure type implicitly ({code})", stmt)
+                else:
+                    self._diag("TYPE_MISMATCH",
+                               f"assignment type {value_ty} != {bind.ty} for {place.name!r}", stmt)
             bind.const_str = stmt.value.value \
                 if isinstance(stmt.value, A.StrLit) else None
             self._consumed.discard(place.name)
@@ -1503,6 +1726,22 @@ class Checker:
             ty = self._deref_ty(ty.args[0])
         if ty.kind == "unknown" or ty.kind == "param":
             return UNKNOWN
+        if ty.kind == "reflect":
+            # DY-REFL descriptor surface (schematic): `.name` is the
+            # pinned field; other descriptor fields stay unknown here.
+            return STR if field_name == "name" else UNKNOWN
+        if ty.kind == "named" and ty.name == "Erased":
+            self._diag("E-DYN005",
+                       f"field access {field_name!r} on Erased (erased "
+                       f"values expose only casts / type_id(); E-DYN005)",
+                       node)
+            return None
+        if ty.kind == "dyn":
+            self._diag("E-DYN005",
+                       f"field access {field_name!r} through `dyn "
+                       f"{ty.name}` (only the trait's methods are "
+                       f"callable; E-DYN005)", node)
+            return None
         if ty.kind == "named" and ty.name in self.structs:
             env = self._struct_env(ty.name, ty)
             for fname, fty in self.structs[ty.name][1]:
@@ -1997,6 +2236,78 @@ class Checker:
         return _result(Ty("alloc", (payload,), name=expr.domain),
                        _named("AllocError"))
 
+    # -- dynamic erasure helpers (spec/dynamic.md DY-*) --
+    @staticmethod
+    def _is_erased_ty(ty: Ty) -> bool:
+        ty = ty.args[0] if ty.kind == "ref" and ty.args else ty
+        return ty.kind == "named" and ty.name == "Erased"
+
+    @staticmethod
+    def _is_dyn_ty(ty: Ty) -> bool:
+        ty = ty.args[0] if ty.kind == "ref" and ty.args else ty
+        return ty.kind == "dyn"
+
+    @classmethod
+    def _is_erasure_ty(cls, ty: Ty) -> bool:
+        return cls._is_erased_ty(ty) or cls._is_dyn_ty(ty)
+
+    def _erasure_mismatch_code(self, actual: Ty, want: Ty):
+        """E-DYN003/E-DYN006 when a conversion crosses into an erasure
+        type implicitly (ascription without `.erased()` / `as dyn`)."""
+        w = self._deref_ty(want)
+        a = self._deref_ty(actual)
+        if w.kind == "named" and w.name == "Erased" \
+                and not (a.kind == "named" and a.name == "Erased"):
+            return "E-DYN003"
+        if w.kind == "dyn" and a.kind != "dyn":
+            return "E-DYN006"
+        return None
+
+    def _implements_trait(self, concrete: Ty, trait_name: str,
+                          trait_arg_tys=()) -> bool:
+        """True when some impl of `trait_name` (with unifying trait args)
+        captures `concrete` as its Self type."""
+        for impl in self.impls:
+            if impl.trait_name != trait_name or impl.duplicate:
+                continue
+            ok = True
+            for wa, ga in zip(trait_arg_tys, impl.trait_arg_tys):
+                if not _unifies(wa, ga):
+                    ok = False
+                    break
+            if ok and _capture_ty(impl.self_template, concrete, {}):
+                return True
+        return False
+
+    def _dyn_upcast_ok(self, src: Ty, target: Ty) -> bool:
+        """Plain-`as` dyn lattice (DY-CAST 4.4): concrete -> `dyn Trait`
+        needs the impl; `dyn Sub` -> `dyn Super` needs Sub == Super or a
+        declared supertrait chain. Unknown/param sides stay permissive."""
+        s = self._deref_ty(src)
+        t = self._deref_ty(target)
+        if s.kind in ("unknown", "param") or t.kind in ("unknown", "param"):
+            return True
+        if s.kind == "dyn":
+            if s.name == t.name:
+                return True
+            seen, stack = set(), [s.name]
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                tinfo = self.traits.get(cur)
+                node = tinfo.node if tinfo else None
+                for sup in (getattr(node, "supertraits", []) or []):
+                    if isinstance(sup, A.PathType):
+                        if sup.name == t.name:
+                            return True
+                        stack.append(sup.name)
+            return False
+        if s.kind == "named" and s.name == "Erased":
+            return False
+        return self._implements_trait(s, t.name, t.args)
+
     # -- Display (spec/text.md TX-DISP) --
     def _is_bytes_ty(self, ty: Ty) -> bool:
         while ty is not None and ty.kind == "ref" and ty.args:
@@ -2094,6 +2405,10 @@ class Checker:
             return self._check_unary(expr)
         if isinstance(expr, A.Binary):
             return self._check_binary(expr)
+        if isinstance(expr, A.Cast):
+            return self._check_cast(expr, expected)
+        if isinstance(expr, A.Closure):
+            return self._check_closure_value(expr, expected)
         if isinstance(expr, A.Call):
             return self._check_call(expr, expected)
         if isinstance(expr, A.Field):
@@ -2122,11 +2437,72 @@ class Checker:
                 self._scope_depth -= 1
         if isinstance(expr, A.Spawn):
             self._inferred |= SPAWN_EFFECTS
+            # A spawned task captures by move: reading a place that is
+            # still borrowed in the sender sends it cross-task while a
+            # live borrow is retained (ALLOC-illegal-09 / AL-M1).
+            borrowed_roots = {r for r, v in self.borrows.items() if v}
+            if borrowed_roots:
+                nodes = []
+                self._walk_ast(expr.body, nodes)
+                local_names: set = set()
+
+                def _pat_names(pat):
+                    if isinstance(pat, A.BindingPat):
+                        local_names.add(pat.name)
+                    elif isinstance(pat, A.AtPat):
+                        local_names.add(pat.name)
+                        _pat_names(pat.inner)
+                    elif isinstance(pat, A.ModePat):
+                        _pat_names(pat.inner)
+                    elif isinstance(pat, A.TuplePat):
+                        for e in pat.elems:
+                            _pat_names(e)
+                    elif isinstance(pat, A.CtorPat):
+                        for e in (pat.args or []):
+                            _pat_names(e)
+                        for _n, e in (pat.fields or []):
+                            _pat_names(e)
+                    elif isinstance(pat, A.StructPat):
+                        for _n, e in pat.fields:
+                            _pat_names(e)
+
+                for n in nodes:
+                    if isinstance(n, A.Let):
+                        if n.name:
+                            local_names.add(n.name)
+                        _pat_names(getattr(n, "pattern", None))
+                    elif isinstance(n, A.For):
+                        _pat_names(n.pattern)
+                    elif isinstance(n, A.MatchArm):
+                        for p in n.patterns:
+                            _pat_names(p)
+                    elif isinstance(n, A.Closure):
+                        local_names.update(n.params)
+                reported = set()
+                for n in nodes:
+                    if isinstance(n, A.Var) and n.name in borrowed_roots \
+                            and n.name not in local_names \
+                            and n.name not in reported:
+                        reported.add(n.name)
+                        self._diag("BORROW_CONFLICT",
+                                   f"spawn captures {n.name!r} while a "
+                                   f"live borrow of it is retained in the "
+                                   f"sender (sendowner-aliased-send; "
+                                   f"AL-M1)", n)
             self._spawn_depth += 1
             try:
-                self._check_block(expr.body)
+                body_ty = self._check_block(expr.body)
             finally:
                 self._spawn_depth -= 1
+            # Unannotated spawn stays the permissive UNKNOWN handle, but
+            # a declared `Handle<T>` annotation pins the body payload
+            # (ALLOC-illegal-05: TaskScope backing typed as Shared).
+            exp = self._deref_ty(expected) if expected is not None else None
+            if exp is not None and exp.kind == "handle" and exp.args \
+                    and not _unifies(body_ty, exp.args[0]):
+                self._diag("TYPE_MISMATCH",
+                           f"spawn body type {body_ty} != declared "
+                           f"Handle payload {exp.args[0]}", expr)
             return UNKNOWN  # Handle<T>: payload type not tracked (skeleton)
         if isinstance(expr, A.BlockExpr):
             return self._check_block(expr.block, expected)
@@ -2244,6 +2620,13 @@ class Checker:
             if expr.name.startswith("SLOT_") \
                     and expr.name[5:].isdigit():
                 return _named("WatchdogSlot")  # watchdog slot const
+            if expr.name == "reflect" \
+                    and getattr(expr, "type_args", None):
+                if not self._comptime_ctx:
+                    self._diag("E-DYN010",
+                               "`reflect<T>` outside a `comptime fn` is "
+                               "runtime reflection (E-DYN010)", expr)
+                return Ty("reflect", (self._ty_of(expr.type_args[0]),))
             self._diag("UNKNOWN_NAME", f"unbound name {expr.name!r}", expr)
             return UNKNOWN
         if expr.name in self._consumed:
@@ -2254,6 +2637,201 @@ class Checker:
             self._diag("BORROW_CONFLICT",
                        f"cannot read {expr.name!r} while it is &mut-borrowed", expr)
         return bind.ty
+
+    # -- casts (spec/dynamic.md DY-CAST) --
+    def _check_cast(self, expr: A.Cast, expected=None) -> Ty:
+        target_ty = self._ty_of(expr.target)
+        src_ty = self._check_expr(expr.expr)
+        if isinstance(expr.expr, A.Cast):
+            self._diag("E-DYN008",
+                       "casts do not chain (bind the intermediate value; "
+                       "E-DYN008)", expr)
+        op = expr.op
+        if op == "unsafe_cast":
+            self._diag("E-DYN011",
+                       "`unsafe_cast` is unavailable in v1: every downcast "
+                       "is checked (E-DYN011)", expr)
+            return target_ty
+        src_erased = self._is_erasure_ty(src_ty)
+        src_known = src_erased or src_ty.kind not in ("unknown", "param")
+        # A ref-to-erasure source counts as erased; a bare unknown/param
+        # stays permissive (skeleton recovery, no cascade).
+        if op == "is":
+            if src_known and not src_erased:
+                self._diag("E-DYN008",
+                           "`is` needs an erased source (Erased/dyn); "
+                           "erase explicitly first (E-DYN008)", expr)
+            return BOOL
+        if op in ("as?", "as!"):
+            t_deref = self._deref_ty(target_ty)
+            if t_deref.kind == "named" and t_deref.name == "Erased":
+                self._diag("E-DYN008",
+                           "`as?`/`as!` target may not be `Erased` "
+                           "(already erased; E-DYN008)", expr)
+            if src_known and not src_erased:
+                self._diag("E-DYN008",
+                           f"`{op}` needs an erased source (Erased/dyn); "
+                           f"erase explicitly first (E-DYN008)", expr)
+            if op == "as!":
+                self._inferred.add("panic")
+            payload = target_ty
+            return _option(payload) if op == "as?" else payload
+        # Plain `as`: numeric conversion or a dyn upcast only (DY-CAST 4.4).
+        t_deref = self._deref_ty(target_ty)
+        if t_deref.kind == "dyn":
+            if self._is_erased_ty(src_ty) and not self._is_dyn_ty(src_ty):
+                self._diag("E-DYN007",
+                           "plain `as` from `Erased` to `dyn` is a "
+                           "downcast/cross-cast (use `as?`/`as!`; E-DYN007)",
+                           expr)
+            elif src_known and not self._dyn_upcast_ok(src_ty, target_ty):
+                s = self._deref_ty(src_ty)
+                if s.kind == "dyn":
+                    self._diag("E-DYN007",
+                               f"plain `as` from `dyn {s.name}` to "
+                               f"`{target_ty}` is a cross-cast (use "
+                               f"`as?`/`as!`; E-DYN007)", expr)
+                else:
+                    self._diag("TYPE_MISMATCH",
+                               f"{s} does not implement trait "
+                               f"{t_deref.name!r} for `as dyn` upcast", expr)
+            # `&T as dyn Trait` keeps the borrow: result is `&dyn Trait`.
+            if src_ty.kind == "ref" and target_ty.kind != "ref":
+                return _ref(src_ty.mutable, target_ty)
+            return target_ty
+        if src_erased:
+            self._diag("E-DYN007",
+                       "plain `as` never downcasts from an erased source "
+                       "(use `as?` or `as!`; E-DYN007)", expr)
+            return target_ty
+        if t_deref.kind == "named" and t_deref.name == "Erased":
+            self._diag("E-DYN003",
+                       "plain `as` does not create an `Erased` (write "
+                       "`.erased()`; E-DYN003)", expr)
+            return target_ty
+        numeric = ("int", "float")
+        s_deref = self._deref_ty(src_ty)
+        if s_deref.kind in numeric and t_deref.kind in numeric:
+            return target_ty
+        if _unifies(src_ty, target_ty):
+            return src_ty  # identity `as` (target == source type)
+        self._diag("TYPE_MISMATCH",
+                   f"plain `as` is numeric conversion or a `dyn` upcast "
+                   f"only (got {src_ty} as {target_ty}; E-DYN007)", expr)
+        return target_ty
+
+    def _check_closure_body(self, node: A.Closure, param_tys) -> Ty:
+        """Check a pipe-closure body with its params bound; `return`
+        refers to the closure (a Result-shaped slot so `?` inside stays
+        permissive), effects propagate to the enclosing fn."""
+        saved_ret, saved_name = self._ret_ty, self._fn_name
+        saved_loop = self._loop_depth
+        self._ret_ty = _result(UNKNOWN, UNKNOWN)
+        self._fn_name = f"closure{{...}}"
+        self._loop_depth = 0
+        muts = list(getattr(node, "param_mutable", []) or [])
+        scope = {}
+        for i, pname in enumerate(node.params):
+            ty = param_tys[i] if i < len(param_tys) else UNKNOWN
+            scope[pname] = _Binding(ty, muts[i] if i < len(muts) else False)
+        self.scopes.append(scope)
+        try:
+            body = node.body
+            if isinstance(body, A.BlockStmt):
+                return self._check_block(body)
+            if isinstance(body, A.BlockExpr):
+                return self._check_block(body.block)
+            return self._check_expr(body)
+        finally:
+            self.scopes.pop()
+            self._ret_ty, self._fn_name = saved_ret, saved_name
+            self._loop_depth = saved_loop
+
+    def _check_closure_value(self, expr: A.Closure, expected=None) -> Ty:
+        """Standalone pipe closure used as an fn value."""
+        param_tys = [self._ty_of(t) if t is not None else UNKNOWN
+                     for t in (getattr(expr, "param_tys", []) or [])]
+        while len(param_tys) < len(expr.params):
+            param_tys.append(UNKNOWN)
+        ret = self._check_closure_body(expr, param_tys)
+        return Ty("closure", tuple(param_tys) + (ret,))
+
+    def _walk_ast(self, node, out):
+        """Collect every AST node in a subtree into `out` (pre-order)."""
+        if node is None:
+            return
+        if isinstance(node, list):
+            for item in node:
+                self._walk_ast(item, out)
+            return
+        if hasattr(node, "__dict__"):
+            out.append(node)
+            for attr in node.__dict__.values():
+                self._walk_ast(attr, out)
+
+    @staticmethod
+    def _place_root(place):
+        while isinstance(place, (A.Field, A.Index)):
+            place = place.base if isinstance(place, A.Field) else place.obj
+        if isinstance(place, A.Unary) and place.op == "*":
+            return Checker._place_root(place.operand)
+        return place.name if isinstance(place, A.Var) else None
+
+    def _check_par_closure(self, node: A.Closure, elem_ty: Ty, expr) -> Ty:
+        """Trailing pipe closure as a par element fn: param 1 is the
+        element type; body effects must stay ParallelSafe and the body
+        may not mutate captured places or ask actors (parallel.md §6)."""
+        param_tys = []
+        ann_tys = list(getattr(node, "param_tys", []) or [])
+        for i in range(len(node.params)):
+            ann = ann_tys[i] if i < len(ann_tys) else None
+            aty = self._ty_of(ann) if ann is not None else (
+                elem_ty if i == 0 else UNKNOWN)
+            if i == 0 and ann is not None and not _unifies(aty, elem_ty):
+                self._diag("TYPE_MISMATCH",
+                           f"element closure parameter type {aty} != "
+                           f"`on:` element type {elem_ty}", node)
+            param_tys.append(aty)
+        # Capture-mutation scan (before body checking binds params):
+        # an assignment whose root is neither a closure param nor
+        # let-bound inside the body mutates an outer capture.
+        nodes: list = []
+        self._walk_ast(node.body, nodes)
+        local_names = set(node.params)
+        for n in nodes:
+            if isinstance(n, A.Let):
+                if n.name:
+                    local_names.add(n.name)
+                if isinstance(getattr(n, "pattern", None), A.BindingPat):
+                    local_names.add(n.pattern.name)
+            elif isinstance(n, A.Closure):
+                local_names.update(n.params)
+        for n in nodes:
+            if isinstance(n, A.Assign):
+                root = self._place_root(n.place)
+                if root is not None and root not in local_names \
+                        and self._lookup(root) is not None:
+                    self._diag("TYPE_MISMATCH",
+                               f"element closure mutates captured "
+                               f"{root!r} (immutable captures only; "
+                               f"parallel.md §6)", n)
+            elif isinstance(n, A.Call) and isinstance(n.callee, A.Var) \
+                    and n.callee.name == "ask":
+                nodes_ask = n
+                self._diag("TYPE_MISMATCH",
+                           "element closure calls `ask` (sync from a "
+                           "non-join source is not ParallelSafe; "
+                           "parallel.md §6)", nodes_ask)
+        before = set(self._inferred)
+        ret = self._check_closure_body(node, param_tys)
+        bad = sorted((self._inferred - before)
+                     - {"alloc", "panic", "Suspend", "sync", "ThreadSpawn"})
+        if bad:
+            self._diag("TYPE_MISMATCH",
+                       f"element closure is not ParallelSafe: effect(s) "
+                       f"{bad} outside {{alloc, panic}} + nested-join "
+                       f"(parallel.md §6)", node)
+        return ret
 
     def _check_unary(self, expr: A.Unary) -> Ty:
         if expr.op == "*":
@@ -2282,6 +2860,16 @@ class Checker:
         op = expr.op
         lt = self._check_expr(expr.left)
         rt = self._check_expr(expr.right)
+        if self._is_erased_ty(lt) or self._is_erased_ty(rt):
+            # DY-ERASED: no arithmetic/equality on Erased values (compare
+            # TypeIds instead); likewise dyn values expose methods only.
+            if op in ("==", "!=") or op not in ("&&", "||"):
+                self._diag("E-DYN005",
+                           f"operation {op!r} on an Erased value (only "
+                           f"casts / type_id() are permitted; E-DYN005)",
+                           expr)
+                return BOOL if op in ("==", "!=", "<", "<=", ">", ">=",
+                                      "&&", "||") else UNKNOWN
         if op in ("&&", "||"):
             if not (_unifies(lt, BOOL) and _unifies(rt, BOOL)):
                 self._diag("TYPE_MISMATCH", f"'{op}' needs Bool operands, got {lt} and {rt}", expr)
@@ -2337,12 +2925,106 @@ class Checker:
                                    f"argument {pname!r} of {display}: type {aty} != {want}",
                                    expr)
                 elif not _unifies(aty, pty):
-                    self._diag("TYPE_MISMATCH",
-                               f"argument {pname!r} of {display}: type {aty} != {pty}", expr)
+                    code = self._erasure_mismatch_code(aty, pty)
+                    if code == "E-DYN003":
+                        self._diag(code,
+                                   f"argument {pname!r} of {display}: "
+                                   f"implicit erasure to Erased (write "
+                                   f"`.erased()`; E-DYN003)", expr)
+                    elif code == "E-DYN006":
+                        self._diag(code,
+                                   f"argument {pname!r} of {display}: "
+                                   f"implicit `dyn` creation (write "
+                                   f"`as dyn ..`; E-DYN006)", expr)
+                    else:
+                        self._diag("TYPE_MISMATCH",
+                                   f"argument {pname!r} of {display}: type {aty} != {pty}", expr)
             env.update(capture_env)
         self._inferred |= sig.effects
         return _subst_ty(sig.ret, env, unknown_unbound=True) \
             if _contains_param(sig.ret) else sig.ret
+
+    def _check_erasure_method(self, base_ty, name, expr, callee):
+        """`.erased()` / `.type_id()` (DY-ERASED/DY-ID). Returns the result
+        type, or None when this is not an erasure method call."""
+        pairs = self._arg_pairs(expr.args)
+        if name == "type_id":
+            if pairs:
+                for _l, a in pairs:
+                    self._check_expr(a)
+                self._diag("ARITY",
+                           f"type_id() takes no arguments, got {len(pairs)}",
+                           expr)
+            return _named("TypeId")
+        # `.erased()`: the only creation form for Erased.
+        meta = self._method_base_ty(base_ty)
+        if pairs:
+            for _l, a in pairs:
+                self._check_expr(a)
+            self._diag("ARITY",
+                       f"erased() takes no arguments, got {len(pairs)}", expr)
+        if self._is_erasure_ty(base_ty):
+            self._diag("E-DYN003",
+                       "`.erased()` on an already-erased value (no "
+                       "re-erasure; E-DYN003)", expr)
+            return base_ty
+        borrowed = base_ty.kind == "ref"
+        if not borrowed and meta.kind == "named" \
+                and meta.name in self.structs:
+            # E-DYN009: an owned erasure of a struct whose fields reach a
+            # borrowed view (Str / &T) would dangle.
+            def _reaches_borrowed(ty, seen=()):
+                if ty.kind in ("unknown", "param"):
+                    return False
+                if ty.kind in ("str", "ref"):
+                    return True
+                if ty.kind == "named" and ty.name in self.structs \
+                        and ty.name not in seen:
+                    return any(_reaches_borrowed(t, seen + (ty.name,))
+                               for _n, t in self.structs[ty.name][1])
+                return any(_reaches_borrowed(a, seen) for a in ty.args)
+            if any(_reaches_borrowed(t)
+                   for _n, t in self.structs[meta.name][1]):
+                self._diag("E-DYN009",
+                           f"owned `.erased()` of {meta.name} would box a "
+                           f"borrowed-region field (erase the borrowed "
+                           f"form instead; E-DYN009)", expr)
+        erased_ty = _named("Erased")
+        if borrowed:
+            return _ref(base_ty.mutable, erased_ty)
+        return erased_ty
+
+    def _check_dyn_method(self, head_ty, base_ty, callee, expr):
+        """Single-trait dispatch on a `dyn Trait` receiver (DY-DYN):
+        only the trait's declared methods, charged with their effects."""
+        tinfo = self.traits.get(head_ty.name)
+        if tinfo is None:
+            for _l, a in self._arg_pairs(expr.args):
+                self._check_expr(a)
+            self._diag("UNKNOWN_TRAIT",
+                       f"unknown trait {head_ty.name!r} in `dyn` dispatch",
+                       callee)
+            return UNKNOWN
+        found = tinfo.methods.get(callee.name)
+        if found is None:
+            for _l, a in self._arg_pairs(expr.args):
+                self._check_expr(a)
+            self._diag("E-DYN005",
+                       f"`dyn {head_ty.name}` has no method "
+                       f"{callee.name!r} (only the trait's methods are "
+                       f"callable; E-DYN005)", callee)
+            return UNKNOWN
+        _mdecl, sig = found
+        env: dict = {}
+        for gname, aty in zip(tinfo.generics, head_ty.args):
+            env[gname] = aty
+        exp_params = [_subst_ty(pty, env, unknown_unbound=True)
+                      for _n, _m, pty in sig.params]
+        arg_tys = [self._check_expr(a, exp_params[i]
+                                    if i < len(exp_params) else None)
+                   for i, (_l, a) in enumerate(self._arg_pairs(expr.args))]
+        return self._finish_call(sig, callee.name, arg_tys, expr, env,
+                                 dict(env))
 
     def _builtin_method_ty(self, meta_ty: Ty, name: str, expr, callee):
         """Skeleton builtin methods (Option queries/extractors, Vec/Cell,
@@ -2406,7 +3088,8 @@ class Checker:
                            f"Vec.get index must be i64, got {ity}", expr)
             return self._element_ty(meta_ty)
         if name == "len" and meta_ty.kind in ("array", "tensor", "vec",
-                                              "bytes", "str"):
+                                              "bytes", "str", "unknown",
+                                              "param"):
             arity(0)
             return INT
         if name == "is_empty" and meta_ty.kind in ("array", "tensor", "vec",
@@ -2662,7 +3345,9 @@ class Checker:
                        f"{name} takes one element function", extra)
         fn_node = positional[-1]
         ret = UNKNOWN
-        if isinstance(fn_node, A.Var) and fn_node.name in self.sigs \
+        if isinstance(fn_node, A.Closure):
+            ret = self._check_par_closure(fn_node, elem_in, expr)
+        elif isinstance(fn_node, A.Var) and fn_node.name in self.sigs \
                 and self._lookup(fn_node.name) is None:
             fsig = self.sigs[fn_node.name]
             bad = sorted(fsig.effects -
@@ -2907,6 +3592,49 @@ class Checker:
         if name in ("now", "remaining", "effective_deadline", "is_cancelled",
                     "advance_fake_clock", "watchdog"):
             return self._check_timer_builtin(name, pairs, expr)
+        if name == "cons":
+            # IX-OPS: `cons(x, xs)` prepends, result index Succ(xs index).
+            positional = [a for l, a in pairs if l is None]
+            for l, a in pairs:
+                if l is not None:
+                    self._check_expr(a)
+            if len(positional) != 2:
+                self._diag("ARITY",
+                           f"cons takes 2 arguments, got {len(positional)}",
+                           expr)
+                for a in positional:
+                    self._check_expr(a)
+                return UNKNOWN
+            seq = self._method_base_ty(self._check_expr(positional[1]))
+            elem = self._element_ty(seq)
+            xty = self._check_expr(positional[0], elem)
+            if not _unifies(xty, elem):
+                self._diag("TYPE_MISMATCH",
+                           f"cons element type {xty} != sequence element "
+                           f"type {elem}", positional[0])
+            if seq.kind in ("array", "tensor", "vec"):
+                kind = "array" if seq.kind == "vec" else seq.kind
+                return Ty(kind, (elem,), shape=_succ_shape(seq.shape))
+            return UNKNOWN
+        if name == "tail":
+            # IX-OPS: `tail(xs)` drops the first element (index pred).
+            positional = [a for l, a in pairs if l is None]
+            for l, a in pairs:
+                if l is not None:
+                    self._check_expr(a)
+            if len(positional) != 1:
+                self._diag("ARITY",
+                           f"tail takes 1 argument, got {len(positional)}",
+                           expr)
+                for a in positional:
+                    self._check_expr(a)
+                return UNKNOWN
+            seq = self._method_base_ty(self._check_expr(positional[0]))
+            if seq.kind in ("array", "tensor", "vec"):
+                kind = "array" if seq.kind == "vec" else seq.kind
+                return Ty(kind, (self._element_ty(seq),),
+                          shape=_pred_shape(seq.shape))
+            return UNKNOWN
         return None
 
     def _check_text_builtin(self, name, pairs, expr):
@@ -3161,16 +3889,54 @@ class Checker:
                        f"type {m_ty} (actors.md §2)", positional[1])
         return self._actor_finish(name, parts, msg_ty, expr)
 
+    def _call_closure_ty(self, cty: Ty, expr, callee):
+        """Call a pipe-closure value: args checked against its declared /
+        inferred param types, result is its body type."""
+        pairs = self._arg_pairs(expr.args)
+        params = cty.args[:-1] if len(cty.args) >= 1 else ()
+        ret = cty.args[-1] if cty.args else UNKNOWN
+        if len(pairs) != len(params):
+            for _l, a in pairs:
+                self._check_expr(a)
+            self._diag("ARITY",
+                       f"closure takes {len(params)} argument(s), got "
+                       f"{len(pairs)}", expr)
+            return ret
+        for (_l, anode), pty in zip(pairs, params):
+            aty = self._check_expr(anode, pty)
+            if pty.kind != "unknown" and not _unifies(aty, pty):
+                self._diag("TYPE_MISMATCH",
+                           f"closure argument type {aty} != {pty}", anode)
+        return ret
+
+    def _type_args_of_call(self, expr, callee):
+        targs = list(getattr(expr, "type_args", []) or [])
+        if not targs:
+            targs = list(getattr(callee, "type_args", []) or [])
+        return targs
+
     def _call_user_sig(self, name, expr, pairs, exp):
         sig = self.sigs[name]
-        exp_params = [pty for _n, _m, pty in sig.params]
+        # Explicit turbofish/square type args seed the generic env first
+        # (`is_rect<Rect>()`, `f<i64>(x)`); inference from args fills the rest.
+        seed_env: dict = {}
+        targs = self._type_args_of_call(expr, expr.callee)
+        if targs and sig.generics:
+            if len(targs) != len(sig.generics):
+                self._diag("TYPE_MISMATCH",
+                           f"{name} takes {len(sig.generics)} type "
+                           f"argument(s), got {len(targs)}", expr)
+            for gname, targ in zip(sig.generics, targs):
+                seed_env[gname] = self._ty_of(targ)
+        exp_params = [_subst_ty(pty, seed_env, unknown_unbound=True)
+                      if seed_env else pty for _n, _m, pty in sig.params]
         if any(label is not None for label, _a in pairs):
             arg_tys = self._check_labelled_args(sig, name, pairs, expr)
         else:
             arg_tys = [self._check_expr(a, exp_params[i] if i < len(exp_params) else None)
                        for i, (_l, a) in enumerate(pairs)]
         env: dict = {}
-        ret = self._finish_call(sig, name, arg_tys, expr, env, {})
+        ret = self._finish_call(sig, name, arg_tys, expr, env, dict(seed_env))
         if exp is not None and _unifies(ret, exp) and ret.kind == "unknown":
             return exp
         return ret
@@ -3328,6 +4094,22 @@ class Checker:
                     callee.base.name, callee.name, nodes, expr, exp)
             base_ty = self._check_expr(callee.base)
             head_ty = self._deref_ty(base_ty)
+            if callee.name in ("erased", "type_id"):
+                handled = self._check_erasure_method(base_ty, callee.name,
+                                                     expr, callee)
+                if handled is not None:
+                    return handled
+            if self._is_erased_ty(base_ty):
+                for _l, a in self._arg_pairs(expr.args):
+                    self._check_expr(a)
+                self._diag("E-DYN005",
+                           f"method {callee.name!r} on Erased (erased "
+                           f"values expose only casts / type_id(); "
+                           f"E-DYN005)", callee)
+                return UNKNOWN
+            if head_ty.kind == "dyn":
+                return self._check_dyn_method(head_ty, base_ty, callee,
+                                              expr)
             found = self.methods.get((self._head_key(head_ty), callee.name))
             if found is not None:
                 impl, _mdecl, sig = found
@@ -3355,6 +4137,9 @@ class Checker:
             self._diag("UNKNOWN_NAME",
                        f"no method {callee.name!r} on {head_ty} in this subset", callee)
             return UNKNOWN
+        if isinstance(callee, A.Closure):
+            cty = self._check_expr(callee)
+            return self._call_closure_ty(cty, expr, callee)
         if not isinstance(callee, A.Var):
             self._check_expr(callee)
             for _l, a in self._arg_pairs(expr.args):
@@ -3391,10 +4176,60 @@ class Checker:
         # A local/param binding shadows any fn of the same name: calling it
         # is calling a value, not the fn, so it must not charge the fn's
         # declared effects (name resolution precedes signature lookup).
-        if self._lookup(name) is not None:
+        # A pipe-closure value is callable through its Ty; other values
+        # are not functions in this subset.
+        bind = self._lookup(name)
+        if bind is not None:
+            if bind.ty.kind == "closure":
+                return self._call_closure_ty(bind.ty, expr, callee)
             self._diag("TYPE_MISMATCH", f"{name!r} is a value, not a function (subset)", expr)
             return UNKNOWN
         if name not in self.sigs:
+            if name == "unsafe_cast":
+                # DY-UNSAFE: no unchecked cast exists in v1 (E-DYN011).
+                for _l, a in pairs:
+                    self._check_expr(a)
+                self._diag("E-DYN011",
+                           "`unsafe_cast` is unavailable in v1: every "
+                           "downcast is checked (E-DYN011)", expr)
+                targs = self._type_args_of_call(expr, callee)
+                return self._ty_of(targs[0]) if targs else UNKNOWN
+            if name == "type_id":
+                # DY-ID: `type_id<T>() -> TypeId`; a value argument or a
+                # missing type argument is a form misuse (E-DYN012).
+                for _l, a in pairs:
+                    self._check_expr(a)
+                if pairs:
+                    self._diag("E-DYN012",
+                               "`type_id` takes no value argument (write "
+                               "`type_id<T>()`; E-DYN012)", expr)
+                targs = self._type_args_of_call(expr, callee)
+                if len(targs) != 1:
+                    self._diag("E-DYN012",
+                               "`type_id<T>()` needs exactly one type "
+                               "argument (E-DYN012)", expr)
+                    return _named("TypeId")
+                self._ty_of(targs[0])  # validate/resolve the nominal type
+                return _named("TypeId")
+            if name == "reflect":
+                # DY-REFL: `reflect<T>()` is comptime-only static info.
+                for _l, a in pairs:
+                    self._check_expr(a)
+                if not self._comptime_ctx:
+                    self._diag("E-DYN010",
+                               "`reflect<T>` outside a `comptime fn` is "
+                               "runtime reflection (E-DYN010)", expr)
+                if pairs:
+                    self._diag("ARITY",
+                               f"reflect takes no value arguments, got "
+                               f"{len(pairs)}", expr)
+                targs = self._type_args_of_call(expr, callee)
+                if len(targs) != 1:
+                    self._diag("TYPE_MISMATCH",
+                               "`reflect<T>()` needs exactly one type "
+                               "argument", expr)
+                    return Ty("reflect", (UNKNOWN,))
+                return Ty("reflect", (self._ty_of(targs[0]),))
             if name == "spawn_actor":
                 return self._check_spawn_actor(pairs, expr)
             if name in ("post", "ask", "stop"):
@@ -3453,6 +4288,11 @@ class Checker:
                     for (_label, anode), aty in zip(pairs, arg_tys):
                         if self._is_bytes_ty(aty):
                             self._diag_no_display(anode, "printing")
+                        elif self._is_erased_ty(aty):
+                            self._diag("E-DYN005",
+                                       "Erased has no Display (only casts / "
+                                       "type_id() are permitted; E-DYN005)",
+                                       anode)
                 return UNKNOWN if name in ("recv", "send") else UNIT
             builtin_ty = self._builtin_call_ty(name, expr, exp)
             if builtin_ty is not None:
@@ -3600,7 +4440,9 @@ class Checker:
         self._ret_ty, self._fn_name = body_ret, f"{name}{{...}}"
         try:
             if expr.params:
-                tick_ty = _named("Tick")
+                # `every` binds its tick; `retry` pipe params are
+                # attempt values this skeleton leaves untyped.
+                tick_ty = _named("Tick") if name == "every" else UNKNOWN
                 bind_scope = {p: _Binding(tick_ty, False)
                               for p in expr.params}
                 self.scopes.append(bind_scope)

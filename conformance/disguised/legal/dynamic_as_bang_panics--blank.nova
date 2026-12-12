@@ -4,7 +4,7 @@
 // expect: panic
 struct Rect { w: i64 }
 struct Circle { r: i64 }
-fn main() !{panic} {
+fn main() !{panic, IoWrite} {
     let e: Erased = Circle { r: 7 }.erased();
     let r = e as! Rect;
     print(r.w);

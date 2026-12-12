@@ -11,7 +11,7 @@
 //   catch tick=4 missed_before=1
 //   fail tick=0
 //   overrun first=1 missed=1
-fn run() -> i64 !{ClockRead, Suspend} {
+fn run() -> i64 !{ClockRead, Suspend, IoWrite, alloc} {
  let n = Cell<i64>(0);
  let a = every(start: now(), period: Duration::millis_const(10),
  policy: .CatchUp(2),) { |tick|

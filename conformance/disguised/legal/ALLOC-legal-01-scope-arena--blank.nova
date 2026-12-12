@@ -2,7 +2,7 @@
 
 // ALLOC-LEGAL-01 domains=ScopeArena modes=SendOwner growth=AL-Q2-local audit: UnknownHeap sites=0 bytes=0
 // EXPECT: legal  (AL-D1 ScopeArena freed wholesale at scope exit; no escape, no individual free)
-fn total() -> Result<i64, AllocError> !{alloc} {
+fn total() -> Result<i64, AllocError> !{alloc, Suspend} {
     scope {
         let mut buf = alloc[ScopeArena] Vec<i64>(capacity: 8)?;
         buf.push(3);

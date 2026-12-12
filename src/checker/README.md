@@ -26,22 +26,28 @@ Optional Rust-CST path (roadmap step 1): `check_source_json(json_text)`
 (alongside `cst_json_to_ast`) converts lossless CST JSON from
 `nova-parser --json` (`src/parser/src/json_cst.rs`) into this checker's
 AST and checks it, for the subset listed in `cst_json.py` (fn/struct/
-enum/trait/impl decls, basic types, lets, exprs, blocks, patterns,
-slices/ranges, path expressions).
+enum/trait/impl/type-alias decls, basic types plus `dyn Trait`, lets,
+exprs, blocks, patterns, slices/ranges, path expressions, casts, pipe
+closures incl. trailing `par_map`/`par_reduce`).
 Nodes outside that subset raise `UnsupportedCstNodeError` (a
 `ParseError` naming the CST kind) rather than being silently dropped.
 The direct Python parser above is unchanged and remains the default;
 `tests/test_frontend_json.py` differentially pins where the two paths
-agree and the known gaps (`alloc[...]`, `*r` dereference).
+agree and the known gaps (`alloc[...]`, `wcet[...]`, square fn generic
+params, `*r` dereference -- all Rust-parser-side rejections).
 
 ## Subset
 
 - Declarations: `fn name([mut] p: T, ...) [-> T] [!{atoms}] { block }`
-  (plain fns may carry simple `<T, ...>` params; bounds parsed, see
-  Limits), `struct Name { f: T, ... }`, `enum Name { .Variant(T, ...),
-  .Pair { f: T }, .Unit }`, `trait Name { type Assoc; fn m(&self) -> T; }`,
+  (plain fns may carry simple `<T, ...>` or square `[T, N: Nat]` params;
+  bounds parsed, see Limits), `comptime fn name(...) ...` (DY-REFL
+  context), `wcet[Tier(budget: ...)]` fn attributes (TC-V: tier/budget
+  carried, annotated call graph must be acyclic), `struct Name { f: T, ... }`,
+  `enum Name { .Variant(T, ...), .Pair { f: T }, .Unit }`,
+  `trait Name { type Assoc; fn m(&self) -> T; }`,
   `impl [Trait<Args> for] Type { items }` (inherent and trait impls;
-  methods take `self` / `&self` / `&mut self` receivers).
+  methods take `self` / `&self` / `&mut self` receivers), and top-level
+  `type Name[<params>] = Target;` aliases (DY-ID identity).
 - Types: integers (all `i*`/`u*` spellings form the one `i64` kind —
   width/range checking deferred), `Bool`, `str`/`Str`/`String` (one
   `str` kind), `char`, floats (names
@@ -50,8 +56,11 @@ agree and the known gaps (`alloc[...]`, `*r` dereference).
   arguments, generic parameters, and associated-type projections
   `<T as Trait<Args>>::Assoc` / `T::Assoc` / `Self::Assoc`, and the
   indexed square-bracket builtins `Array[T, N]` / `Tensor[T, S]` /
-  `Bytes[N]` (angle spelling tolerated) plus `Vec<T>`/`Cell<T>` and the
-  heap wrappers `Shared<T>`/`Sealed<T>`/`SendOwner<T>`/`AllocError`.
+  `Bytes[N]` (angle spelling tolerated, `Succ(N)` index terms included)
+  plus `Vec<T>`/`Cell<T>` and the heap wrappers
+  `Shared<T>`/`Sealed<T>`/`SendOwner<T>`/`AllocError`, the erasure
+  builtins `Erased` (named) and `TypeId` (non-generic), and single-trait
+  `dyn Trait` (optionally `&dyn Trait`/`&mut dyn Trait`).
   Unknown/error recovery uses a wildcard type that unifies with anything,
   so one bad node yields one diagnostic, not a cascade.
 - Expressions: literals (incl. char literals `'x'` (one scalar or
@@ -75,7 +84,15 @@ agree and the known gaps (`alloc[...]`, `*r` dereference).
   calls (builtin `Duration`/`Timer`/`RetryBudget`/`Instant`
   associations, inherent-impl associated fns, qualified enum ctors,
   module-path fns; path values `i64::MAX`/`Duration::ZERO`/enum units),
-  and trailing-block `timeout(d) { }` / `retry(budget:) { }` /
+  casts `e is T` / `e as T` / `e as? T` / `e as! T` (DY-CAST: plain `as`
+  is numeric conversion or a `dyn` upcast only; `is`/`as?`/`as!` need an
+  `Erased`/`dyn` source; `unsafe_cast` is E-DYN011), `.erased()` /
+  `.type_id()` / `type_id<T>()` and comptime-only `reflect<T>()`
+  (`.name` descriptor field), pipe closures `|x| body` as fn values
+  (standalone, and trailing `par_map`/`par_reduce`/`retry` forms --
+  element closures must stay ParallelSafe and may not mutate captures),
+  `cons(x, xs)` / `tail(xs)` (IX-OPS successor surface), and
+  trailing-block `timeout(d) { }` / `retry(budget:) { }` /
   `every(...) { |tick| }` calls (body checked with its own return
   type; effects propagate). Builtin methods/fns in
   this subset: `Option.isSome/isNone/unwrap` (panic-charged)`/unwrap_or`,
@@ -127,10 +144,21 @@ The checker proper assumes a well-terminated AST.
   `TX-DISP` (`Bytes` has no `Display`; spec/text.md TX-DISP). Holes
   outside the subset (e.g. slices) are skipped, not fatal.
 - Reserved erasure names (spec/dynamic.md DY-BAN): `dynamic`/`Any`/`any`
-  in type position is `E-DYN001`; a user `struct`/`enum`/`trait` named
-  `Any`/`dynamic`/`Erased`/`TypeId` is `E-DYN002` (other builtin type
-  names redeclared are `DUPLICATE_DECL`). The words as variable names
-  are fine.
+  in type position is `E-DYN001`; a user `struct`/`enum`/`trait`/`type`
+  named `Any`/`dynamic`/`Erased`/`TypeId` is `E-DYN002` (other builtin
+  type names redeclared are `DUPLICATE_DECL`). The words as variable
+  names are fine. The rest of DY-*: implicit erasure to `Erased` /
+  implicit `dyn` creation are `E-DYN003`/`E-DYN006`, malformed `dyn`
+  forms `E-DYN004`, erased-surface misuse (field/method/`==` on
+  `Erased`, field/other-trait method on `dyn`, dyn-ineligible trait)
+  `E-DYN005`, plain-`as` downcast/cross-cast `E-DYN007`, invalid cast
+  form (concrete source, `Erased` target, chaining) `E-DYN008`, owned
+  erasure of a borrowed-region struct `E-DYN009`, runtime `reflect<T>`
+  `E-DYN010`, `unsafe_cast` `E-DYN011`, and `TypeId<T>` / value-form
+  `type_id` misuse `E-DYN012`. `dyn Trait` method calls dispatch on the
+  trait's declared methods (single trait only, effects charged);
+  plain-`as` upcasts require the concrete impl (or a declared
+  supertrait chain for `dyn Sub as dyn Super`).
 - `Ok(e)` : `Result<type(e), _>`, `Err(e)` : `Result<_, type(e)>`
   (`_` unifies with any component).
 - `e?`: `e` must be `Result<T,E1>`, the enclosing fn must return
@@ -255,9 +283,9 @@ a documented over-approximation:
 `BORROW_CONFLICT`, `IMMUTABLE_ASSIGN`, `NON_PLACE_BORROW`,
 `BREAK_OUTSIDE_LOOP`, `CONTINUE_OUTSIDE_LOOP`, `DUPLICATE_FN`,
 `BAD_SHIFT` (literal-constant shift amount outside `[0, 64)`;
-spec `NOVA-OP004`), `E-DYN001` (banned `dynamic`/`Any` type;
-spec/dynamic.md DY-BAN), `E-DYN002` (reserved builtin erasure name
-`Any`/`dynamic`/`Erased`/`TypeId` redeclared; DY-BAN), `TX-DISP`
+spec `NOVA-OP004`), `E-DYN001`..`E-DYN012` (spec/dynamic.md DY-*;
+see the DY-BAN bullet above), `WCET_CYCLE` (recursive `wcet[...]`
+annotated call graph; timers.md TC-V1 / NOVA-T007), `TX-DISP`
 (`Bytes` has no `Display` in interpolation/`print`; spec/text.md
 TX-DISP),
 struct/enum/match: `DUPLICATE_DECL`, `DUPLICATE_FIELD`,
@@ -290,11 +318,14 @@ Parse-level (raised, not returned): `SV201` missing `;`, `SV202` empty
 | `tests/test_checker_structs_traits.py` | structs/enums/match witness, trait/impl coherence legal+illegal, first10 enum/option examples |
 | `tests/test_checker_extensions.py` | labelled args, indexed/alloc, Option/Vec/Cell/par/reshape builtins |
 | `tests/test_checker_oracle_constructs.py` | path calls, trailing timeout/retry/every, slices/ranges, actor stdlib, timer/text builtins |
+| `tests/test_checker_dynamic.py` | DY-* casts/erasure/dyn/TypeId/reflect, pipe closures + ParallelSafe, square generics/Succ, wcet tiers, spawn borrow capture |
 
 ## Subset limits (structs/enums/match/traits)
 
-- **Single file only.** No `mod`/`use`/`type` alias/top-level `const`
-  (parser `SV205`); `pub` is parsed and dropped (no visibility checks).
+- **Single file only.** No `mod`/`use`/top-level `const`
+  (parser `SV205`); top-level `type` aliases convert (DY-ID) but carry
+  no generic-index binders; `pub` is parsed and dropped (no visibility
+  checks).
   Every top-level item in the file counts as *local* for the orphan
   rule, and there is no external/prelude trait registry — a foreign
   trait on a local `Self` is therefore `UNKNOWN_TRAIT`, not legal.
@@ -302,11 +333,14 @@ Parse-level (raised, not returned): `SV201` missing `;`, `SV202` empty
   parse and capture at calls/constructions (a repeated `T` is enforced
   there), and named types check argument *count*; but bounds
   (`T: Trait`), `where` clauses, and supertraits are parsed and **not
-  enforced** (no unsatisfied-bound checking, spec `NOVA-TYPE010`), and
-  const type arguments (`Array<T, 4>`, the indexed `[...]` spellings)
-  are a parse error. Unbound parameters degrade to the wildcard type.
-- **Traits:** no `dyn`, no trait-object/bound dispatch (a `T: Trait`
-  parameter has no methods this checker can dispatch on), no default
+  enforced** (no unsatisfied-bound checking, spec `NOVA-TYPE010`).
+  Const type arguments (`Array<T, 4>`, `Succ(N)`) convert to shape
+  terms with structural (no-solver) unification; square generic
+  parameter lists parse on fn heads only. Unbound parameters degrade
+  to the wildcard type.
+- **Traits:** `dyn Trait` values dispatch on the trait's methods, but a
+  `T: Trait` generic parameter still has no methods this checker can
+  dispatch on (bounds are parsed, not enforced), no default
   method bodies (a trait `fn` with a body is a parse error, SV201),
   trait `const` values are type-converted but not value-checked, and
   impl-vs-trait *effect* compatibility is not enforced (each impl body
@@ -328,8 +362,9 @@ Parse-level (raised, not returned): `SV201` missing `;`, `SV202` empty
 
 ## Non-goals
 
-Closures/first-class fns, integer widths and literal ranges per-width,
-full `Handle<T>` payload tracking through `spawn` (its result type is
-`unknown`; `.join()` unwraps a declared `Handle<T>`),
+Integer widths and literal ranges per-width,
+full WCET structural budgets (only the acyclic-graph rule is enforced),
+`Copy`/move analysis for cast extraction ownership (borrowed-source
+`as? T` shapes are not distinguished),
 channels/`select`/`shield`, move/drop analysis, and unused-effect
 warnings.

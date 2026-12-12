@@ -88,8 +88,14 @@ class Parser:
         while not self.at("EOF"):
             self.eat("pub")  # module-boundary visibility: parsed, dropped in this subset
             kind = self.peek().kind
-            if kind == "fn":
+            if kind == "comptime" and self.peek(1).kind == "fn":
+                self.pos += 1  # `comptime fn` (DY-REFL context flag)
                 decl = self.parse_fn()
+                decl.comptime = True
+            elif kind == "fn":
+                decl = self.parse_fn()
+            elif kind == "type":
+                decl = self._parse_type_alias()
             elif kind == "struct":
                 decl = self._parse_struct()
             elif kind == "enum":
@@ -101,8 +107,8 @@ class Parser:
             else:
                 t = self.peek()
                 raise ParseError(
-                    f"expected a declaration (fn/struct/enum/trait/impl), got "
-                    f"{t.kind!r} ({t.text!r}); use/mod/type/const decls are "
+                    f"expected a declaration (fn/struct/enum/trait/impl/type), got "
+                    f"{t.kind!r} ({t.text!r}); use/mod/const decls are "
                     f"outside the checker subset",
                     t.line, t.col, "SV205")
             decls.append(decl)
@@ -117,6 +123,57 @@ class Parser:
         decl = self._parse_fn_head()
         decl.body = self.parse_block()
         return decl
+
+    def _parse_type_alias(self) -> A.TypeAliasDecl:
+        """Top-level `type Name[<params>] = Target;` (DY-ID)."""
+        kw = self.expect("type")
+        name = self.expect("IDENT")
+        generics = self._parse_generics()
+        self.expect("=", "SV205")
+        target = self.parse_type()
+        self._semi("type alias declaration")
+        return A.TypeAliasDecl(name.text, target, generics, kw.line, kw.col)
+
+    def _parse_wcet_attr(self):
+        """Consume an optional `wcet[Tier(budget: Duration::millis_const(N))]`
+        fn attribute (spec/timers.md TC-V), returning (tier, budget_ms|None)
+        or None. The tier/budget ride on the FnDecl; the checker enforces
+        the acyclic-graph rule (TC-V1) over annotated fns."""
+        if not (self.at("IDENT") and self.peek().text == "wcet"
+                and self.peek(1).kind == "["):
+            return None
+        t = self.peek()
+        self.pos += 1  # 'wcet'
+        self.expect("[")
+        toks = []
+        depth = 1
+        while depth:
+            tok = self.peek()
+            if tok.kind == "EOF":
+                raise ParseError("unterminated wcet[...] attribute",
+                                 t.line, t.col, "SV205")
+            self.pos += 1
+            if tok.kind in ("[", "("):
+                depth += 1
+            elif tok.kind in ("]", ")"):
+                depth -= 1
+                if depth == 0:
+                    break
+            toks.append(tok)
+        tier = None
+        for tok in toks:
+            if tok.kind == "IDENT" and tok.text in ("Declared", "Verified",
+                                                    "Unbounded"):
+                tier = tok.text
+                break
+        budget = None
+        for i, tok in enumerate(toks):
+            if tok.kind == "IDENT" and tok.text == "millis_const" \
+                    and i + 2 < len(toks) and toks[i + 1].kind == "(" \
+                    and toks[i + 2].kind == "INT":
+                budget = toks[i + 2].value
+                break
+        return (tier, budget)
 
     def _parse_effects(self):
         effects: list[str] = []
@@ -141,9 +198,28 @@ class Parser:
             bounds.append(self.parse_type())
         return bounds
 
-    def _parse_generics(self) -> list:
-        """`<` name [':' bound-list] {',' ...} `>`; returns param names.
-        Bounds are parsed and dropped (not enforced -- see README limits)."""
+    def _parse_generics(self, allow_square=False) -> list:
+        """`<` (or, for fn heads, `[`) name [':' bound-list] {',' ...} close;
+        returns param names. Bounds are parsed and dropped (not enforced --
+        see README limits). The square spelling `fn f[T, N: Nat](..)`
+        (spec/indexed.md IX-PAT) is accepted on fn heads only: index
+        binders may appear in fn type-parameter lists, never on user
+        struct/enum/trait declarations (IX-TYPE I003)."""
+        square = allow_square and self.at("[")
+        if square:
+            self.pos += 1
+            names = []
+            if not self.at("]"):
+                while True:
+                    names.append(self.expect("IDENT").text)
+                    if self.eat(":"):
+                        self._parse_bound_list()
+                    if not self.eat(","):
+                        break
+                    if self.at("]"):
+                        break  # trailing comma
+            self.expect("]")
+            return names
         if not self.eat("<"):
             return []
         names = []
@@ -177,7 +253,8 @@ class Parser:
     def _parse_fn_head(self) -> A.FnDecl:
         kw = self.expect("fn")
         name = self.expect("IDENT")
-        generics = self._parse_generics()
+        generics = self._parse_generics(allow_square=True)
+        wcet = self._parse_wcet_attr()
         self.expect("(")
         params = []
         has_receiver = receiver_ref = receiver_mut = False
@@ -213,15 +290,19 @@ class Parser:
                 if self.at(")"):
                     break  # trailing comma
         self.expect(")")
+        wcet = self._parse_wcet_attr() or wcet
         ret = None
         if self.eat("->"):
             ret = self.parse_type()
+        wcet = self._parse_wcet_attr() or wcet
         effects, has_effect_set = self._parse_effects()
+        wcet = self._parse_wcet_attr() or wcet
         self._parse_where()
         return A.FnDecl(name.text, params, ret, effects, has_effect_set,
                         None, kw.line, kw.col,
                         generics=generics, has_receiver=has_receiver,
-                        receiver_ref=receiver_ref, receiver_mut=receiver_mut)
+                        receiver_ref=receiver_ref, receiver_mut=receiver_mut,
+                        wcet=wcet)
 
     def _parse_field_decls(self) -> list:
         """Field list up to (not consuming) the closing '}'."""
@@ -349,9 +430,10 @@ class Parser:
             if self.at("EOF"):
                 self.error("unterminated impl body")
             self.eat("pub")
-            self.eat("comptime")
+            is_comptime = self.eat("comptime")
             if self.at("fn"):
                 fn = self._parse_fn_head()
+                fn.comptime = is_comptime or fn.comptime
                 fn.body = self.parse_block()
                 items.append(fn)
             elif self.at("type"):
@@ -371,8 +453,15 @@ class Parser:
 
     def _parse_type_arg(self):
         """One type argument: a type, a const-expr (`3`, `-1`, a const
-        binder name), or a tuple of those (a Tensor shape `(2, 3)`)."""
+        binder name), a `Succ(..)` const application, or a tuple of
+        those (a Tensor shape `(2, 3)`)."""
         t = self.peek()
+        if t.kind == "IDENT" and t.text == "Succ" \
+                and self.peek(1).kind == "(":
+            self.pos += 2  # 'Succ' '('
+            inner = self._parse_type_arg()
+            self.expect(")")
+            return A.SuccTypeArg(inner, t.line, t.col)
         if t.kind == "INT":
             self.pos += 1
             if t.value > I64_MAX:
@@ -407,8 +496,27 @@ class Parser:
             return A.TupleType(elems, t.line, t.col)
         return self.parse_type()
 
+    def _parse_dyn_trait_ref(self):
+        """One trait ref after `dyn`: a plain path type (segments + angle
+        args). Returns None when no identifier follows (bare `dyn`)."""
+        if not self.at("IDENT"):
+            return None
+        return self.parse_type()
+
     def parse_type(self):
         t = self.peek()
+        if t.kind == "IDENT" and t.text == "dyn":
+            # `dyn Trait` (DY-DYN): exactly one trait; a `+ Trait` tail is
+            # collected so the checker diagnoses E-DYN004.
+            self.pos += 1
+            trait_ref = self._parse_dyn_trait_ref()
+            extra = []
+            while self.at("+"):
+                self.pos += 1
+                nxt = self._parse_dyn_trait_ref()
+                if nxt is not None:
+                    extra.append(nxt)
+            return A.DynType(trait_ref, extra, t.line, t.col)
         if self.at("<"):
             # projection type `<T as Trait<Args>>::Assoc` (GRAMMAR.md §3.3)
             self.pos += 1
@@ -441,6 +549,11 @@ class Parser:
             self.pos += 1
             segments.append(self.expect("IDENT").text)
         name = segments[-1]
+        if name == "Succ" and len(segments) == 1 and self.at("("):
+            self.pos += 1
+            inner = self._parse_type_arg()
+            self.expect(")")
+            return A.SuccTypeArg(inner, t.line, t.col)
         args, square_args = [], []
         while True:  # angle args, then the indexed square form `Array[T, N]`
             if self.eat("<"):
@@ -620,9 +733,37 @@ class Parser:
     _LEVELS = [("||",), ("&&",), ("==", "!="), ("<", "<=", ">", ">="),
                ("<<", ">>"), ("+", "-"), ("*", "/", "%")]
 
+    def _cast_tail(self, expr):
+        """Cast suffixes (DY-CAST) wrapping one unary/postfix operand:
+        `e as T`, `e as? T`, `e as! T`, `e is T` (and the infix
+        `e unsafe_cast T` spelling, diagnosed E-DYN011 by the checker).
+        Applied at the binary base so a cast binds looser than postfix
+        call/index/field/`?` but tighter than binary ops. `as?`/`as!`
+        lex as `as` + `?`/`!` (spaced or not)."""
+        while True:
+            if self.at("as"):
+                t = self.peek(); self.pos += 1
+                op = "as"
+                if self.eat("?"):
+                    op = "as?"
+                elif self.eat("!"):
+                    op = "as!"
+                expr = A.Cast(expr, op, self.parse_type(), t.line, t.col)
+                continue
+            if self.at("IDENT") and self.peek().text == "is":
+                t = self.peek(); self.pos += 1
+                expr = A.Cast(expr, "is", self.parse_type(), t.line, t.col)
+                continue
+            if self.at("IDENT") and self.peek().text == "unsafe_cast":
+                t = self.peek(); self.pos += 1
+                expr = A.Cast(expr, "unsafe_cast", self.parse_type(),
+                              t.line, t.col)
+                continue
+            return expr
+
     def _binary(self, level):
         if level >= len(self._LEVELS):
-            return self._unary()
+            return self._cast_tail(self._unary())
         left = self._binary(level + 1)
         while self.peek().kind in self._LEVELS[level]:
             tok = self.peek(); self.pos += 1
@@ -727,23 +868,36 @@ class Parser:
         self.expect("]")
         return A.Index(expr, indices, t.line, t.col)
 
-    def _parse_trailing_block(self, call):
-        """At '{' after a timeout/retry/every call: consume the trailing
-        block (an optional `|name|` pipe header is accepted for `every`,
-        the periodic form in spec/timers.md §6) and return TrailingCall."""
-        t = self.peek()
-        open_tok = self.expect("{")
-        params = []
-        if call.callee.name == "every" and self.eat("|"):
-            while not self.at("|"):
-                if self.at("EOF"):
-                    self.error("unterminated trailing-block parameters")
-                params.append(self.expect("IDENT").text)
+    def _parse_pipe_params(self):
+        """At '|': consume `|name, ...|` (optional `mut`, optional
+        `: Type` per param), returning (names, tys, mutables)."""
+        t = self.expect("|")
+        names, tys, muts = [], [], []
+        if not self.at("|"):
+            while True:
+                muts.append(self.eat("mut"))
+                ptok = self.expect("IDENT")
+                names.append(ptok.text)
+                if self.eat(":"):
+                    tys.append(self.parse_type())
+                else:
+                    tys.append(None)
                 if not self.eat(","):
                     break
                 if self.at("|"):
                     break
-            self.expect("|")
+        self.expect("|")
+        return names, tys, muts
+
+    def _parse_trailing_block(self, call):
+        """At '{' after a timeout/retry/every call: consume the trailing
+        block (an optional `|name|` pipe header is accepted for `every`
+        and `retry`) and return TrailingCall."""
+        t = self.peek()
+        open_tok = self.expect("{")
+        params = []
+        if call.callee.name in ("every", "retry") and self.at("|"):
+            params, _tys, _muts = self._parse_pipe_params()
         body = self._parse_block_stmts(open_tok)
         return A.TrailingCall(call.callee.name, call.args, body,
                               t.line, t.col, params)
@@ -763,6 +917,22 @@ class Parser:
                 # (spec/timers.md), parsed as one unit so the block is
                 # not mistaken for a struct literal / bare block.
                 expr = self._parse_trailing_block(expr)
+            elif self.at("{") and isinstance(expr, A.Call) \
+                    and isinstance(expr.callee, A.Var) \
+                    and len(getattr(expr.callee, "segments", ()) or ()) <= 1 \
+                    and expr.callee.name in ("par_map", "par_reduce") \
+                    and self.peek(1).kind == "|":
+                # Trailing pipe closure `par_map(...) { |x| body }`
+                # (spec/parallel.md §1): the closure rides as the final
+                # positional argument of the Call, exactly like a named
+                # element fn. Pipe-gated so a following bare `{` block
+                # is never mistaken for a trailing body.
+                t = self.peek()
+                open_tok = self.expect("{")
+                names, tys, muts = self._parse_pipe_params()
+                body = self._parse_block_stmts(open_tok)
+                expr.args.append(A.Closure(names, body, t.line, t.col,
+                                           tys, muts))
             elif isinstance(expr, A.Var) and self.at("["):
                 call = self._try_square_generic_call(expr)
                 if call is None:
@@ -822,6 +992,14 @@ class Parser:
         if t.kind == "self":
             self.pos += 1
             return A.Var("self", t.line, t.col)
+        if t.kind == "|":
+            # Pipe closure `|x| expr` / `|x| { ... }` as a fn value.
+            names, tys, muts = self._parse_pipe_params()
+            if self.at("{"):
+                body = self.parse_block()
+            else:
+                body = self.parse_expr()
+            return A.Closure(names, body, t.line, t.col, tys, muts)
         if (t.kind == "IDENT" and t.text in ("alloc", "promote")
                 and self.peek(1).kind == "["):
             return self._parse_alloc_promote(t)

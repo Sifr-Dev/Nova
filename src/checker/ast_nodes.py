@@ -47,6 +47,25 @@ class RefType:
 
 
 @dataclass
+class DynType:
+    """`dyn Trait` (spec/dynamic.md DY-DYN): exactly one trait ref.
+    `extra_traits` collects a multi-trait spelling (`dyn A + B`) so the
+    checker can diagnose it E-DYN004 instead of failing to parse."""
+    trait_ref: object = None        # PathType | None (bare `dyn`)
+    extra_traits: list = field(default_factory=list)
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
+class SuccTypeArg:
+    """`Succ(N)` / `Succ(3)` const index term (spec/indexed.md IX-OPS)."""
+    inner: object = None            # ConstTypeArg | PathType | SuccTypeArg
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
 class TupleType:
     elems: list = field(default_factory=list)   # [] == Unit
     line: int = 0
@@ -214,6 +233,31 @@ class RangeExpr:
     inclusive: bool = False
     line: int = 0
     col: int = 0
+
+
+@dataclass
+class Cast:
+    """`e is T` / `e as T` / `e as? T` / `e as! T` (spec/dynamic.md
+    DY-CAST) and the infix `e unsafe_cast T` spelling (checker: E-DYN011)."""
+    expr: object = None
+    op: str = "as"                  # 'is' | 'as' | 'as?' | 'as!' | 'unsafe_cast'
+    target: object = None           # TypeExpr
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
+class Closure:
+    """Pipe closure `|x, y| body` as a first-class fn value
+    (spec/parallel.md trailing-closure form; also standalone values).
+    `body` is an expr or a BlockStmt; `param_tys` parallels `params`
+    (None == unannotated, inferred by context)."""
+    params: list = field(default_factory=list)       # list[str]
+    body: object = None
+    line: int = 0
+    col: int = 0
+    param_tys: list = field(default_factory=list)    # list[TypeExpr | None]
+    param_mutable: list = field(default_factory=list)
 
 
 @dataclass
@@ -505,6 +549,8 @@ class FnDecl:
     has_receiver: bool = False
     receiver_ref: bool = False      # `&self` / `&mut self`
     receiver_mut: bool = False      # `&mut self`
+    comptime: bool = False          # `comptime fn` (DY-REFL context)
+    wcet: object = None             # (tier, budget_ms|None) from `wcet[...]`
 
 
 # --- composite declarations (GRAMMAR.md §3.4/§3.5) ---
@@ -578,6 +624,16 @@ class TraitDecl:
     generics: list = field(default_factory=list)
     supertraits: list = field(default_factory=list)  # list[PathType]
     consts: list = field(default_factory=list)    # list[TraitConst]
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
+class TypeAliasDecl:
+    """Top-level `type Name[<params>] = Target;` (DY-ID alias identity)."""
+    name: str = ""
+    target: object = None           # TypeExpr
+    generics: list = field(default_factory=list)
     line: int = 0
     col: int = 0
 

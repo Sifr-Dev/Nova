@@ -11,13 +11,14 @@ runs ``check_program``. It returns ``list[Diagnostic]`` exactly like
 
 Supported subset (mirrors the Python parser's subset):
 
-* declarations: ``FnDecl``/``FnHead`` (trait heads), ``StructDecl``,
-  ``EnumDecl``, ``TraitDecl``, ``ImplDecl`` (incl. associated-type
-  bindings and trait consts); generics/where-bounds/bounds parsed and
-  dropped like the Python parser (``Fn(...)`` bounds are unsupported).
+* declarations: ``FnDecl``/``FnHead`` (trait heads; ``comptime`` carried
+  through), ``StructDecl``, ``EnumDecl``, ``TraitDecl``, ``ImplDecl``
+  (incl. associated-type bindings and trait consts), ``TypeAliasDecl``;
+  generics/where-bounds/bounds parsed and dropped like the Python
+  parser (``Fn(...)`` bounds are unsupported).
 * types: path types (angle args + the ``Array``/``Tensor``/``Bytes``
   square form, as ``TypeArg`` nodes), ``&T``/``&mut T``, tuples/unit,
-  projections ``<T as Trait>::Assoc``.
+  projections ``<T as Trait>::Assoc``, ``dyn Trait`` (``TypeDyn``).
 * statements: let (binding/tuple/struct patterns), assign (``=`` only),
   expr statements, return/fail/break/continue, block statements, tail
   expressions, ``while``/``for`` (as statements, as in ``parser.py``).
@@ -26,23 +27,24 @@ Supported subset (mirrors the Python parser's subset):
   literals, calls (labelled args, turbofish/square type args carried on
   both the ``Var`` and the ``Call`` as the Python parser does), field
   access, indexing/multi-index, unary ``-``/``!``, borrows ``&``/``&mut``,
-  the binary ops the Python parser knows, postfix ``?``, ``if``,
-  ``match`` (incl. ``fail`` arms and block arms), ``scope``/``spawn``,
-  trailing-block timer calls (``timeout``/``retry``/``every`` with an
-  optional ``|tick|`` header, as ``TrailingCall``), bare blocks, and
-  grouping (unwrapped).
+  the binary ops the Python parser knows, postfix ``?``, casts
+  (``Cast``: ``is``/``as``/``as?``/``as!``), pipe closures (``Closure``;
+  trailing ``par_map``/``par_reduce`` closures ride as the final call
+  argument, like the Python parser), ``if``, ``match`` (incl. ``fail``
+  arms and block arms), ``scope``/``spawn``, trailing-block timer calls
+  (``timeout``/``retry``/``every`` with an optional ``|tick|`` header,
+  as ``TrailingCall``), bare blocks, and grouping (unwrapped).
 * patterns: wildcard/binding/int/str/char/bool literals, dotted ctors,
   struct patterns, tuples, ``name @ pat``, ``&``/``inout``/``move`` modes.
 
 Everything else raises :class:`UnsupportedCstNodeError` (a ``ParseError``
 subclass naming the CST ``kind``) instead of silently producing a wrong
-AST: ``use``/``type``/``const``/``mod`` declarations, fn types, ``dyn``
-types, ``Fn(...)`` trait refs, closures, ``select``/``shield``, casts,
-ranges, slices, ``defer``, float literals, bitwise ``| ^ &`` binary
-ops, compound assignments (``+=`` ...), ``Succ(..)`` and non-int index
-consts, and method type arguments. That is the documented fallback:
-callers see a clear "unsupported CST node <kind>" parse-level error,
-never a fabricated checker diagnostic.
+AST: ``use``/``const``/``mod`` declarations, fn types, ``Fn(...)``
+trait refs, ``select``/``shield``, ranges, slices, ``defer``, float
+literals, bitwise ``| ^ &`` binary ops, compound assignments
+(``+=`` ...), non-int index consts, and method type arguments. That is
+the documented fallback: callers see a clear "unsupported CST node
+<kind>" parse-level error, never a fabricated checker diagnostic.
 
 Line/col are recovered from byte spans over the reconstructed source
 (the JSON token stream must reconstruct ``source`` exactly, verified
@@ -61,9 +63,9 @@ I64_MIN, I64_MAX = -(2**63), 2**63 - 1
 
 #: CST kinds this converter deliberately refuses (see module docstring).
 UNSUPPORTED_CST_KINDS = (
-    "UseDecl", "TypeAliasDecl", "ConstDecl", "ModDecl",
-    "TypeFn", "TypeDyn", "TraitRefFn",
-    "Closure", "Select", "Shield", "Cast",
+    "UseDecl", "ConstDecl", "ModDecl",
+    "TypeFn", "TraitRefFn",
+    "Select", "Shield",
     "DeferExprStmt", "DeferBlockStmt",
 )
 
@@ -303,7 +305,14 @@ class _Converter:
             return self.trait_decl(node)
         if k == "ImplDecl":
             return self.impl_decl(node)
-        if k in ("UseDecl", "TypeAliasDecl", "ConstDecl", "ModDecl"):
+        if k == "TypeAliasDecl":
+            line, col = self.lc(node)
+            self.drop_where_bounds(node)
+            return A.TypeAliasDecl(
+                self.tok_ident(self.need(node, "name")),
+                self.type_of(self.need(node, "ty")),
+                self.generic_names(node), line, col)
+        if k in ("UseDecl", "ConstDecl", "ModDecl"):
             self.unsupported(
                 node, "declaration kind is outside the checker subset "
                       "(the Python parser rejects it with SV205 too)")
@@ -397,7 +406,8 @@ class _Converter:
             else None,
             line, col,
             generics=generics, has_receiver=has_receiver,
-            receiver_ref=receiver_ref, receiver_mut=receiver_mut)
+            receiver_ref=receiver_ref, receiver_mut=receiver_mut,
+            comptime=node.get("comptime") is not None)
 
     def trait_decl(self, node):
         line, col = self.lc(node)
@@ -478,7 +488,10 @@ class _Converter:
                 _ident(node.get("assoc_text")
                        or self.tok_text(node.get("assoc"))),
                 line, col)
-        if k in ("TypeFn", "TypeDyn"):
+        if k == "TypeDyn":
+            return A.DynType(self.trait_ref(self.need(node, "trait_ref")),
+                             [], line, col)
+        if k == "TypeFn":
             self.unsupported(node, "type form is outside the checker subset")
         self.unsupported(node, "unknown type kind")
 
@@ -518,8 +531,9 @@ class _Converter:
                 [self.index_term(e) for e in node.get("elems") or []],
                 line, col)
         if k == "IndexSucc":
-            self.unsupported(node, "`Succ(..)` index terms are outside "
-                                   "the checker subset")
+            line, col = self.lc(node)
+            return A.SuccTypeArg(self.index_term(self.need(node, "inner")),
+                                 line, col)
         self.unsupported(node, "unknown index-term kind")
 
     def trait_ref(self, node):
@@ -810,10 +824,41 @@ class _Converter:
             return A.RangeExpr(start, end, bool(node.get("inclusive")),
                                line, col)
 
-        if k in ("Closure", "Select", "Shield", "Cast"):
+        if k == "Cast":
+            op = {"Is": "is", "As": "as", "AsQuestion": "as?",
+                  "AsBang": "as!"}.get(node.get("op"))
+            if op is None:
+                self.malformed(node, f"unknown cast op {node.get('op')!r}")
+            return A.Cast(self.expr(self.need(node, "expr")), op,
+                          self.type_of(self.need(node, "ty")), line, col)
+        if k == "Closure":
+            names, tys, muts = self.closure_params(node.get("params") or [])
+            return A.Closure(names, self.expr(self.need(node, "body")),
+                             line, col, tys, muts)
+        if k in ("Select", "Shield"):
             self.unsupported(node, "expression form is outside the checker "
                                    "subset")
         self.unsupported(node, "unknown expression kind")
+
+    def closure_params(self, raw_params):
+        """CST ClosureParam list -> (names, tys, mutables), mirroring
+        parser.py's ``_parse_pipe_params`` (binding/wildcard patterns)."""
+        names, tys, muts = [], [], []
+        for p in raw_params:
+            pline, pcol = self.lc(p)
+            pat = self.pattern(self.need(p, "pattern"))
+            if isinstance(pat, A.BindingPat):
+                names.append(pat.name)
+            elif isinstance(pat, A.WildcardPat):
+                names.append("_")
+            else:
+                raise ParseError(
+                    "closure parameter pattern outside checker subset "
+                    "(binding only)", pline, pcol)
+            tys.append(self.type_of(p["ty"]) if p.get("ty") is not None
+                       else None)
+            muts.append(p.get("mutable") is not None)
+        return names, tys, muts
 
     def reject_alloc_index(self, base_raw):
         if self.kind(base_raw) == "Path" \
@@ -926,16 +971,17 @@ class _Converter:
     def trailing_call(self, node, line, col):
         """`timeout(d) { }` / `retry(budget:) { }` / `every(...) {
         |tick| }` (GRAMMAR §5 trailing closure; spec/timers.md) ->
-        checker ``TrailingCall``.
+        checker ``TrailingCall``, and ``par_map(...) { |x| .. }`` /
+        ``par_reduce(...) { |x| .. }`` (spec/parallel.md) -> a ``Call``
+        whose final argument is a ``Closure``, mirroring ``parser.py``.
 
         Mirrors ``parser.py``'s ``_parse_trailing_block`` exactly: only
         a bare-name ``Var`` callee (no path segments) named
         ``timeout``/``retry``/``every`` becomes a ``TrailingCall``;
         its ``|name|`` pipe header (plain identifiers only) is
-        accepted for ``every`` alone. Any other trailing call (e.g.
-        generic ``par_map(...) { |x| ... }`` closures, method calls)
-        is outside the checker subset, like a ``Closure`` -- the
-        direct parser rejects those at parse time too."""
+        accepted for ``every``/``retry``. ``par_map``/``par_reduce``
+        accept the pipe-closure form only (a bare block after them is
+        a following ``{``, never a trailing body)."""
         call_raw = self.need(node, "call")
         if self.kind(call_raw) != "Call":
             self.malformed(node, "TrailingCall.call must be a Call node")
@@ -945,33 +991,39 @@ class _Converter:
         segments = getattr(callee, "segments", ()) or ()
         if not isinstance(call, A.Call) or not isinstance(callee, A.Var) \
                 or len(segments) > 1 \
-                or name not in ("timeout", "retry", "every"):
+                or name not in ("timeout", "retry", "every",
+                                "par_map", "par_reduce"):
             self.unsupported(
                 node, "trailing-block calls other than bare "
-                      "`timeout`/`retry`/`every` are outside the "
-                      "checker subset")
-        params = []
+                      "`timeout`/`retry`/`every`/`par_map`/`par_reduce` "
+                      "are outside the checker subset")
+        params, tys, muts = [], [], []
         if node.get("lpipe") is not None or node.get("params"):
-            if name != "every":
+            if name == "timeout":
                 self.unsupported(
                     node, "a `|...|` header on a trailing block is "
-                          "only supported for `every`")
-            for p in node.get("params") or []:
-                if p.get("mutable") is not None or p.get("ty") is not None:
-                    self.unsupported(
-                        p, "`every` tick parameters are plain names "
-                           "only")
-                pat = self.pattern(self.need(p, "pattern"))
-                if isinstance(pat, A.BindingPat):
-                    params.append(pat.name)
-                elif isinstance(pat, A.WildcardPat):
-                    params.append("_")
-                else:
-                    self.unsupported(
-                        p, "`every` tick parameters are plain names "
-                           "only")
+                          "only supported for `every`/`retry`")
+            params, tys, muts = self.closure_params(
+                node.get("params") or [])
+            if name in ("every", "retry") and (
+                    any(t is not None for t in tys) or any(muts)):
+                self.unsupported(
+                    node, "`every`/`retry` trailing parameters are "
+                          "plain names only")
         block_raw = self.need(node, "block")
         body = self.block(block_raw)
+        if name in ("par_map", "par_reduce"):
+            if node.get("lpipe") is None and not node.get("params"):
+                self.unsupported(
+                    node, "`par_map`/`par_reduce` trailing closures "
+                          "need a `|...|` pipe header")
+            # parser.py positions the Closure at the trailing `{`.
+            cline, ccol = line, col
+            if isinstance(block_raw, dict) and block_raw.get("lbrace") \
+                    is not None:
+                cline, ccol = self.lc(block_raw["lbrace"])
+            call.args.append(A.Closure(params, body, cline, ccol, tys, muts))
+            return call
         # parser.py positions a TrailingCall at its `{`.
         if isinstance(block_raw, dict) and block_raw.get("lbrace") \
                 is not None:

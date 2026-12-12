@@ -23,19 +23,23 @@ remaining legal fixture. Pinned gaps (accepted directly, unavailable
 via Rust JSON) are listed in PINNED_GAPS and asserted to still be gaps,
 so a gap fixed upstream fails loudly here instead of rotting silently:
 
-* ALLOC-legal-03/05/07: `alloc[Domain] T(..)` -- the Python checker has
-  an AllocExpr production; the Rust parser has no `alloc[...]` syntax
-  (it reads `alloc[h]` as indexing and then fails SV201).
+* ALLOC-legal-01/02/03/04/05/07: `alloc[Domain] T(..)` -- the Python
+  checker has an AllocExpr production; the Rust parser has no
+  `alloc[...]` syntax (it reads `alloc[h]` as indexing and then fails
+  SV201).
+* TIMER-legal-07-wcet-tiers: the `wcet[...]` fn attribute -- the Rust
+  parser expects the fn body `{` there (SV204).
+* dynamic_comptime_reflect: square fn generic params `fn f[T, N: Nat]`
+  -- the Rust parser expects `(` after the fn name (SV205); the Python
+  checker accepts the square form (IX-PAT).
 * (synthetic) `*r` dereference: the Python checker parses `*r`; the
   Rust parser's unary only handles `-`/`!`/`&`, so `*r` is SV205 there.
 
-Honest coverage note: of the first 20 legal fixtures only one
-(ALLOC-legal-06) is *accepted* by either frontend today; the rest are
-rejected by both (often for unrelated reasons: fixture syntax outside
-both subsets). The differential value is that the JSON path never
-accepts/rejects differently, and diagnostic codes match whenever both
-reach the checker. first10 is the meaningful accepted-code leg
-(7 accept, 3 reject with identical codes on both paths).
+Honest coverage note: the differential value is that the JSON path
+never accepts/rejects differently (outside PINNED_GAPS), and
+diagnostic codes match whenever both reach the checker. first10 is
+the meaningful accepted-code leg (7 accept, 3 reject with identical
+codes on both paths).
 """
 import json
 import os
@@ -68,15 +72,32 @@ LEGAL_20 = sorted(p.name for p in LEGAL_DIR.glob("*.nova"))[:20]
 # filename -> (reason-check substring in this text is documentation only;
 # `mode` is asserted against the observed JSON-path rejection mode)
 PINNED_GAPS = {
+    "ALLOC-legal-01-scope-arena.nova": (
+        "rust-parse",
+        "alloc[ScopeArena] Vec<..>: Rust parser has no alloc[...] "
+        "production (SV201); the Python checker accepts"),
+    "ALLOC-legal-02-task-promote-join.nova": (
+        "rust-parse", "alloc[TaskScope] Vec<..>: same alloc[...] gap"),
     "ALLOC-legal-03-explicit-heap.nova": (
         "rust-parse",
         ("alloc[h] Vec<..>: Rust parser has no alloc[...] production "
          "(reads alloc[h] as an index, then SV201); the Python checker "
          "parses alloc[Domain] and accepts")),
+    "ALLOC-legal-04-sealed-publish.nova": (
+        "rust-parse", "alloc[Shared] str(..): same alloc[...] gap"),
     "ALLOC-legal-05-shared-handles.nova": (
         "rust-parse", "alloc[Shared] Cell<..>: same alloc[...] gap"),
     "ALLOC-legal-07-quiescent-prereserve.nova": (
         "rust-parse", "alloc[Shared] Vec<..>: same alloc[...] gap"),
+    "TIMER-legal-07-wcet-tiers.nova": (
+        "rust-parse",
+        "wcet[...] fn attribute: Rust parser expects the body `{` "
+        "(SV204); the Python checker carries the tier and accepts"),
+    "dynamic_comptime_reflect.nova": (
+        "rust-parse",
+        "square fn generic params `fn is_rect[T](..)`: Rust parser "
+        "expects `(` after the fn name (SV205); the Python checker "
+        "accepts the square form"),
 }
 
 
@@ -237,7 +258,9 @@ class TestLegal20(FrontendJsonBase):
             if path.name in LEGAL_20:
                 continue
             with self.subTest(file=path.name):
-                self.assert_equivalent(path)
+                pin = PINNED_GAPS.get(path.name)
+                self.assert_equivalent(
+                    path, pinned_mode=pin[0] if pin else None)
 
 
 class TestConverterSynthetic(FrontendJsonBase):
@@ -267,11 +290,16 @@ fn main() -> i64 !{} { let p = P { x: 4 }; p.show() }
         d, j = self.outcome_pair(src)
         self.assertTrue(d.accepted and j.accepted, (d, j))
 
+    def test_cast_and_closure_now_equivalent(self):
+        # DY-CAST casts and pipe closures convert through CST JSON now:
+        # both paths accept (numeric `as`, standalone `|x: i64|` value).
+        for src in ("fn f(x: i64) -> i64 !{} { x as i64 }",
+                    "fn f() -> i64 !{} { let g = |x: i64| x + 1; g(1) }"):
+            d, j = self.outcome_pair(src)
+            self.assertTrue(d.accepted and j.accepted, (src, d, j))
+
     def test_unsupported_nodes_raise_clearly(self):
         cases = {
-            "closure": ("fn f() -> i64 !{} { let g = |x: i64| x + 1; g(1) }",
-                        "Closure"),
-            "cast": ("fn f(x: i64) -> i64 !{} { x as i64 }", "Cast"),
             "float": ("fn f() -> f64 !{} { 1.5 }", "Literal"),
             "compound_assign": (
                 "fn f() -> i64 !{} { let mut x: i64 = 1; x += 2; x }",
@@ -378,14 +406,13 @@ fn main() -> i64 !{} { let p = P { x: 4 }; p.show() }
                 self.assertEqual(d.accepted, j.accepted, (name, d, j))
                 if not d.accepted and d.mode == j.mode == "reject":
                     self.assertEqual(d.codes, j.codes, (name, d, j))
-        # A generic (non-timer) trailing closure is outside the
-        # checker subset on both paths: direct parse error, JSON
-        # unsupported:TrailingCall.
-        src = ("fn f() -> i64 !{} { let v = par_map(on: [1, 2], "
-               "budget: 2) { |x| Ok(x) }; 0 }")
+        # A generic trailing pipe closure `par_map(...) { |x| .. }` is
+        # supported on both paths now (Call + Closure argument).
+        src = ("fn f() -> Result<Unit, str> !{alloc, ThreadSpawn, sync} "
+               "{ let v = par_map(on: [1, 2], budget: 2) { |x| Ok(x) }; "
+               "Ok(()) }")
         d, j = self.outcome_pair(src)
-        self.assertFalse(d.accepted or j.accepted, (d, j))
-        self.assertEqual(j.mode, "unsupported:TrailingCall", (d, j))
+        self.assertTrue(d.accepted and j.accepted, (d, j))
 
     def test_decomposed_identifier_nfc(self):
         # e + combining acute U+0301 in both the binding and the use;
