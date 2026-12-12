@@ -1,6 +1,9 @@
 name = "NumericTraps"
 version = "0.1.0"
-defaultTargets = ["NumericTraps"]
+defaultTargets = ["NumericTraps", "LexerProof"]
 
 [[lean_lib]]
 name = "NumericTraps"
+
+[[lean_lib]]
+name = "LexerProof"

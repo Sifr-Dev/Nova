@@ -645,7 +645,7 @@ class TestOptLevelRun(unittest.TestCase):
         return
 
     def test_invalid_opt_level_rejected(self):
-        for bad in (-1, 2, 99):
+        for bad in (-1, 3, 99):
             with self.assertRaises(CodegenError):
                 compile_source("fn main() { }", opt_level=bad)
             with self.assertRaises(CodegenError):

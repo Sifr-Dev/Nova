@@ -1,4 +1,60 @@
-# Lean status — AVAILABLE; NumericTraps.lean built and extended (earlier UNAVAILABLE check below superseded)
+# Lean status — AVAILABLE; NumericTraps.lean built and extended, LexerProof.lean built (simplified span partition) (earlier UNAVAILABLE check below superseded)
+
+## Update 2026-12-12 ~16:17 +02:00 — `LexerProof.lean` created: simplified token/trivia span-partition theorem
+
+Artifact: `proofs/lean/LexerProof.lean` (497 lines, core Lean 4.36.0 only,
+no Mathlib; Lean/Lake 4.36.0 via `~/.elan/bin/`). No partial file existed;
+the file was created fresh. `proofs/lean/lakefile.toml` gained a second
+`lean_lib` (`LexerProof`) and both libraries are now default targets.
+
+Model (abstract, `List Char` source): a `Lexeme` carries `trivia` + `text`
+with spans `[triviaStart, tokenStart)` and `[tokenStart, tokenStop)`;
+`lexemeSegs`/`segsOf` expand lexemes to trivia-then-token `Seg`s.
+`SliceEq src a t` (source slice at `a` of length `t.length` equals `t`),
+`LexemeWellFormed` (both segments slice-match, span lengths = segment
+lengths), and `LexemeEndsAt 0 ls src.length` (consecutive chaining from
+0 ending at the source length) are the partition hypotheses.
+
+Main theorem `lexeme_partition` (proved by induction over the
+lexeme/segment list, via segment-level lemmas `drop_eq_concatSegs_of_endsAt`,
+`covered_of_endsAt`, `pairwise_disjoint_of_endsAt`,
+`endsAt_length`/`sum_text_lengths_eq_of_partition`, the transfer lemma
+`lexemeEndsAt_segsOf`, and `segWellFormed_of_mem_segsOf`): under those
+hypotheses, (1) `concatLexemes ls = src` — concatenating trivia+text in
+order reconstructs the source; (2) coverage — every `i < src.length` lies
+in some expanded segment; (3) non-overlap —
+`(segsOf ls).Pairwise (fun a b => a.stop ≤ b.start)`; (4) segment text
+lengths sum to `src.length`. Component corollaries:
+`concatLexemes_eq_src_of_partition`, `segsOf_cover_of_partition`,
+`segsOf_pairwise_disjoint_of_partition`. Concrete example `let x = 1`
+(9 chars, 4 lexemes) kernel-checked (`example_let_x_eq_one_partition`,
+`example_concatLexemes` by `decide`), plus the vacuous empty partition.
+
+Builds (both exit 0, no errors/warnings):
+
+- From `proofs/lean/`: `~/.elan/bin/lake build` →
+  `Build completed successfully (7 jobs).` (both `NumericTraps` and
+  `LexerProof` built/replayed clean).
+- From the Nova root: `~/.elan/bin/lean proofs/lean/LexerProof.lean` →
+  exit 0.
+- `#print axioms` (15 prints in the file): `lexeme_partition`,
+  `concatSegs_eq_src_of_partition`, `covered_of_endsAt`,
+  `pairwise_disjoint_of_endsAt`, `segWellFormed_of_mem_segsOf`, and the
+  corollaries depend on `[propext, Quot.sound]`; `drop_eq_append_of_slice`,
+  `concatSegs_segsOf`, `exampleLexemes_wellFormed` on `[propext]`;
+  `lexemeEndsAt_segsOf` on no axioms. No `sorryAx`, no `Classical.choice`.
+  Grep clean for `sorry`/`admit`/`native_decide`/axiom declarations.
+
+Scope limits (full text in the file header): simplified abstract model
+only — `List Char` indices, not the Rust lexer's UTF-8 byte spans or
+line/col tracking. There is no tokenize function and no theorem that the
+real Rust lexer (`src/parser/src/lexer.rs`), oracle, or checker produce
+lexeme lists satisfying the hypotheses; slice-matching/chaining are
+assumed. Token-kind classification, longest-match operators, `as?`/`as!`,
+Unicode XID identifier rules and the 255-byte cap, number/string/char
+lexing, comment/whitespace recognition, BOM, errors, and NFC are all out
+of scope. EOF is not a distinct kind (an empty-text final lexeme fits the
+model but is not required).
 
 ## Update 2026-12-11 ~05:57 +02:00 — `NumericTraps.lean` extended: universal sub/mul/neg, div/mod trap predicates, shift bounds
 
