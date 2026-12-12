@@ -1,19 +1,16 @@
 # Bootstrap status — fixpoint audit (2026-12-12, updated for the B3 driver)
 
-**Verdict (latest run): FAIL, exit 1 — provisional S0 (16 MiB
-arena; READ_CAP 65,536 → 4,194,304 lockstep in seed and S1) at
+**Verdict (latest run): NO-FIXPOINT, exit 1 — provisional S0 at
 `build/bootstrap/s0` unchanged (SHA-256 `7223ed76…0f9cb3`, fresh
-release rebuild byte-identical), S1 built by it from the current
-eight sources and strict-clean (SHA-256 `767a3ac9…af3`, 368,209 B).
-The Index element-type fix below closes codegen 201 at
-`main.nova:294` (`src = src + chunks[k]`): S2 now builds (strict-
-clean, SHA-256 `2a951778…891b`, 317,078 B) but `S1 != S2`, and S2
-exits 1 building S3 — it rejects every input (fib included) with
-lexer err 20 at pos 0 (`lex_text` packed-src overflow), the
-aux-unknown struct-field-offset divergence documented in the
-last §0 update. No fixpoint**
-(`SHA256(S1)==SHA256(S2)==SHA256(S3)` was NOT verified;
-`SHA256(S1)!=SHA256(S2)` and no S3 file exists). Detail in the
+release rebuild in a temp cargo target byte-identical), S1 built
+by it from the current eight sources and strict-clean (SHA-256
+`6489eab3…6a0b`, 387,579 B). The struct-field-offset fix below
+closes the aux-unknown divergence: S2 now builds (strict-clean,
+SHA-256 `562df1a0…7f53`, 333,144 B), S3 builds, and
+`SHA256(S2)==SHA256(S3)` — S1 (seed-emitted) and S2 (S1-emitted)
+still differ, so there is no fixpoint. No fixpoint claim**
+(`SHA256(S1)!=SHA256(S2)==SHA256(S3)`; first divergence at S2).
+Detail in the
 last update of §0 below; the original audit that follows it
 (verdict then: NOT-READY, exit 2) is kept as history and is
 superseded by §0.
@@ -763,6 +760,97 @@ no Bytes indexing, so neither the `cg_for_coll` nor the
 Bytes-u8 change can be the cause. Next unblock: struct
 identity for param/return-typed values (or a position-safe
 fallback) in checker/codegen, then re-measure S1 vs S2.
+
+Update 2026-12-13 (struct identity recovered; S2==S3, S1!=S2):
+`src/s1/codegen.nova` (157,540 → 173,042 B) now resolves field
+offsets from the receiver struct's own field list only.
+`cg_field_rec`/`cg_field_offset` no longer fall back to global
+first-match field-name search (`cg_field_anywhere_si` deleted):
+an aux-unknown base yields -1 and its callers reject codegen
+201 explicitly, never a guessed offset. Identity is propagated
+through params/returns/locals/fields the way the Index fix
+propagates element types: the parser discards custom type names
+(flat code 19 only), so codegen recovers the declared spelling
+from the lexer source arena (`cg_aux_at_ty` /
+`cg_aux_after_colon` / `cg_ret_ty_pos`, bounded comment-aware
+scans from the param/field/let-annotation name end or the fn
+signature's `->`), stored in the locals `+16` aux slot at param
+push (`cg_fn`, `cg_scan_extra`), annotated lets (`cg_let`,
+`cg_scan_walk`), and whole-variable assignment (new
+`cg_set_local_aux` in `cg_assign`, mirroring `cg_invalidate_elem`
+for Array locals); `cg_aux` gained call results (callee return
+spelling), nested fields (`cg_field_ty_aux` over the declared
+field type, `*r` deref, const annotations), and Array-of-struct
+element aux from declared `Array[Elem]` spellings
+(`cg_array_enc_at_ty` in `cg_array_aux_of` for field/param/call
+bases). Checker untouched: its `ck_field` global fallback
+(`checker.nova:1250-1254`) remains (same Nova source compiled
+into both S1 and S2; codegen is now the strict layer). Three
+further S1-vs-seed emission bugs surfaced behind the first and
+were fixed in the same file to reach S3 generation: (1) labs/
+fixes caps `src.len/4+4096` → `src.len/2+16384` (asm err 10 →
+codegen 209 on the whole TU once the new helpers grew emission);
+(2) u64/u128 semantics in `cg_alu` — add/sub/mul wrap instead
+of the signed-overflow trap (seed traps only past 2^64; the
+signed trap rejected legitimate high-bit lanes in
+`drv_write_elf` packing / `buf_u64_le`), unsigned `div`/`mod`
+(`div` instruction, RDX zeroed) and unsigned comparison cc
+(B/AE/A/BE) for ty 9/10 (seed traps true u64 overflow; S1 wraps
+— documented, same class as i128/u128 in 64 bits); (3)
+`cg_writefile_sub` returned the total loaded into RCX *before*
+the close syscall (Linux syscalls clobber RCX — 4522956, a
+return address, instead of the byte count); the load now
+follows the syscall (seed keeps the total in R9). Plus IntLit
+emission: magnitudes >= 2^63 saturated through `node_value`
+(`buf_u64_le` readback -1, parser lo/hi split truncated the
+high half — u64::MAX emitted as 4294967295, which made S2's
+own lexer reject literals >= 4294967296 with err 5); tag 4 now
+emits the exact imm64 from the token bytes (REX.W + B8 +
+lo/hi u32s; small literals keep the imm32 C7 form). Evidence,
+probes compiled by seed, S1 and S2 alike (S1/S2 runs identical
+in every row): STATUS reproducer (`struct A{x,v}` before
+`struct B{v,y}`, `getv(b:B)->b.v`) prints 77 (was 1 under the
+old S1; seed 77); Buffer-shaped param/return/assign probe
+(`len`/`err` on `Buf{data,len,err,packed}` with a decoy struct
+holding `err`/`len` first): seed/S1/S2 all print
+42/7/7/42/343/9/7/7 (old S1 printed arena pointers for `err`);
+nested probe (`o.inner.v/w`, `makeo().inner.w`, field assign
+through a mut let): all 55/66/55/66/66/99/99 (old S1 segfaulted);
+array-of-struct probes (`o.items[1].w` via param field,
+`xs: Array[Inner]` param / call result / `for`): seed/S1/S2
+10/40 and 40/10/30/20/40; unknown-identity probe (struct
+payload field access on a `Result<Buf,i64>` param bind, whose
+payload type the parser discards): seed compiles (31), S1/S2
+reject codegen 201 at the field — the documented
+payload-identity limitation, now a rejection instead of a
+guess; u64 probes (`(maxu-2)/10`, `maxu`, packing lane 200 at
+byte 7, `write_file` return): seed/S1/S2 identical
+(1844674407370955161/false/18446744073709551615/4,
+14411518807585587200, 5). Regressions (seed-built drivers):
+asm-test 274 lines …`3 4 1 0 2`, lexparse `0/91/0/46`, check
+`0/103/101`, checkwide 17-case sequence exact, codegen driver
+935 lines with extracted ELF = fib hash, codegenwide all 13
+cases strict-clean with runs matching STATUS expectations
+exactly; `pytest tests/test_s1_readfile_parity.py
+tests/test_bootstrap_fixpoint.py` PASS (19 tests, 10 subtests).
+Fib via S1 and via S2 both byte-identical (925 B, SHA-256
+`6ab5daa8…69d`, strict PASS, runs `fib:`/`55`/`true`/`1`/`5`).
+Canonical fixpoint rerun (`python3 tools/bootstrap_fixpoint.py
+--s0 build/bootstrap/s0` plus all eight `--source
+src/s1/*.nova`; S0 fresh release rebuild byte-identical):
+**NO-FIXPOINT, exit 1** — S0 PRESENT (`7223ed76…0f9cb3`),
+S1 PRESENT (`6489eab3…6a0b`, 387,579 B, strict PASS),
+**S2 PRESENT** (`562df1a0…7f53`, 333,144 B, strict PASS,
+built by S1), **S3 PRESENT** (`562df1a0…7f53`, 333,144 B,
+strict PASS, built by S2); `SHA256(S2)==SHA256(S3)` but
+`SHA256(S1)!=SHA256(S2)` (first divergence at S2). **No fixpoint
+claim.** Next blocker: seed-emission vs S1-emission byte
+equivalence — S1 (seed-emitted, 387,579 B) vs S2 (S1-emitted,
+333,144 B) differ by 54,435 B of emission style for the same
+source, while S1-the-compiler is now self-stable (S2==S3).
+Closing the fixpoint requires byte-identical seed-shaped
+emission in `codegen.nova` (or a frozen S0 whose emission the
+S1 codegen replicates), not further front-end acceptance.
 
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS
