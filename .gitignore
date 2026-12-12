@@ -5,9 +5,11 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 
-# Core dumps
-core.*
-core
+# Core dumps (repo root only -- bare `core.*` also matched
+# stdlib/core.md/.nova, silently leaving them uncommitted)
+/core.*
+/core
+core.[0-9]*
 
 # Ed25519 manifest-signing private keys: provision out-of-band via
 # NOVA_SIGN_KEY_FILE (e.g. in /tmp or a secrets manager); NEVER commit.

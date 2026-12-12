@@ -1,0 +1,12 @@
+// REQUIRES: builtin `Str` (GRAMMAR §2.3 / text.md TX-OWN).
+// Skeleton only: trait declarations are the one place Nova permits
+// body-less `fn` heads (GRAMMAR §3.5), so these are final-form.
+// Builtin types (`Result`, `Option`, `Handle`, `Chan`, primitives)
+// are referenced by other modules, never redeclared here.
+
+pub trait Display {
+    fn to_display(self) -> Str !{};
+}
+
+pub trait ParallelSafe {
+}
