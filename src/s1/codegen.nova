@@ -12,7 +12,7 @@
 // `cg_compile` emits bodies first into one Asm (a scan decides
 // the temp-slot frame extension), then emits the entry stub
 // into a fresh Asm -- with the mmap bump-arena prologue (RBX
-// cursor / R12 end, 256 KiB) iff some body bump-allocated --
+// cursor / R12 end, 16 MiB) iff some body bump-allocated --
 // and merges it in front with label/fixup offset adjustment.
 // Stage-5a-only programs stay byte-identical (925 B fib ELF
 // sha256 6ab5daa8...69d): entry/trap stubs, fn bodies in decl
@@ -1695,54 +1695,142 @@ fn cg_streq_sub(cg: Codegen) -> Codegen {
     return cg_check_asm(out);
 }
 
-// read_file(pathrec in RAX) -> str record in RAX: openat
-// (AT_FDCWD, O_RDONLY), read up to 65536 bytes into a fresh
-// bump record, NUL-terminate. IO errors trap 101 (seed shape).
+// read_file(pathrec in RAX) -> str record in RAX. Mirrors the
+// seed gen_read_file exactly (src/s0seed/src/codegen.rs
+// READ_CAP/gen_read_file): openat, fstat sizing (st_mode +24
+// masked by S_IFMT vs S_IFREG, st_size +48) with the exact
+// charge size+16 for regular files up to 65536 bytes (trapping
+// before allocating when oversize), a READ_CAP+9 (65545)
+// fallback buffer for non-regular/zero-size/fstat-failure
+// files, a limit-pointer read loop (exact: buf+align8(size+16)-1,
+// fallback: buf+8+READ_CAP) whose 1-byte probe at the limit
+// distinguishes EOF (done) from more data (trap 101), and a
+// bump-cursor rewind to align8(len+16) after close. Registers:
+// R9 path/fd, R13 buf, R14 cursor, R15 limit (size temp on the
+// exact path, preserved by cg_bump_alloc/syscalls), R8 st_size.
 fn cg_readfile_sub(cg: Codegen) -> Codegen {
     let mut out: Codegen = cg;
     out = cg_fresh(out);
-    let mut lloop: i64 = out.tmp_hash;
+    let mut lfallback: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut ltop: i64 = out.tmp_hash;
     out = cg_fresh(out);
     let mut ldone: i64 = out.tmp_hash;
+    out = cg_fresh(out);
+    let mut lread: i64 = out.tmp_hash;
     out.a = asm_mov_r64_r64(out.a, 9, 0);
+    out.a = asm_mov_r64_imm(out.a, 0, 257);
+    out.a = asm_mov_r64_imm(out.a, 7, 0 - 100);
+    out.a = asm_lea_r64_mem(out.a, 6, 9, 8);
+    out.a = asm_mov_r64_imm(out.a, 2, 0);
+    out.a = asm_mov_r64_imm(out.a, 10, 0);
+    out.a = asm_syscall(out.a);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, out.trap);
+    out.a = asm_mov_r64_r64(out.a, 9, 0);
+    out.a = asm_sub_r64_imm(out.a, 4, 144);
+    out.a = asm_mov_r64_imm(out.a, 0, 5);
+    out.a = asm_mov_r64_r64(out.a, 7, 9);
+    out.a = asm_mov_r64_r64(out.a, 6, 4);
+    out.a = asm_syscall(out.a);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, lfallback);
+    out.a = asm_mov_r64_load(out.a, 8, 4, 48);
+    out.a = asm_mov_r64_load(out.a, 10, 4, 24);
+    // and r10, 0xF000 (S_IFMT), hand-emitted like cg_bump_alloc.
+    out.a = asm_emit(out.a, 73);
+    out.a = asm_emit(out.a, 129);
+    out.a = asm_emit(out.a, 226);
+    out.a = asm_emit(out.a, 0);
+    out.a = asm_emit(out.a, 240);
+    out.a = asm_emit(out.a, 0);
+    out.a = asm_emit(out.a, 0);
+    out.a = asm_cmp_r64_imm(out.a, 10, 32768);
+    out.a = asm_jcc_label(out.a, 5, lfallback);
+    out.a = asm_test_r64_r64(out.a, 8, 8);
+    out.a = asm_jcc_label(out.a, 8, out.trap);
+    out.a = asm_jcc_label(out.a, 4, lfallback);
+    out.a = asm_cmp_r64_imm(out.a, 8, 65536);
+    out.a = asm_jcc_label(out.a, 7, out.trap);
+    out.a = asm_add_r64_imm(out.a, 4, 144);
+    out.a = asm_mov_r64_r64(out.a, 15, 8);
+    out.a = asm_mov_r64_r64(out.a, 0, 8);
+    out.a = asm_add_r64_imm(out.a, 0, 16);
+    out = cg_bump_alloc(out);
+    if out.err != 0 { return out; }
+    out.a = asm_mov_r64_r64(out.a, 13, 0);
+    out.a = asm_mov_r64_r64(out.a, 14, 13);
+    out.a = asm_add_r64_imm(out.a, 14, 8);
+    out.a = asm_add_r64_imm(out.a, 15, 16);
+    // and r15, -8 (align8 of the exact request), hand-emitted.
+    out.a = asm_emit(out.a, 73);
+    out.a = asm_emit(out.a, 129);
+    out.a = asm_emit(out.a, 231);
+    out.a = asm_emit(out.a, 248);
+    out.a = asm_emit(out.a, 255);
+    out.a = asm_emit(out.a, 255);
+    out.a = asm_emit(out.a, 255);
+    out.a = asm_add_r64_r64(out.a, 15, 13);
+    out.a = asm_sub_r64_imm(out.a, 15, 1);
+    out.a = asm_jmp_label(out.a, ltop);
+    out.a = asm_label(out.a, lfallback);
+    out.a = asm_add_r64_imm(out.a, 4, 144);
     out.a = asm_mov_r64_imm(out.a, 0, 65545);
     out = cg_bump_alloc(out);
     if out.err != 0 { return out; }
     out.a = asm_mov_r64_r64(out.a, 13, 0);
-    out.a = asm_mov_r64_imm(out.a, 0, 257);
-    out.a = asm_mov_r64_imm(out.a, 7, 0 - 100);
-    out.a = asm_lea_r64_mem(out.a, 6, 9, 8);
-    out.a = asm_xor_r64_r64(out.a, 2, 2);
-    out.a = asm_xor_r64_r64(out.a, 10, 10);
-    out.a = asm_syscall(out.a);
-    out.a = asm_test_r64_r64(out.a, 0, 0);
-    out.a = asm_jcc_label(out.a, 8, out.trap);
-    out.a = asm_mov_r64_r64(out.a, 9, 0);
-    out.a = asm_xor_r64_r64(out.a, 14, 14);
-    out.a = asm_label(out.a, lloop);
-    out.a = asm_mov_r64_r64(out.a, 7, 9);
-    out.a = asm_mov_r64_r64(out.a, 6, 13);
-    out.a = asm_add_r64_r64(out.a, 6, 14);
-    out.a = asm_add_r64_imm(out.a, 6, 8);
-    out.a = asm_mov_r64_imm(out.a, 2, 65536);
+    out.a = asm_mov_r64_r64(out.a, 14, 13);
+    out.a = asm_add_r64_imm(out.a, 14, 8);
+    out.a = asm_mov_r64_r64(out.a, 15, 13);
+    out.a = asm_add_r64_imm(out.a, 15, 65544);
+    out.a = asm_label(out.a, ltop);
+    out.a = asm_mov_r64_r64(out.a, 2, 15);
     out.a = asm_sub_r64_r64(out.a, 2, 14);
+    out.a = asm_jcc_label(out.a, 5, lread);
     out.a = asm_mov_r64_imm(out.a, 0, 0);
+    out.a = asm_mov_r64_r64(out.a, 7, 9);
+    out.a = asm_mov_r64_r64(out.a, 6, 14);
+    out.a = asm_mov_r64_imm(out.a, 2, 1);
+    out.a = asm_syscall(out.a);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 4, ldone);
+    out.a = asm_jmp_label(out.a, out.trap);
+    out.a = asm_label(out.a, lread);
+    out.a = asm_mov_r64_imm(out.a, 0, 0);
+    out.a = asm_mov_r64_r64(out.a, 7, 9);
+    out.a = asm_mov_r64_r64(out.a, 6, 14);
     out.a = asm_syscall(out.a);
     out.a = asm_test_r64_r64(out.a, 0, 0);
     out.a = asm_jcc_label(out.a, 8, out.trap);
-    out.a = asm_cmp_r64_imm(out.a, 0, 0);
     out.a = asm_jcc_label(out.a, 4, ldone);
     out.a = asm_add_r64_r64(out.a, 14, 0);
-    out.a = asm_jmp_label(out.a, lloop);
+    out.a = asm_jmp_label(out.a, ltop);
     out.a = asm_label(out.a, ldone);
-    out.a = asm_mov_r64_r64(out.a, 7, 9);
+    out.a = asm_mov_r64_r64(out.a, 0, 14);
+    out.a = asm_sub_r64_r64(out.a, 0, 13);
+    out.a = asm_sub_r64_imm(out.a, 0, 8);
+    out.a = asm_mov_r64_store(out.a, 13, 0, 0);
+    out.a = asm_store_byte_imm(out.a, 14, 0);
     out.a = asm_mov_r64_imm(out.a, 0, 3);
+    out.a = asm_mov_r64_r64(out.a, 7, 9);
     out.a = asm_syscall(out.a);
-    out.a = asm_mov_r64_store(out.a, 13, 0, 14);
-    out.a = asm_mov_r64_r64(out.a, 1, 13);
-    out.a = asm_add_r64_r64(out.a, 1, 14);
-    out.a = asm_add_r64_imm(out.a, 1, 8);
-    out.a = asm_store_byte_imm(out.a, 1, 0);
+    out.a = asm_test_r64_r64(out.a, 0, 0);
+    out.a = asm_jcc_label(out.a, 8, out.trap);
+    // Rewind RBX to buf + align8(len+16), as the seed does.
+    out.a = asm_mov_r64_r64(out.a, 0, 14);
+    out.a = asm_sub_r64_r64(out.a, 0, 13);
+    out.a = asm_sub_r64_imm(out.a, 0, 8);
+    out.a = asm_add_r64_imm(out.a, 0, 16);
+    // and rax, -8, hand-emitted.
+    out.a = asm_emit(out.a, 72);
+    out.a = asm_emit(out.a, 129);
+    out.a = asm_emit(out.a, 224);
+    out.a = asm_emit(out.a, 248);
+    out.a = asm_emit(out.a, 255);
+    out.a = asm_emit(out.a, 255);
+    out.a = asm_emit(out.a, 255);
+    out.a = asm_mov_r64_r64(out.a, 3, 13);
+    out.a = asm_add_r64_r64(out.a, 3, 0);
     out.a = asm_mov_r64_r64(out.a, 0, 13);
     out.a = asm_ret(out.a);
     return cg_check_asm(out);
@@ -1940,7 +2028,7 @@ fn cg_argv_get(cg: Codegen) -> Codegen {
     let mut tp: i64 = out.tmp_hash;
     out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * ti, 0);
     out.a = asm_mov_r64_r64(out.a, 0, 12);
-    out.a = asm_sub_r64_imm(out.a, 0, 262144);
+    out.a = asm_sub_r64_imm(out.a, 0, 16777216);
     out.a = asm_mov_r64_load(out.a, 1, 0, 0);
     out.a = asm_mov_r64_store(out.a, 5, 0 - 8 * targc, 1);
     out.a = asm_mov_r64_load(out.a, 1, 0, 8);
@@ -2081,7 +2169,7 @@ fn cg_call(cg: Codegen, idx: i64) -> Codegen {
         }
         out.heap = 1;
         out.a = asm_mov_r64_r64(out.a, 0, 12);
-        out.a = asm_sub_r64_imm(out.a, 0, 262144);
+        out.a = asm_sub_r64_imm(out.a, 0, 16777216);
         out.a = asm_mov_r64_load(out.a, 0, 0, 0);
         return cg_check_asm(out);
     }
@@ -3812,7 +3900,7 @@ pub fn cg_compile(ck: Checked) -> Codegen {
         ma = asm_lea_r64_mem(ma, 14, 4, 8);
         ma = asm_mov_r64_imm(ma, 0, 9);
         ma = asm_mov_r64_imm(ma, 7, 0);
-        ma = asm_mov_r64_imm(ma, 6, 262144);
+        ma = asm_mov_r64_imm(ma, 6, 16777216);
         ma = asm_mov_r64_imm(ma, 2, 3);
         ma = asm_mov_r64_imm(ma, 10, 34);
         ma = asm_mov_r64_imm(ma, 8, 0 - 1);
@@ -3826,7 +3914,7 @@ pub fn cg_compile(ck: Checked) -> Codegen {
         ma = asm_mov_r64_r64(ma, 3, 0);
         ma = asm_add_r64_imm(ma, 3, 16);
         ma = asm_mov_r64_r64(ma, 12, 0);
-        ma = asm_add_r64_imm(ma, 12, 262144);
+        ma = asm_add_r64_imm(ma, 12, 16777216);
     }
     let mut mh: i64 =
         cg_hash_span(ck.p, node_a(ck.p, main_decl), node_b(ck.p, main_decl));

@@ -1,13 +1,14 @@
 # Bootstrap status — fixpoint audit (2026-12-12, updated for the B3 driver)
 
-**Verdict (latest run): FAIL, exit 1 — S1 is built by a freshly built
-S0 and is strict-clean, S2 traps 101 inside S1 (seed 256 KiB arena
-still in place; driver/codegen/checker caps raised in place, below),
-S3 is not built. No fixpoint**
+**Verdict (latest run): FAIL, exit 1 — provisional S0 rebuilt from
+s0seed (16 MiB arena), S1 built by it and strict-clean
+(SHA-256 `aa2500d4…e20f`), S2 traps 101 inside S1 at its fourth
+sorted read (`src/s1/codegen.nova` 140,514 B exceeds READ_CAP
+65,536), S3 is not built. No fixpoint**
 (`SHA256(S1)==SHA256(S2)==SHA256(S3)` was NOT verified; S2/S3 do not
-exist). Detail in the update section directly below; the original
+exist). Detail in the last update of §0 below; the original
 audit that follows it (verdict then: NOT-READY, exit 2) is kept as
-history and is superseded by that section.
+history and is superseded by §0.
 
 **Original verdict: NOT-READY** (canonical `tools/bootstrap_fixpoint.py` run, exit 2).
 No S1/S2/S3 binary exists at the canonical locations, so no SHA-256
@@ -356,6 +357,77 @@ S1≠S2): s0seed `ARENA_SIZE`/`READ_CAP` and the mirror constants in
 mmap `262144` at `:3815/:3829`); whole-TU lex/parse/check/codegen
 bump needs are multi-MB (input-sized packed arenas alone:
 toks ~2.8 MB, nodes ~3.9 MB at 345 KiB source).
+
+Update 2026-12-12 (arena lockstep mirrored; S2 read-cap-blocked):
+the seed relief above is now mirrored exactly in
+`src/s1/codegen.nova` (140,514 B). Seed constants:
+`ARENA_SIZE = 16 * 1024 * 1024` (`src/s0seed/src/codegen.rs:88`),
+`READ_CAP = 65_536` (`:90`), exact-charge `gen_read_file`
+(`:5752`, oversize `cmp R8, READ_CAP` at `:5786-5787`).
+Mirror sites: entry-stub mmap length and arena-end add
+262144 → 16777216 (`codegen.nova:3903`, `:3917`; seed
+`:3124`, `:3138`); bump-base recovery `sub …, 16777216` in
+`cg_argv_get` (`:2031`) and the `argv_len` arm (`:2172`; seed
+`emit_arena_base` `R12 − ARENA_SIZE`, `:3201`); and
+`cg_readfile_sub` (`:1711`) rewritten to the seed logic in
+subroutine shape (R9 path/fd, R13 buf, R14 cursor, R15 limit,
+R8 `st_size`): openat, `fstat` into a 144 B stack buffer
+(`st_mode`+24 masked `0xF000` vs `0x8000`, `st_size`+48),
+negative size traps, zero-size/non-regular/`fstat`-failure
+fall back to a 65545 B buffer (`:1778`) with limit
+`buf + 65544` (`:1785`), regular files over 65536 trap before
+allocating (`:1753-1754`), exact files allocate `size + 16`
+with limit `buf + align8(size+16) − 1`, a 1-byte probe at the
+limit (EOF done, else trap 101), checked close, then RBX
+rewound to `buf + align8(len + 16)`. `cargo build --release`
+of s0seed copied to `build/bootstrap/s0` (1,258,760 B,
+SHA-256 `e07545cf73e03c455ff0a2544ba550a6e32b37b35fd4cb365e3ef824430dc3ff`,
+byte-identical to `src/s0seed/target/release/s0seed`); S1
+rebuilt by it from all eight `src/s1/*.nova` (348,929 B total)
+is 354,846 B, SHA-256
+`aa2500d4d1237f046813b79a365e22cac0869b5acc717b43ff8c656efc38e20f`,
+`elf_check.py --strict` PASS (the manual rebuild and the
+tool-built S1 below have this identical hash). Parity probes
+(programs compiled by the new S0 vs by the new S1, run
+behaviour compared): 200 B file → len 200; 1000 repeats of
+that file → total 200000 (exact charge; the old fixed
+65545 B/read charge would exhaust even 16 MiB); exactly
+65536 B → len 65536; 65537 B and 70000 B → trap 101; empty
+file → len 0; `/proc/version` (zero-size fallback) → len 168
+both; missing file → trap 101 both. One pre-existing
+divergence is untouched by this change: `read_file(empty) ==
+""` is false under both old and new S1 (`cg_streq_sub`
+empty-string compare, also false for a literal empty `str`
+under S1) while S0 prints true; lengths all match. Fib via
+the new S1 driver: 925 B, SHA-256
+`6ab5daa8df372d39d3cc7d4d6564d59a1ae2b84676f32e56d69c9edeb122869d`
+— byte-identical to the old S1's fib emission,
+`elf_check.py --strict` PASS, runs
+`fib:`/`55`/`true`/`1`/`5`, exit 0. Canonical fixpoint rerun
+(`python3 tools/bootstrap_fixpoint.py --s0 build/bootstrap/s0`
+plus all eight `--source src/s1/*.nova`): **FAIL, exit 1** —
+S0 PRESENT (`e07545cf…dc3ff`), S1 PRESENT (`aa2500d4…e20f`,
+354,846 B), S2 NOT-READY (S1 exited 101 building S2), S3
+NOT-BUILT; there are no S2/S3 hashes. First blocker,
+isolated by subset runs of the tool-built S1: the
+asm+buffer+checker subset (each ≤ 65,536 B) gets past the
+reads and is cleanly checker-rejected (exit 1, err 110),
+while adding `codegen.nova` — or `codegen.nova` /
+`parser.nova` (76,758 B) alone — traps 101 with no output
+and no diagnostic, i.e. during the driver's read loop
+(`src/s1/main.nova:285`, `read_file(inputs[k])`) at the
+fourth sorted input, `src/s1/codegen.nova` (140,514 B >
+READ_CAP 65,536), at the seed's oversize trap
+(`src/s0seed/src/codegen.rs:5786-5787`; `READ_CAP` at
+`:90`) inside the S0-emitted S1 process, before any lexing.
+**No fixpoint claim:** `SHA256(S1)==SHA256(S2)==SHA256(S3)`
+is unverified and false-by-absence (S2/S3 do not exist).
+Next unblock (outside this mirror): the driver must obtain
+inputs over the per-file READ_CAP (chunked/streamed reads,
+or a lockstep READ_CAP relief in both compilers with
+another mirror round); whether whole-TU
+lex/parse/check/codegen then fits the 16 MiB arena was not
+reached and is unknown from this run.
 
 Scope honesty (tool note, `tools/bootstrap_fixpoint.py:89-93`): the
 driver checks only the SHA-256 conjunct of BS-G4. A full BS-G4 PASS
