@@ -61,7 +61,7 @@ I64_MIN, I64_MAX = -(2**63), 2**63 - 1
 UNSUPPORTED_CST_KINDS = (
     "UseDecl", "TypeAliasDecl", "ConstDecl", "ModDecl",
     "TypeFn", "TypeDyn", "TraitRefFn",
-    "Closure", "Select", "Shield", "Cast", "Range", "Slice",
+    "Closure", "Select", "Shield", "Cast",
     "DeferExprStmt", "DeferBlockStmt",
 )
 
@@ -787,8 +787,26 @@ class _Converter:
                 line, col)
         if k == "Try":
             return A.Try(self.expr(self.need(node, "expr")), line, col)
+        if k == "Slice":
+            base_raw = self.need(node, "base")
+            self.reject_alloc_index(base_raw)
+            start = self.expr(node["start"]) \
+                if node.get("start") is not None else None
+            end = self.expr(node["end"]) \
+                if node.get("end") is not None else None
+            return A.Index(self.expr(base_raw),
+                           [A.RangeExpr(start, end,
+                                        bool(node.get("inclusive")),
+                                        line, col)], line, col)
+        if k == "Range":
+            start = self.expr(node["start"]) \
+                if node.get("start") is not None else None
+            end = self.expr(node["end"]) \
+                if node.get("end") is not None else None
+            return A.RangeExpr(start, end, bool(node.get("inclusive")),
+                               line, col)
 
-        if k in ("Closure", "Select", "Shield", "Cast", "Range", "Slice"):
+        if k in ("Closure", "Select", "Shield", "Cast"):
             self.unsupported(node, "expression form is outside the checker "
                                    "subset")
         self.unsupported(node, "unknown expression kind")

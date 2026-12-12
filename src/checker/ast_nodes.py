@@ -206,6 +206,33 @@ class Index:
 
 
 @dataclass
+class RangeExpr:
+    """`a..b` / `a..=b` / `a..` / `..b` / `..` (open ends are None):
+    a slice index position (`s[a..b]`) or a `for` range value."""
+    start: object = None
+    end: object = None
+    inclusive: bool = False
+    line: int = 0
+    col: int = 0
+
+
+@dataclass
+class TrailingCall:
+    """`timeout(d) { body }` / `retry(budget: b) { body }` /
+    `every(...) { body }` trailing-block construct calls (spec/timers.md).
+    `params` holds the optional `|tick|` pipe names of an `every` body."""
+    name: str = ""
+    args: list = field(default_factory=list)  # expr | LabelledArg
+    body: object = None                       # BlockStmt
+    line: int = 0
+    col: int = 0
+    params: list = field(default_factory=list)
+
+    def is_block_headed(self) -> bool:
+        return True
+
+
+@dataclass
 class AllocExpr:
     """`alloc[Domain] T(...)`: fallible allocation in a named heap domain
     (SPEC-ALLOCATORS.md); `domain` is the bracket spelling (a canonical
@@ -369,7 +396,8 @@ class MatchExpr:
 
 
 def _is_block_headed(expr) -> bool:
-    return isinstance(expr, (If, Scope, Spawn, BlockExpr, MatchExpr))
+    return isinstance(expr, (If, Scope, Spawn, BlockExpr, MatchExpr,
+                             TrailingCall))
 
 
 # --- statements ---

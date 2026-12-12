@@ -468,6 +468,13 @@ class Parser:
     # -- blocks / statements --
     def parse_block(self) -> A.BlockStmt:
         open_tok = self.expect("{")
+        return self._parse_block_stmts(open_tok)
+
+    def _parse_block_stmts(self, open_tok) -> A.BlockStmt:
+        """Statements up to and including the closing '}' (the opening
+        '{' is already consumed); shared by parse_block and trailing
+        calls (`timeout(..) { .. }`, whose `{ |tick| .. }` form for
+        `every` skips the optional pipe header here)."""
         stmts = []
         tail = None
         while not self.at("}"):
@@ -591,7 +598,21 @@ class Parser:
 
     # -- expressions (precedence climbing) --
     def parse_expr(self):
-        return self._binary(0)
+        # Range level (GRAMMAR.md §5, loosest), mirroring the oracle:
+        # `logic-or [(".." | "..=") [logic-or]]`; an absent right side
+        # stays None (open-ended slice `s[a..]` / for-range).
+        left = self._binary(0)
+        if self.at("..") or self.at("..="):
+            t = self.peek(); self.pos += 1
+            right = self._binary(0) if self._starts_expr() else None
+            return A.RangeExpr(left, right, t.kind == "..=", t.line, t.col)
+        return left
+
+    def _starts_expr(self):
+        return self.peek().kind in (
+            "INT", "STRING", "CHAR", "IDENT", "true", "false", "self",
+            "(", "[", "-", "!", "&", "*", ".",
+            "match", "if", "scope", "spawn")
 
     # GRAMMAR.md §5 precedence, loosest first. Bitwise `| ^ &` sit between
     # comparison and shift in the grammar but are outside this subset, so
@@ -677,6 +698,56 @@ class Parser:
             self.toks, self.pos = snapshot, save
             return None
 
+    def _parse_index_bracket(self, expr):
+        """At '[': consume one bracket postfix and return the Index node.
+        Slices `x[a..b]` / `x[a..]` / `x[..b]` / `x[..]` / `..=` parse to
+        a sole RangeExpr index (mirroring oracle.parser); ordinary
+        indices `x[i]` / `x[i, j]` are unchanged."""
+        t = self.peek()
+        self.pos += 1
+        if self.at("..") or self.at("..="):
+            inclusive = self.at("..=")
+            self.pos += 1
+            end = None if self.at("]") else self._binary(0)
+            self.expect("]")
+            return A.Index(expr, [A.RangeExpr(None, end, inclusive,
+                                              t.line, t.col)],
+                           t.line, t.col)
+        indices = []
+        if not self.at("]"):
+            while True:
+                ix = self.parse_expr()
+                indices.append(ix)
+                if isinstance(ix, A.RangeExpr):
+                    break  # slice: sole index; `]` must follow
+                if not self.eat(","):
+                    break
+                if self.at("]"):
+                    break
+        self.expect("]")
+        return A.Index(expr, indices, t.line, t.col)
+
+    def _parse_trailing_block(self, call):
+        """At '{' after a timeout/retry/every call: consume the trailing
+        block (an optional `|name|` pipe header is accepted for `every`,
+        the periodic form in spec/timers.md §6) and return TrailingCall."""
+        t = self.peek()
+        open_tok = self.expect("{")
+        params = []
+        if call.callee.name == "every" and self.eat("|"):
+            while not self.at("|"):
+                if self.at("EOF"):
+                    self.error("unterminated trailing-block parameters")
+                params.append(self.expect("IDENT").text)
+                if not self.eat(","):
+                    break
+                if self.at("|"):
+                    break
+            self.expect("|")
+        body = self._parse_block_stmts(open_tok)
+        return A.TrailingCall(call.callee.name, call.args, body,
+                              t.line, t.col, params)
+
     def _postfix_tail(self, expr, allow_try=True):
         while True:
             if self.at("("):
@@ -684,42 +755,22 @@ class Parser:
                 args = self._parse_call_args()
                 expr = A.Call(expr, args, t.line, t.col,
                               list(getattr(expr, "type_args", []) or []))
+            elif self.at("{") and isinstance(expr, A.Call) \
+                    and isinstance(expr.callee, A.Var) \
+                    and len(getattr(expr.callee, "segments", ()) or ()) <= 1 \
+                    and expr.callee.name in ("timeout", "retry", "every"):
+                # Trailing-block construct `timeout(d) { body }`
+                # (spec/timers.md), parsed as one unit so the block is
+                # not mistaken for a struct literal / bare block.
+                expr = self._parse_trailing_block(expr)
             elif isinstance(expr, A.Var) and self.at("["):
                 call = self._try_square_generic_call(expr)
                 if call is None:
-                    t = self.peek()
-                    if self.peek(1).kind == "..":
-                        self.error("slice ranges are unsupported in the "
-                                   "checker subset")
-                    self.pos += 1
-                    indices = []
-                    if not self.at("]"):
-                        while True:
-                            indices.append(self.parse_expr())
-                            if not self.eat(","):
-                                break
-                            if self.at("]"):
-                                break
-                    self.expect("]")
-                    expr = A.Index(expr, indices, t.line, t.col)
+                    expr = self._parse_index_bracket(expr)
                 else:
                     expr = call
             elif self.at("["):
-                t = self.peek()
-                if self.peek(1).kind == "..":
-                    self.error("slice ranges are unsupported in the "
-                               "checker subset")
-                self.pos += 1
-                indices = []
-                if not self.at("]"):
-                    while True:
-                        indices.append(self.parse_expr())
-                        if not self.eat(","):
-                            break
-                        if self.at("]"):
-                            break
-                self.expect("]")
-                expr = A.Index(expr, indices, t.line, t.col)
+                expr = self._parse_index_bracket(expr)
             elif self.eat("."):
                 name = self.expect("IDENT")
                 expr = A.Field(expr, name.text, name.line, name.col)

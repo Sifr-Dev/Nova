@@ -26,7 +26,8 @@ Optional Rust-CST path (roadmap step 1): `check_source_json(json_text)`
 (alongside `cst_json_to_ast`) converts lossless CST JSON from
 `nova-parser --json` (`src/parser/src/json_cst.rs`) into this checker's
 AST and checks it, for the subset listed in `cst_json.py` (fn/struct/
-enum/trait/impl decls, basic types, lets, exprs, blocks, patterns).
+enum/trait/impl decls, basic types, lets, exprs, blocks, patterns,
+slices/ranges, path expressions).
 Nodes outside that subset raise `UnsupportedCstNodeError` (a
 `ParseError` naming the CST kind) rather than being silently dropped.
 The direct Python parser above is unchanged and remains the default;
@@ -63,16 +64,34 @@ agree and the known gaps (`alloc[...]`, `*r` dereference).
   names), `Ok(..)`/`Err(..)`/`Some(..)`/`None`, `.Ctor(..)` enum
   construction, struct literals `Name { f: e }` (shorthand `{ f }` too),
   field access `v.f`, indexing `a[i]`/`t[i, j]` (constant out-of-range
-  diagnosed), `alloc[Domain] T(..)` / `promote[Domain](x)` (basic domain
+  diagnosed), slices `x[a..b]`/`x[a..]`/`x[..b]`/`x[..]`/`..=` and
+  ranges `a..b` in `for` (text slice -> `str`, Bytes slice -> `Bytes`,
+  constant interior slice endpoints diagnosed, integer indexing of
+  `str` ill-typed), `alloc[Domain] T(..)` / `promote[Domain](x)` (basic domain
   check: canonical domains or a bound heap handle; user
   `alloc[RuntimeHeap]` is `UNKNOWN_ALLOC_DOMAIN`), generic calls
   `reshape[Target](x)`, postfix `?`, `.join()`, `if`/`while`/`for x in e`,
-  `match`, bare blocks, `scope {}` / `spawn {}`. Builtin methods/fns in
+  `match`, bare blocks, `scope {}` / `spawn {}`, `a::b::f(..)` path
+  calls (builtin `Duration`/`Timer`/`RetryBudget`/`Instant`
+  associations, inherent-impl associated fns, qualified enum ctors,
+  module-path fns; path values `i64::MAX`/`Duration::ZERO`/enum units),
+  and trailing-block `timeout(d) { }` / `retry(budget:) { }` /
+  `every(...) { |tick| }` calls (body checked with its own return
+  type; effects propagate). Builtin methods/fns in
   this subset: `Option.isSome/isNone/unwrap` (panic-charged)`/unwrap_or`,
-  `Vec.push/pop/get/len`, `Cell.get/add`, `len(..)`, `Vec/Cell(..)`,
+  `Vec.push/pop/get/len`, `Cell.get/set/add`, `len(..)`, `Vec/Cell(..)`,
   `chan<T>(capacity:)` (positive const), `par_map`/`par_reduce`
   (`on:`/`init:`/`budget:` >= 1, element fn must be ParallelSafe-basic),
-  `reshape`/`reshape_checked`, `clone_handle`, `seal`, `free`/`grow`.
+  `reshape`/`reshape_checked`, `clone_handle`, `seal`, `free`/`grow`,
+  text `chars(..)`/`from_utf8(..)`/`bytes_of(..)`/`to_string(..)` and
+  `str.to_owned/push_str/push/chars`, `Bytes.to_owned/push`, timers
+  `now()`/`remaining()`/`advance_fake_clock(..)`/`Duration.as_*`/
+  `Timer::after` + `rearm/wait/disarm` (consuming)/
+  `RetryBudget::new`/`watchdog(slot:, timeout:)` + `feed/disarm`, and
+  actors `spawn_actor(capacity:, init:, handler)` (positive const
+  capacity, inside `scope{}`, handler-derived `ActorRef<M, R, E>`) /
+  `post`/`send`/`ask`/`stop` (function and method forms; `send` stays
+  the chan op unless its first argument is an `ActorRef`).
 - Statements: `let [mut] pattern [: T] = e;` (patterns: binding, tuple,
   struct), `x = e;`, `x.f = e;`, `a[i] = e;`, `*r = e;`, expression statements,
   `return [e];`, `fail e;`, `break;`, `continue;`, plus a block tail
@@ -117,6 +136,11 @@ The checker proper assumes a well-terminated AST.
 - `e?`: `e` must be `Result<T,E1>`, the enclosing fn must return
   `Result<T,E1>` (error types must match — the skeleton implements the
   direct-`From` rule as equality; no transitive closure), result is `T`.
+  Stdlib actor/timer error enums (`SpawnError`/`PostError`/`SendError`/
+  `AskError`/`CancelError`/`TimeoutError`/`RetryError`/`TimerError`/
+  `WatchdogError`/`TimeError`/`PeriodicError`) are exempt from the
+  mismatch diagnostic at this basic level (no `From` conversions are
+  modelled for them yet); their precise `Result` payloads still pin.
 - `fail e;`: enclosing fn must return `Result<_,E>` and `e : E`.
 - A `Result<Unit, E>` fn whose body has no tail value (fall-off-end),
   a `()` tail, or a bare `return;` is an implicit `Ok(())`.
@@ -188,12 +212,15 @@ inferred effects are not enforced for it. Unknown atoms are
 |---|---|
 | call to user fn | that fn's *declared* set |
 | method call `v.m(..)` (trait/inherent impl) | that method's *declared* set |
-| `sleep(..)` / `suspend(..)` | `Suspend` |
-| `recv(..)` / `send(..)` | `Suspend`, `sync` |
+| `sleep(..)` / `suspend(..)` | `Suspend` (`sleep(Duration)` also `ClockRead`) |
+| `recv(..)` / chan `send(..)` | `Suspend`, `sync` |
 | `h.join()` | `Suspend`, `sync` |
 | `spawn { .. }` | `ThreadSpawn` |
 | `scope { .. }` | `Suspend` (exit auto-joins) |
 | `print(..)` | `IoWrite` |
+| `spawn_actor(..)` | `ThreadSpawn` |
+| actor `post`/`send`/`ask`/`stop` | `sync` |
+| `now`/`remaining`/`Timer`/`watchdog`/`timeout`/`retry`/`every` timer ops | `ClockRead` (`Timer.wait` and `every` also `Suspend`) |
 
 Missing atoms produce one `MISSING_EFFECT` diagnostic per atom naming
 the atom to add (e.g. a `sleep` call in a `!{}` fn → add `Suspend`).
@@ -261,6 +288,8 @@ Parse-level (raised, not returned): `SV201` missing `;`, `SV202` empty
 | `__main__.py` | CLI; exit 0 ok / 1 diagnostics / 2 parse error |
 | `tests/test_checker.py` | valid, borrow conflict, missing Suspend, shifts, SV201, CLI |
 | `tests/test_checker_structs_traits.py` | structs/enums/match witness, trait/impl coherence legal+illegal, first10 enum/option examples |
+| `tests/test_checker_extensions.py` | labelled args, indexed/alloc, Option/Vec/Cell/par/reshape builtins |
+| `tests/test_checker_oracle_constructs.py` | path calls, trailing timeout/retry/every, slices/ranges, actor stdlib, timer/text builtins |
 
 ## Subset limits (structs/enums/match/traits)
 

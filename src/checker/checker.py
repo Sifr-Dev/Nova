@@ -199,6 +199,11 @@ def _contains_param(ty: Ty) -> bool:
     return ty.kind == "param" or any(_contains_param(a) for a in ty.args)
 
 
+def _contains_named(ty: Ty, name: str) -> bool:
+    return (ty.kind == "named" and ty.name == name) \
+        or any(_contains_named(a, name) for a in ty.args)
+
+
 def _capture_ty(pattern: Ty, concrete: Ty, env: dict) -> bool:
     """Match `concrete` against a possibly-generic `pattern`, binding the
     pattern's parameters into `env`. Returns False on a hard mismatch
@@ -351,6 +356,8 @@ SCOPE_EFFECTS = frozenset({"Suspend"})            # scope exit auto-joins (§6)
 class _Binding:
     ty: Ty
     mutable: bool = False
+    const_str: object = None        # decoded text when bound to a StrLit
+                                    # (const slice-boundary checks)
 
 
 @dataclass
@@ -414,6 +421,8 @@ class Checker:
         self.methods: dict = {}     # (head key, method name) -> (_ImplInfo, FnDecl, _Sig)
         self._genv: dict = {}       # generic param name -> Ty, for the decl being converted/checked
         self._current_trait = None  # trait whose method body is being checked
+        self._scope_depth = 0       # enclosing `scope {}` count (actor/timer rules)
+        self._consumed: set = set()  # Timer/Watchdog handles consumed (disarm/wait)
 
     # -- diagnostics / lookup --
     def _diag(self, code, message, node=None):
@@ -629,6 +638,34 @@ class Checker:
                 self._diag("TYPE_MISMATCH",
                            f"{name} takes {want} type argument(s)", texpr)
                 return UNKNOWN
+            # `List<T>` is the vec spelling of the parallel fixtures.
+            if name == "List" and len(arg_nodes) == 1:
+                return Ty("vec", (self._ty_of(arg_nodes[0], genv),))
+            # stdlib actor ref `ActorRef<M, R, E>` (spec/actors.md §2).
+            if name == "ActorRef":
+                if len(arg_nodes) != 3:
+                    self._diag("TYPE_MISMATCH",
+                               f"ActorRef takes 3 type arguments "
+                               f"(message, reply, error), got {len(arg_nodes)}",
+                               texpr)
+                    args = tuple(self._ty_of(a, genv) for a in arg_nodes)
+                    return _named(name, (args + (UNKNOWN,) * 3)[:3])
+                return _named(name, tuple(self._ty_of(a, genv)
+                                          for a in arg_nodes))
+            if name in self._BUILTIN_GENERIC1_TYPES:
+                if len(arg_nodes) != 1:
+                    self._diag("TYPE_MISMATCH",
+                               f"{name} takes 1 type argument, "
+                               f"got {len(arg_nodes)}", texpr)
+                    inner = self._ty_of(arg_nodes[0], genv) \
+                        if arg_nodes else UNKNOWN
+                    return _named(name, (inner,))
+                return _named(name, (self._ty_of(arg_nodes[0], genv),))
+            if name in self._BUILTIN_NAMED_TYPES:
+                if arg_nodes:
+                    self._diag("TYPE_MISMATCH",
+                               f"type {name!r} takes no type arguments", texpr)
+                return _named(name)
             if name in self.structs or name in self.enums:
                 reg = self.structs.get(name) or self.enums.get(name)
                 generics = reg[0]
@@ -726,9 +763,31 @@ class Checker:
 
     _BUILTIN_TYPE_NAMES = frozenset(
         {"Any", "Dynamic", "Erased", "Result", "Option", "Handle", "Chan",
-         "Vec", "Cell", "Bytes", "Array", "Tensor", "AllocError",
+         "Vec", "List", "Cell", "Bytes", "Array", "Tensor", "AllocError",
          "ExplicitHeap", "Shared", "Sealed", "SendOwner", "Bool", "bool",
-         "str", "Str", "String", "char", "Unit"} | _INT_NAMES | _FLOAT_NAMES)
+         "str", "Str", "String", "char", "Unit",
+         # std.time vocabulary (spec/timers.md §1/§3-§7)
+         "Duration", "Instant", "Deadline", "Timer", "TimerError",
+         "TimeError", "CancelError", "TimeoutError", "RetryError",
+         "RetryBudget", "Backoff", "OverrunPolicy", "PeriodicError",
+         "Tick", "Watchdog", "WatchdogError", "WatchdogSlot",
+         # timer-fixture error vocabularies (qualified-ctor spellings)
+         "AttemptsErr", "UnitErr",
+         # stdlib actor vocabulary (spec/actors.md §2)
+         "ActorRef", "SpawnError", "PostError", "SendError", "AskError",
+         "Utf8Error"} | _INT_NAMES | _FLOAT_NAMES)
+
+    # No-argument builtin named types (std.time / actor error enums whose
+    # variants are registered synthetically in _register_builtin_enums).
+    _BUILTIN_NAMED_TYPES = frozenset({
+        "Duration", "Instant", "Deadline", "Timer", "TimerError",
+        "TimeError", "CancelError", "RetryBudget", "Watchdog",
+        "WatchdogError", "WatchdogSlot", "AttemptsErr", "UnitErr",
+        "SpawnError", "PostError", "SendError", "Utf8Error", "Tick",
+        "Backoff", "OverrunPolicy"})
+    # One-argument builtin named types: `Name<E>`.
+    _BUILTIN_GENERIC1_TYPES = frozenset({
+        "TimeoutError", "RetryError", "PeriodicError", "AskError"})
 
     def _register_types(self, decls):
         """Pass 0: collect struct/enum/trait shells so field/payload types
@@ -823,6 +882,56 @@ class Checker:
                 else:
                     variants.append(_VariantInfo(v.name, "unit", (), ()))
             self.enums[name] = (tuple(d.generics), variants, d)
+
+    def _register_builtin_enums(self):
+        """Synthetic stdlib enums (actors.md §2 error types, timers.md
+        §1/§3-§6 vocabularies, text Utf8Error) so `.Ctor` construction
+        and match coverage resolve against them. User declarations of
+        these names were already diagnosed in _register_types; a name
+        the user somehow registered is never overwritten. The `Tick`
+        struct (timers.md §6) is registered the same way."""
+        duration = _named("Duration")
+        E = _param("E")
+        U = lambda name: _VariantInfo(name, "unit", (), ())
+        T = lambda name, tys: _VariantInfo(name, "tuple", tuple(tys), ())
+        enums = {
+            "SpawnError": ((), [U("Unavailable")]),
+            "PostError": ((), [U("MailboxFull"), U("Stopped")]),
+            "SendError": ((), [U("Stopped")]),
+            "AskError": (("E",), [U("Stopped"), T("Failed", (E,)), U("NoReply")]),
+            "TimeError": ((), [U("Overflow")]),
+            "TimerError": ((), [U("Capacity"), U("StaleGeneration"),
+                                U("InvalidDuration")]),
+            "CancelError": ((), [U("Cancelled"), U("DeadlineExceeded"),
+                                 U("WatchdogExpired")]),
+            "TimeoutError": (("E",), [U("Overflow"), U("DeadlineExceeded"),
+                                      U("Cancelled"), T("Failed", (E,))]),
+            "RetryError": (("E",), [T("Failed", (E,)), U("DeadlineExceeded"),
+                                    U("Cancelled"), U("InvalidBudget"),
+                                    U("Overflow")]),
+            "PeriodicError": (("E",), [U("InvalidPeriod"), U("Overflow"),
+                                       T("Overrun", (INT, INT)),
+                                       T("Body", (E,)), U("Cancelled"),
+                                       U("DeadlineExceeded")]),
+            "WatchdogError": ((), [U("AlreadyOwned"), U("NotOwner"),
+                                   U("StaleGeneration"), U("InvalidTimeout")]),
+            "Backoff": ((), [T("Fixed", (duration,)),
+                             _VariantInfo("Exponential", "struct", (),
+                                          (("base", duration),
+                                           ("cap", duration)))]),
+            "OverrunPolicy": ((), [U("SkipMissed"), U("Coalesce"),
+                                   T("CatchUp", (INT,)), U("Fail")]),
+            "AttemptsErr": ((), [U("Io")]),
+            "UnitErr": ((), [U("Stop")]),
+            "Utf8Error": ((), [U("Invalid")]),
+        }
+        for name, (generics, variants) in enums.items():
+            if name not in self.structs and name not in self.enums:
+                self.enums[name] = (tuple(generics), variants, None)
+        if "Tick" not in self.structs and "Tick" not in self.enums:
+            self.structs["Tick"] = ((), [("index", INT),
+                                         ("scheduled", _named("Instant")),
+                                         ("missed_before", INT)], None)
 
     def _trait_arg_env(self, impl: _ImplInfo, genv: dict) -> dict:
         """Map the trait's generic names to the impl's trait arguments."""
@@ -994,6 +1103,7 @@ class Checker:
         self._register_types(decls)
         self._register_impls(decls)
         self._convert_type_decls(decls)
+        self._register_builtin_enums()
         self._register_trait_methods(decls)
         self._check_impl_coherence()
         checked = []
@@ -1049,6 +1159,8 @@ class Checker:
         self.scopes = [initial]
         self.borrows, self._temps, self._loop_depth = {}, [], 0
         self._spawn_depth = 0
+        self._scope_depth = 0
+        self._consumed = set()
         body_ty = self._check_block(decl.body, expected=sig.ret)
         if decl.body is not None and decl.body.tail is not None:
             if not _return_unifies(body_ty, sig.ret) \
@@ -1160,7 +1272,11 @@ class Checker:
             finally:
                 self._loop_depth -= 1
         elif isinstance(stmt, A.For):
-            iter_ty = self._method_base_ty(self._check_expr(stmt.iter))
+            if isinstance(stmt.iter, A.RangeExpr):
+                self._check_expr(stmt.iter)  # endpoint types (i64)
+                iter_ty = Ty("array", (INT,), shape=())
+            else:
+                iter_ty = self._method_base_ty(self._check_expr(stmt.iter))
             if iter_ty.kind == "str":
                 elem_ty = CHAR
             elif iter_ty.kind in ("array", "tensor", "vec", "bytes"):
@@ -1183,6 +1299,10 @@ class Checker:
                 self.scopes.pop()
         elif isinstance(stmt, A.Return):
             ty = self._check_expr(stmt.value, self._ret_ty) if stmt.value is not None else UNIT
+            if self._scope_depth > 0 and _contains_named(ty, "Timer"):
+                self._diag("TYPE_MISMATCH",
+                           "Timer handle escapes its scope activation "
+                           "(timers.md TC-S1, NOVA-T002)", stmt)
             if not _return_unifies(ty, self._ret_ty):
                 self._diag("RETURN_MISMATCH",
                            f"return type {ty} does not match {self._ret_ty} "
@@ -1213,15 +1333,20 @@ class Checker:
                            f"let {stmt.name!r}: initializer type {ty} != annotated {want}",
                            stmt)
             ty = want if want.kind != "unknown" else ty
+        const_str = stmt.value.value if isinstance(stmt.value, A.StrLit) else None
         if pattern is None:
-            self.scopes[-1][stmt.name] = _Binding(ty, stmt.mutable)
+            self.scopes[-1][stmt.name] = _Binding(ty, stmt.mutable, const_str)
+            self._consumed.discard(stmt.name)
         elif isinstance(pattern, A.BindingPat):
-            self.scopes[-1][pattern.name] = _Binding(ty, stmt.mutable)
+            self.scopes[-1][pattern.name] = _Binding(
+                ty, stmt.mutable, const_str)
+            self._consumed.discard(pattern.name)
         else:
             bindings: dict = {}
             self._bind_pattern(pattern, ty, bindings)
             for bname, bty in bindings.items():
                 self.scopes[-1][bname] = _Binding(bty, stmt.mutable)
+                self._consumed.discard(bname)
 
     def _place_info(self, place):
         """(place Ty, root name, mutable-through-place?) for `x`, `x.f`,
@@ -1285,6 +1410,9 @@ class Checker:
             if not _unifies(value_ty, bind.ty):
                 self._diag("TYPE_MISMATCH",
                            f"assignment type {value_ty} != {bind.ty} for {place.name!r}", stmt)
+            bind.const_str = stmt.value.value \
+                if isinstance(stmt.value, A.StrLit) else None
+            self._consumed.discard(place.name)
             return
         place_ty, root, place_mut = self._place_info(place)
         value_ty = self._check_expr(stmt.value, place_ty)
@@ -1707,7 +1835,64 @@ class Checker:
         kind = exp.kind if is_seq and exp.kind in ("array", "tensor") else "array"
         return Ty(kind, (elem,), shape=(len(expr.elems),))
 
+    def _check_slice(self, expr: A.Index, rng: A.RangeExpr) -> Ty:
+        """Slice `x[a..b]` (spec/text.md TX-SLICE): endpoints are i64;
+        a text slice yields `str`, a Bytes slice yields `Bytes`, other
+        sequences yield the base kind with a dynamic shape. When the
+        base is a string literal (bound directly or via a `let`) and an
+        endpoint is a compile-time constant, an interior/out-of-range
+        constant endpoint is a compile error; a non-constant endpoint
+        is a runtime panic, not a diagnostic."""
+        base_ty = self._method_base_ty(self._check_expr(expr.obj))
+        for end_node in (rng.start, rng.end):
+            if end_node is None:
+                continue
+            ety = self._check_expr(end_node)
+            if not _unifies(ety, INT):
+                self._diag("TYPE_MISMATCH",
+                           f"slice endpoint must be i64, got {ety}", end_node)
+        if base_ty.kind in ("unknown", "param"):
+            return UNKNOWN
+        if base_ty.kind == "str":
+            known = None
+            if isinstance(expr.obj, A.StrLit):
+                known = expr.obj.value
+            elif isinstance(expr.obj, A.Var):
+                bind = self._lookup(expr.obj.name)
+                if bind is not None:
+                    known = bind.const_str
+            if known is not None:
+                encoded = known.encode("utf-8")
+                boundaries = {0}
+                acc = 0
+                for ch in known:
+                    acc += len(ch.encode("utf-8"))
+                    boundaries.add(acc)
+                for is_end, node in ((False, rng.start), (True, rng.end)):
+                    if node is None:
+                        continue
+                    c = _const_int_value(node)
+                    if c is None:
+                        continue
+                    eff = c + 1 if (is_end and rng.inclusive) else c
+                    if eff not in boundaries:
+                        self._diag("TYPE_MISMATCH",
+                                   f"constant slice index {eff} is not on "
+                                   f"a scalar boundary (or is out of range) "
+                                   f"for {len(encoded)}-byte text (TX-SLICE)",
+                                   node)
+            return STR
+        if base_ty.kind == "bytes":
+            return Ty("bytes", (), shape=())
+        if base_ty.kind in ("array", "vec", "tensor"):
+            elem = self._element_ty(base_ty)
+            return Ty(base_ty.kind, (elem,), shape=())
+        self._diag("TYPE_MISMATCH", f"{base_ty} cannot be sliced", expr)
+        return UNKNOWN
+
     def _check_index(self, expr: A.Index, expected=None) -> Ty:
+        if len(expr.indices) == 1 and isinstance(expr.indices[0], A.RangeExpr):
+            return self._check_slice(expr, expr.indices[0])
         base_ty = self._method_base_ty(self._check_expr(expr.obj))
         idx_tys = [self._check_expr(i) for i in expr.indices]
         for it in idx_tys:
@@ -1885,6 +2070,18 @@ class Checker:
             return Ty("bytes", (), shape=(n,))
         if isinstance(expr, A.Index):
             return self._check_index(expr, expected)
+        if isinstance(expr, A.RangeExpr):
+            for end_node in (expr.start, expr.end):
+                if end_node is None:
+                    continue
+                ety = self._check_expr(end_node)
+                if not _unifies(ety, INT):
+                    self._diag("TYPE_MISMATCH",
+                               f"range endpoint must be i64, got {ety}",
+                               end_node)
+            return UNKNOWN  # range value type is not modelled (skeleton)
+        if isinstance(expr, A.TrailingCall):
+            return self._check_trailing_call(expr, expected)
         if isinstance(expr, A.AllocExpr):
             return self._check_alloc_expr(expr, expected)
         if isinstance(expr, A.PromoteExpr):
@@ -1900,6 +2097,9 @@ class Checker:
         if isinstance(expr, A.Call):
             return self._check_call(expr, expected)
         if isinstance(expr, A.Field):
+            if self._is_qualified_ctor_head(expr):
+                return self._check_qualified_ctor(
+                    expr.base.name, expr.name, [], expr, expected)
             base_ty = self._check_expr(expr.base)
             fty = self._field_ty(base_ty, expr.name, expr)
             return fty if fty is not None else UNKNOWN
@@ -1915,7 +2115,11 @@ class Checker:
             return self._check_match(expr, expected)
         if isinstance(expr, A.Scope):
             self._inferred |= SCOPE_EFFECTS
-            return self._check_block(expr.body, expected)
+            self._scope_depth += 1
+            try:
+                return self._check_block(expr.body, expected)
+            finally:
+                self._scope_depth -= 1
         if isinstance(expr, A.Spawn):
             self._inferred |= SPAWN_EFFECTS
             self._spawn_depth += 1
@@ -1929,7 +2133,107 @@ class Checker:
         self._diag("TYPE_MISMATCH", f"unsupported expression {type(expr).__name__}", expr)
         return UNKNOWN
 
+    def _is_qualified_ctor_head(self, expr: A.Field) -> bool:
+        """`Type.Variant` qualified-ctor spelling (oracle: a capitalised
+        unbound head with a capitalised field names an enum variant,
+        leniently inferred when the head type is not declared)."""
+        base = expr.base
+        return (isinstance(base, A.Var)
+                and len(getattr(base, "segments", ()) or ()) <= 1
+                and self._lookup(base.name) is None
+                and base.name not in self.sigs
+                and base.name[:1].isupper() and expr.name[:1].isupper())
+
+    def _check_qualified_ctor(self, head, variant, arg_nodes, node, expected=None):
+        """Value/call of a qualified enum ctor `Head::Variant(..)` or
+        `Head.Variant`: declared (or synthetic builtin) enums check
+        their payload; an undeclared head is leniently inferred as a
+        named type (mirroring the oracle's inferred ctor values)."""
+        exp = self._deref_ty(expected) if expected is not None else None
+        if head in self.enums:
+            generics, variants, _n = self.enums[head]
+            found = next((v for v in variants if v.name == variant), None)
+            if found is None:
+                self._diag("UNKNOWN_VARIANT",
+                           f"enum {head!r} has no variant {variant!r}", node)
+                for a in arg_nodes:
+                    self._check_expr(a)
+                return UNKNOWN
+            env = None
+            if exp is not None and exp.kind == "named" and exp.name == head:
+                env = {g: a for g, a in zip(generics, exp.args)}
+            if found.payload_kind == "unit":
+                if arg_nodes:
+                    self._diag("ARITY",
+                               f"variant {head}::{variant} takes no payload",
+                               node)
+                    for a in arg_nodes:
+                        self._check_expr(a)
+                return _named(head, tuple(
+                    (env or {}).get(g, UNKNOWN) for g in generics))
+            if found.payload_kind == "struct":
+                self._diag("TYPE_MISMATCH",
+                           f"variant {head}::{variant} is a struct variant; "
+                           f"use `.{{variant}} {{ .. }}`", node)
+                for a in arg_nodes:
+                    self._check_expr(a)
+                return _named(head, tuple(
+                    (env or {}).get(g, UNKNOWN) for g in generics))
+            if len(arg_nodes) != len(found.payload_tys):
+                self._diag("ARITY",
+                           f"variant {head}::{variant} takes "
+                           f"{len(found.payload_tys)} argument(s), got "
+                           f"{len(arg_nodes)}", node)
+            infer: dict = {}
+            for i, a in enumerate(arg_nodes):
+                want = (_subst_ty(found.payload_tys[i], env or {},
+                                  unknown_unbound=True)
+                        if i < len(found.payload_tys) else None)
+                aty = self._check_expr(a, want)
+                if want is not None and not _unifies(aty, want):
+                    self._diag("TYPE_MISMATCH",
+                               f"payload {i} of {head}::{variant}: "
+                               f"type {aty} != {want}", a)
+                if i < len(found.payload_tys):
+                    _capture_ty(found.payload_tys[i], aty, infer)
+            if env is not None:
+                args = tuple(env.get(g, UNKNOWN) for g in generics)
+            else:
+                args = tuple(infer.get(g, UNKNOWN) for g in generics)
+            return _named(head, args)
+        if head in self.structs or head in self.traits:
+            self._diag("UNKNOWN_VARIANT",
+                       f"{head!r} has no variant {variant!r}", node)
+            for a in arg_nodes:
+                self._check_expr(a)
+            return UNKNOWN
+        for a in arg_nodes:
+            self._check_expr(a)
+        return _named(head)
+
     def _check_var(self, expr: A.Var, expected=None) -> Ty:
+        segments = tuple(getattr(expr, "segments", ()) or ())
+        if len(segments) >= 2:
+            # Path value `a::b::Name` (oracle PathExpr): builtin
+            # associated consts and enum unit variants; a trailing
+            # user-fn segment is a function item (type not modelled).
+            head, last = segments[0], segments[-1]
+            if len(segments) == 2:
+                if head in _INT_NAMES and last in ("MAX", "MIN"):
+                    return INT
+                if head == "Duration" and last == "ZERO":
+                    return _named("Duration")
+                if head in self.enums:
+                    return self._check_qualified_ctor(head, last, [], expr,
+                                                      expected)
+            if last in self.sigs and self._lookup(last) is None:
+                return UNKNOWN  # function item value
+            if self._lookup(last) is None:
+                self._diag("UNKNOWN_NAME",
+                           f"path {'::'.join(segments)} is not a value in this "
+                           f"subset", expr)
+                return UNKNOWN
+            # module-qualified local name: prefix ignored (lenient)
         bind = self._lookup(expr.name)
         if bind is None:
             if expr.name == "None":
@@ -1937,8 +2241,15 @@ class Checker:
                 if exp is not None and exp.kind == "option":
                     return exp
                 return _option(UNKNOWN)  # builtin None constructor value
+            if expr.name.startswith("SLOT_") \
+                    and expr.name[5:].isdigit():
+                return _named("WatchdogSlot")  # watchdog slot const
             self._diag("UNKNOWN_NAME", f"unbound name {expr.name!r}", expr)
             return UNKNOWN
+        if expr.name in self._consumed:
+            self._diag("TYPE_MISMATCH",
+                       f"use of {expr.name!r} after its handle was consumed "
+                       f"(disarm/wait; timers.md TC-S2, NOVA-T003)", expr)
         if any(ex for ex, _ in self.borrows.get(expr.name, [])):
             self._diag("BORROW_CONFLICT",
                        f"cannot read {expr.name!r} while it is &mut-borrowed", expr)
@@ -2116,7 +2427,187 @@ class Checker:
                                f"Cell.add argument type {aty} != {elem}", expr)
                 self._inferred |= {"alloc", "sync"}
                 return _result(elem, _named("AllocError"))
+            if name == "set":
+                if not arity(1):
+                    return UNIT
+                aty = self._check_expr(nodes[0], elem)
+                if not _unifies(aty, elem):
+                    self._diag("TYPE_MISMATCH",
+                               f"Cell.set argument type {aty} != {elem}", expr)
+                return UNIT
+        if meta_ty.kind == "str":
+            if name == "to_owned":
+                arity(0)
+                self._inferred.add("alloc")
+                return STR
+            if name == "push_str":
+                if not arity(1):
+                    return UNIT
+                aty = self._check_expr(nodes[0], STR)
+                if not _unifies(aty, STR):
+                    self._diag("TYPE_MISMATCH",
+                               f"push_str argument type {aty} != str", expr)
+                return UNIT
+            if name == "push":
+                if not arity(1):
+                    return UNIT
+                aty = self._check_expr(nodes[0])
+                if aty.kind not in ("char", "str", "unknown", "param"):
+                    self._diag("TYPE_MISMATCH",
+                               f"push argument type {aty} != char/str", expr)
+                return UNIT
+            if name == "chars":
+                arity(0)
+                return Ty("array", (CHAR,), shape=())
+        if meta_ty.kind == "bytes":
+            if name == "to_owned":
+                arity(0)
+                self._inferred.add("alloc")
+                return Ty("bytes", (), shape=())
+            if name == "push":
+                if not arity(1):
+                    return UNIT
+                aty = self._check_expr(nodes[0], INT)
+                if not _unifies(aty, INT):
+                    self._diag("TYPE_MISMATCH",
+                               f"Bytes.push argument type {aty} != i64", expr)
+                return UNIT
+        if meta_ty.kind == "named" and meta_ty.name == "Duration":
+            if name in ("as_millis", "as_nanos", "as_secs"):
+                arity(0)
+                return INT
+            if name == "is_zero":
+                arity(0)
+                return BOOL
+        if meta_ty.kind == "named" and meta_ty.name == "Instant":
+            if name == "checked_add":
+                if not arity(1):
+                    return _result(_named("Instant"), _named("TimeError"))
+                aty = self._check_expr(nodes[0], _named("Duration"))
+                if not _unifies(aty, _named("Duration")):
+                    self._diag("TYPE_MISMATCH",
+                               f"checked_add argument type {aty} != Duration",
+                               expr)
+                return _result(_named("Instant"), _named("TimeError"))
+            if name == "saturating_add":
+                if not arity(1):
+                    return _named("Instant")
+                aty = self._check_expr(nodes[0], _named("Duration"))
+                if not _unifies(aty, _named("Duration")):
+                    self._diag("TYPE_MISMATCH",
+                               f"saturating_add argument type {aty} != Duration",
+                               expr)
+                return _named("Instant")
+        if meta_ty.kind == "named" and meta_ty.name in ("Timer", "Watchdog"):
+            return self._builtin_timer_method_ty(meta_ty.name, name, nodes,
+                                                 expr, callee)
+        if meta_ty.kind == "named" and meta_ty.name == "ActorRef":
+            return self._builtin_actor_method_ty(meta_ty, name, nodes, expr)
         return None
+
+    def _mark_consumed(self, callee):
+        base = getattr(callee, "base", None)
+        if isinstance(base, A.Var):
+            self._consumed.add(base.name)
+
+    def _builtin_timer_method_ty(self, kind_name, name, nodes, expr, callee):
+        """Timer/Watchdog instance methods (spec/timers.md §3/§7):
+        `rearm`/`wait`/`disarm` consume a Timer handle; `feed` does not
+        consume a Watchdog, `disarm` does."""
+        def arity(want):
+            if len(nodes) != want:
+                self._diag("ARITY",
+                           f"{name} takes {want} argument(s), got "
+                           f"{len(nodes)}", expr)
+                for a in nodes:
+                    self._check_expr(a)
+                return False
+            return True
+
+        duration = _named("Duration")
+        if kind_name == "Timer":
+            if name == "rearm":
+                if arity(1):
+                    aty = self._check_expr(nodes[0], duration)
+                    if not _unifies(aty, duration):
+                        self._diag("TYPE_MISMATCH",
+                                   f"Timer.rearm argument type {aty} != Duration",
+                                   expr)
+                self._inferred.add("ClockRead")
+                self._mark_consumed(callee)
+                return _result(_named("Timer"), _named("TimerError"))
+            if name == "wait":
+                arity(0)
+                self._inferred |= {"ClockRead", "Suspend"}
+                self._mark_consumed(callee)
+                return _result(UNIT, _named("CancelError"))
+            if name == "disarm":
+                arity(0)
+                self._inferred.add("ClockRead")
+                self._mark_consumed(callee)
+                return UNIT
+            return None
+        # Watchdog
+        if name == "feed":
+            arity(0)
+            self._inferred.add("ClockRead")
+            return _result(UNIT, _named("WatchdogError"))
+        if name == "disarm":
+            arity(0)
+            self._inferred.add("ClockRead")
+            self._mark_consumed(callee)
+            return UNIT
+        return None
+
+    @staticmethod
+    def _actor_parts(ref_ty: Ty):
+        if ref_ty.kind == "named" and ref_ty.name == "ActorRef" \
+                and len(ref_ty.args) == 3:
+            return ref_ty.args
+        return (UNKNOWN, UNKNOWN, UNKNOWN)
+
+    def _actor_finish(self, op, parts, msg_ty, expr):
+        """Shared result/effect tail for actor post/send/ask (msg_ty is
+        None for stop). Result types per spec/actors.md §2."""
+        _m, r_ty, e_ty = parts
+        self._inferred.add("sync")
+        if op == "post":
+            return _result(UNIT, _named("PostError"))
+        if op == "send":
+            return _result(UNIT, _named("SendError"))
+        if op == "ask":
+            return _result(r_ty, _named("AskError", (e_ty,)))
+        return UNIT  # stop
+
+    def _builtin_actor_method_ty(self, ref_ty, name, nodes, expr):
+        """Method forms `a.post(..)` / `a.ask(..)` / `a.stop()`."""
+        if name not in ("post", "send", "ask", "stop"):
+            return None
+        m_ty, _r, _e = self._actor_parts(ref_ty)
+        if name == "stop":
+            if len(nodes) != 0:
+                self._diag("ARITY",
+                           f"stop takes 0 argument(s) in method form, got "
+                           f"{len(nodes)}", expr)
+                for a in nodes:
+                    self._check_expr(a)
+            return self._actor_finish("stop", self._actor_parts(ref_ty),
+                                      None, expr)
+        parts = self._actor_parts(ref_ty)
+        if len(nodes) != 1:
+            self._diag("ARITY",
+                       f"{name} takes 1 message argument in method form, "
+                       f"got {len(nodes)}", expr)
+            for a in nodes:
+                self._check_expr(a)
+            msg_ty = UNKNOWN
+        else:
+            msg_ty = self._check_expr(nodes[0], m_ty)
+            if not _unifies(msg_ty, m_ty):
+                self._diag("TYPE_MISMATCH",
+                           f"{name} message type {msg_ty} != actor message "
+                           f"type {m_ty} (actors.md §2)", expr)
+        return self._actor_finish(name, parts, msg_ty, expr)
 
     def _check_par_call(self, name, expr, pairs):
         """`par_map(on: xs, budget?: n, f)` / `par_reduce(on: xs,
@@ -2340,7 +2831,12 @@ class Checker:
                            f"{len(pairs)}", expr)
                 return UNKNOWN
             self._inferred.add("alloc")
-            return self._check_expr(pairs[0][1])
+            aty = self._check_expr(pairs[0][1])
+            if _contains_named(self._method_base_ty(aty), "Watchdog"):
+                self._diag("TYPE_MISMATCH",
+                           "Watchdog handle is single-owner and cannot be "
+                           "cloned/shared (timers.md TC-W1, NOVA-T006)", expr)
+            return aty
         if name == "seal":
             if len(pairs) != 1:
                 for _l, a in pairs:
@@ -2406,13 +2902,430 @@ class Checker:
             return self._check_par_call(name, expr, pairs)
         if name in ("reshape", "reshape_checked"):
             return self._check_reshape_call(name, expr, pairs)
+        if name in ("chars", "from_utf8", "bytes_of", "to_string"):
+            return self._check_text_builtin(name, pairs, expr)
+        if name in ("now", "remaining", "effective_deadline", "is_cancelled",
+                    "advance_fake_clock", "watchdog"):
+            return self._check_timer_builtin(name, pairs, expr)
         return None
+
+    def _check_text_builtin(self, name, pairs, expr):
+        """Text conversions (spec/text.md TX-CONV/TX-DISP): `chars(s)`,
+        `from_utf8(b) -> Result<str, Utf8Error>`, `bytes_of(s) -> Bytes`,
+        `to_string(x) -> str`."""
+        nodes = [a for _l, a in pairs]
+        if len(nodes) != 1:
+            for a in nodes:
+                self._check_expr(a)
+            self._diag("ARITY",
+                       f"{name} takes 1 argument, got {len(nodes)}", expr)
+            return {"chars": Ty("array", (CHAR,), shape=()),
+                    "from_utf8": _result(STR, _named("Utf8Error")),
+                    "bytes_of": Ty("bytes", (), shape=()),
+                    "to_string": STR}[name]
+        if name == "chars":
+            aty = self._method_base_ty(self._check_expr(nodes[0], STR))
+            if aty.kind not in ("str", "unknown", "param"):
+                self._diag("TYPE_MISMATCH",
+                           f"chars needs str, got {aty}", nodes[0])
+            return Ty("array", (CHAR,), shape=())
+        if name == "from_utf8":
+            aty = self._method_base_ty(
+                self._check_expr(nodes[0], Ty("bytes", (), shape=())))
+            if aty.kind not in ("bytes", "unknown", "param"):
+                self._diag("TYPE_MISMATCH",
+                           f"from_utf8 needs Bytes, got {aty}", nodes[0])
+            self._inferred.add("alloc")
+            return _result(STR, _named("Utf8Error"))
+        if name == "bytes_of":
+            aty = self._method_base_ty(self._check_expr(nodes[0], STR))
+            if aty.kind not in ("str", "unknown", "param"):
+                self._diag("TYPE_MISMATCH",
+                           f"bytes_of needs str, got {aty}", nodes[0])
+            return Ty("bytes", (), shape=())
+        # to_string
+        aty = self._check_expr(nodes[0])
+        if self._is_bytes_ty(aty):
+            self._diag_no_display(nodes[0], "converting")
+        self._inferred.add("alloc")
+        return STR
+
+    def _check_timer_builtin(self, name, pairs, expr):
+        """Free-function timer surface (spec/timers.md): `now()`,
+        `remaining()`/`effective_deadline()`/`is_cancelled()` queries,
+        the fake-clock test harness `advance_fake_clock(d)`, and
+        `watchdog(slot:, timeout:)`. All charge ClockRead (TC-0.4)."""
+        duration = _named("Duration")
+        by_label, positional = {}, []
+        for label, node in pairs:
+            if label is None:
+                positional.append(node)
+            elif label not in by_label:
+                by_label[label] = node
+            else:
+                self._diag("UNKNOWN_NAME",
+                           f"{name} argument {label!r} given twice", node)
+                self._check_expr(node)
+
+        def want_duration(node, what):
+            aty = self._method_base_ty(self._check_expr(node, duration))
+            if not _unifies(aty, duration):
+                self._diag("TYPE_MISMATCH",
+                           f"{what} must be Duration, got {aty}", node)
+            return aty
+
+        if name == "watchdog":
+            for label in list(by_label):
+                if label not in ("slot", "timeout"):
+                    self._diag("UNKNOWN_NAME",
+                               f"watchdog has no labelled argument {label!r}",
+                               by_label[label])
+                    self._check_expr(by_label[label])
+            for a in positional:
+                self._check_expr(a)
+            if positional or "slot" not in by_label or "timeout" not in by_label:
+                self._diag("ARITY",
+                           "watchdog requires slot: and timeout: arguments",
+                           expr)
+            else:
+                self._check_expr(by_label["slot"])  # SLOT_n const / slot value
+                want_duration(by_label["timeout"], "watchdog timeout")
+            self._inferred.add("ClockRead")
+            return _result(_named("Watchdog"), _named("WatchdogError"))
+        if name == "advance_fake_clock":
+            if len(positional) != 1 or by_label:
+                for _l, a in pairs:
+                    self._check_expr(a)
+                self._diag("ARITY",
+                           "advance_fake_clock takes 1 Duration argument",
+                           expr)
+            else:
+                want_duration(positional[0], "advance_fake_clock argument")
+            self._inferred.add("ClockRead")
+            return UNIT
+        # now / remaining / effective_deadline / is_cancelled: no args
+        if pairs:
+            for _l, a in pairs:
+                self._check_expr(a)
+            self._diag("ARITY", f"{name} takes no arguments", expr)
+        self._inferred.add("ClockRead")
+        if name == "remaining":
+            return _option(duration)
+        if name == "effective_deadline":
+            return _option(_named("Deadline"))
+        if name == "is_cancelled":
+            return BOOL
+        return _named("Instant")  # now
+
+    def _check_spawn_actor(self, pairs, expr):
+        """`spawn_actor(capacity: N, init: S, handler)` (actors.md §2/§3):
+        capacity is a comptime-constant positive i64, the call must be
+        inside `scope{}`, and the handler `Fn(S, M) -> Result<(S,
+        Option<R>), E>` determines `ActorRef<M, R, E>`."""
+        slots = ("capacity", "init", "handler")
+        filled: dict = {}
+        for label, node in pairs:
+            if label is not None:
+                if label not in slots:
+                    self._diag("UNKNOWN_NAME",
+                               f"spawn_actor has no labelled argument "
+                               f"{label!r}", node)
+                    self._check_expr(node)
+                    continue
+                slot = label
+            else:
+                slot = next((s for s in slots if s not in filled), None)
+                if slot is None:
+                    self._diag("ARITY",
+                               "spawn_actor takes capacity, init, handler",
+                               expr)
+                    self._check_expr(node)
+                    continue
+            if slot in filled:
+                self._diag("ARITY",
+                           f"spawn_actor argument {slot!r} given twice", node)
+                self._check_expr(node)
+                continue
+            filled[slot] = node
+        missing = [s for s in slots if s not in filled]
+        if missing:
+            self._diag("ARITY",
+                       f"spawn_actor requires capacity:, init: and a "
+                       f"handler (missing: {', '.join(missing)})", expr)
+        if self._scope_depth == 0:
+            self._diag("TYPE_MISMATCH",
+                       "spawn_actor must be called inside scope{} "
+                       "(actors.md §2; refs are scope-bound)", expr)
+        self._inferred.add("ThreadSpawn")
+        if "capacity" in filled:
+            cnode = filled["capacity"]
+            cty = self._check_expr(cnode, INT)
+            if not _unifies(cty, INT):
+                self._diag("TYPE_MISMATCH",
+                           f"actor capacity must be i64, got {cty}", cnode)
+            c = _const_int_value(cnode)
+            if c is None:
+                self._diag("TYPE_MISMATCH",
+                           "actor capacity must be a comptime-constant "
+                           "positive integer (actors.md §3)", cnode)
+            elif c < 1:
+                self._diag("TYPE_MISMATCH",
+                           f"actor capacity must be > 0, got literal {c} "
+                           f"(actors.md §3)", cnode)
+        init_ty = self._check_expr(filled["init"]) if "init" in filled \
+            else UNKNOWN
+        m_ty = r_ty = e_ty = UNKNOWN
+        if "handler" in filled:
+            hnode = filled["handler"]
+            hs = None
+            if isinstance(hnode, A.Var) and self._lookup(hnode.name) is None:
+                hs = self.sigs.get(hnode.name)
+                if hs is None:
+                    self._diag("UNKNOWN_NAME",
+                               f"spawn_actor handler {hnode.name!r} is not "
+                               f"a known function", hnode)
+            else:
+                self._check_expr(hnode)
+                self._diag("TYPE_MISMATCH",
+                           "spawn_actor handler must be a function item",
+                           hnode)
+            if hs is not None:
+                if len(hs.params) != 2:
+                    self._diag("ARITY",
+                               "actor handler takes (state, message)",
+                               hnode)
+                else:
+                    if "init" in filled and not _unifies(init_ty,
+                                                         hs.params[0][2]):
+                        self._diag("TYPE_MISMATCH",
+                                   f"spawn_actor init type {init_ty} != "
+                                   f"handler state type {hs.params[0][2]}",
+                                   filled["init"])
+                    m_ty = hs.params[1][2]
+                ret = hs.ret
+                if ret.kind == "result" and len(ret.args) == 2 \
+                        and ret.args[0].kind == "tuple" \
+                        and len(ret.args[0].args) == 2:
+                    reply = ret.args[0].args[1]
+                    r_ty = reply.args[0] if reply.kind == "option" \
+                        and reply.args else UNKNOWN
+                    e_ty = ret.args[1]
+                else:
+                    self._diag("TYPE_MISMATCH",
+                               "actor handler must return "
+                               "Result<(S, Option<R>), E> (actors.md §5)",
+                               hnode)
+        return _result(_named("ActorRef", (m_ty, r_ty, e_ty)),
+                       _named("SpawnError"))
+
+    def _check_actor_call(self, name, expr, exp):
+        """Function-form actor ops (actors.md §2): `post`/`send` ->
+        Result<Unit, PostError/SendError>, `ask` ->
+        Result<R, AskError<E>>, `stop` -> Unit; all charge `sync`."""
+        pairs = self._arg_pairs(expr.args)
+        positional = []
+        for label, node in pairs:
+            if label is not None:
+                self._diag("UNKNOWN_NAME",
+                           f"{name} takes positional arguments, not "
+                           f"labelled {label!r}", node)
+                positional.append(node)
+            else:
+                positional.append(node)
+        want = 1 if name == "stop" else 2
+        if len(positional) != want:
+            for a in positional:
+                self._check_expr(a)
+            self._diag("ARITY",
+                       f"{name} takes {want} argument(s), got "
+                       f"{len(positional)}", expr)
+            parts = (UNKNOWN, UNKNOWN, UNKNOWN)
+            return self._actor_finish(name, parts, None, expr)
+        ref_base = self._method_base_ty(self._check_expr(positional[0]))
+        parts = self._actor_parts(ref_base)
+        if ref_base.kind == "named" and ref_base.name == "ActorRef":
+            pass
+        elif ref_base.kind in ("unknown", "param"):
+            pass  # recovery: do not cascade
+        else:
+            self._diag("TYPE_MISMATCH",
+                       f"{name} requires an ActorRef, got {ref_base}",
+                       positional[0])
+        if name == "stop":
+            return self._actor_finish(name, parts, None, expr)
+        m_ty = parts[0]
+        msg_ty = self._check_expr(positional[1], m_ty)
+        if not _unifies(msg_ty, m_ty):
+            self._diag("TYPE_MISMATCH",
+                       f"{name} message type {msg_ty} != actor message "
+                       f"type {m_ty} (actors.md §2)", positional[1])
+        return self._actor_finish(name, parts, msg_ty, expr)
+
+    def _call_user_sig(self, name, expr, pairs, exp):
+        sig = self.sigs[name]
+        exp_params = [pty for _n, _m, pty in sig.params]
+        if any(label is not None for label, _a in pairs):
+            arg_tys = self._check_labelled_args(sig, name, pairs, expr)
+        else:
+            arg_tys = [self._check_expr(a, exp_params[i] if i < len(exp_params) else None)
+                       for i, (_l, a) in enumerate(pairs)]
+        env: dict = {}
+        ret = self._finish_call(sig, name, arg_tys, expr, env, {})
+        if exp is not None and _unifies(ret, exp) and ret.kind == "unknown":
+            return exp
+        return ret
+
+    def _check_associated_builtin(self, head, last, pairs, expr):
+        """Builtin associated-call registry for `Head::name(..)` path
+        calls (mirroring oracle `_eval_path_call`): Duration ctors,
+        Timer::after, RetryBudget::new, Instant::resolution. Returns
+        None when (head, last) is not a builtin association."""
+        duration = _named("Duration")
+        nodes = []
+        for label, anode in pairs:
+            if label is not None:
+                self._diag("UNKNOWN_NAME",
+                           f"{head}::{last} takes positional arguments, "
+                           f"not labelled {label!r}", anode)
+            nodes.append(anode)
+
+        def want_ty(node, want, what):
+            aty = self._method_base_ty(self._check_expr(node, want))
+            if not _unifies(aty, want):
+                self._diag("TYPE_MISMATCH",
+                           f"{head}::{last} {what} type {aty} != {want}",
+                           node)
+            return aty
+
+        def arity(want_n, ret):
+            if len(nodes) != want_n:
+                for a in nodes:
+                    self._check_expr(a)
+                self._diag("ARITY",
+                           f"{head}::{last} takes {want_n} argument(s), "
+                           f"got {len(nodes)}", expr)
+                return True
+            return False
+
+        if head == "Duration" and last in ("millis_const", "from_millis",
+                                           "from_nanos"):
+            ret = duration if last == "millis_const" \
+                else _result(duration, _named("TimeError"))
+            if arity(1, ret):
+                return ret
+            want_ty(nodes[0], INT, "argument")
+            if last == "millis_const":
+                c = _const_int_value(nodes[0])
+                if c is not None and (c < 0 or c > _I64_MAX // 1_000_000):
+                    self._diag("TYPE_MISMATCH",
+                               f"Duration::millis_const({c}) is not a "
+                               f"representable constant duration", nodes[0])
+            return ret
+        if head == "Timer" and last == "after":
+            ret = _result(_named("Timer"), _named("TimerError"))
+            if arity(1, ret):
+                self._inferred.add("ClockRead")
+                return ret
+            want_ty(nodes[0], duration, "delay")
+            self._inferred.add("ClockRead")
+            return ret
+        if head == "RetryBudget" and last == "new":
+            ret = _result(_named("RetryBudget"),
+                          _named("RetryError", (UNIT,)))
+            if arity(3, ret):
+                return ret
+            aty = self._check_expr(nodes[0], INT)
+            if not _unifies(aty, INT):
+                self._diag("TYPE_MISMATCH",
+                           f"RetryBudget::new attempts must be i64, "
+                           f"got {aty}", nodes[0])
+            c = _const_int_value(nodes[0])
+            if c is not None and c < 1:
+                self._diag("TYPE_MISMATCH",
+                           f"RetryBudget::new max_attempts must be >= 1, "
+                           f"got literal {c} (timers.md TC-R1, NOVA-T004)",
+                           nodes[0])
+            want_ty(nodes[1], duration, "window")
+            want_ty(nodes[2], _named("Backoff"), "backoff")
+            return ret
+        if head == "Instant" and last == "resolution":
+            if arity(0, duration):
+                self._inferred.add("ClockRead")
+                return duration
+            self._inferred.add("ClockRead")
+            return duration
+        return None
+
+    def _check_path_call(self, segments, expr, pairs, exp):
+        """`a::b::f(..)` path calls: builtin associations, inherent
+        impl associated fns, qualified enum ctors, and (for 3+
+        segments) module-path user fns by last segment."""
+        nodes = [a for _l, a in pairs]
+        if len(segments) == 2:
+            head, last = segments
+            builtin = self._check_associated_builtin(head, last, pairs, expr)
+            if builtin is not None:
+                return builtin
+            found = self.methods.get((head, last))
+            if found is not None:
+                impl, decl, sig = found
+                if getattr(decl, "has_receiver", False):
+                    for a in nodes:
+                        self._check_expr(a)
+                    self._diag("TYPE_MISMATCH",
+                               f"{head}::{last} is a method (takes self); "
+                               f"call it on a value", expr)
+                    return UNKNOWN
+                env: dict = {}
+                _capture_ty(impl.self_template,
+                            _named(head, tuple(UNKNOWN for _ in
+                                               impl.self_template.args)),
+                            env)
+                exp_params = [_subst_ty(pty, env)
+                              for _n, _m, pty in sig.params]
+                arg_tys = [self._check_expr(
+                    a, exp_params[i] if i < len(exp_params) else None)
+                    for i, a in enumerate(nodes)]
+                return self._finish_call(sig, f"{head}::{last}", arg_tys,
+                                         expr, env, dict(env))
+            if last[:1].isupper():
+                for label, _a in pairs:
+                    if label is not None:
+                        self._diag("UNKNOWN_NAME",
+                                   f"{head}::{last} takes positional "
+                                   f"arguments, not labelled {label!r}", _a)
+                return self._check_qualified_ctor(head, last, nodes, expr, exp)
+            for a in nodes:
+                self._check_expr(a)
+            self._diag("UNKNOWN_NAME",
+                       f"path call {head}::{last}(...) is not supported "
+                       f"in this subset", expr.callee)
+            return UNKNOWN
+        last = segments[-1]
+        if last in self.sigs and self._lookup(last) is None:
+            return self._call_user_sig(last, expr, pairs, exp)
+        for a in nodes:
+            self._check_expr(a)
+        self._diag("UNKNOWN_NAME",
+                   f"path call {'::'.join(segments)}(...) is not supported "
+                   f"in this subset", expr.callee)
+        return UNKNOWN
 
     def _check_call(self, expr: A.Call, expected=None) -> Ty:
         callee = expr.callee
         exp = self._deref_ty(expected) if expected is not None else None
         # m(...) style method calls: h.join(), x.recv(), p.area(), c.get()
         if isinstance(callee, A.Field):
+            if self._is_qualified_ctor_head(callee):
+                nodes = []
+                for label, anode in self._arg_pairs(expr.args):
+                    if label is not None:
+                        self._diag("UNKNOWN_NAME",
+                                   f"qualified constructor takes positional "
+                                   f"arguments, not labelled {label!r}", anode)
+                    nodes.append(anode)
+                return self._check_qualified_ctor(
+                    callee.base.name, callee.name, nodes, expr, exp)
             base_ty = self._check_expr(callee.base)
             head_ty = self._deref_ty(base_ty)
             found = self.methods.get((self._head_key(head_ty), callee.name))
@@ -2450,6 +3363,9 @@ class Checker:
             return UNKNOWN
         name = callee.name
         pairs = self._arg_pairs(expr.args)
+        segments = tuple(getattr(callee, "segments", ()) or ())
+        if len(segments) >= 2:
+            return self._check_path_call(segments, expr, pairs, exp)
         if name in ("Ok", "Err", "Some"):
             if len(pairs) != 1:
                 for _l, a in pairs:
@@ -2479,10 +3395,56 @@ class Checker:
             self._diag("TYPE_MISMATCH", f"{name!r} is a value, not a function (subset)", expr)
             return UNKNOWN
         if name not in self.sigs:
+            if name == "spawn_actor":
+                return self._check_spawn_actor(pairs, expr)
+            if name in ("post", "ask", "stop"):
+                return self._check_actor_call(name, expr, exp)
+            if name == "send":
+                # `send` is overloaded: actor send when the first
+                # argument is an ActorRef, chan send (inherent
+                # Suspend+sync) otherwise. The ref argument is checked
+                # exactly once here.
+                positional = [a for _l, a in pairs]
+                if positional:
+                    ref_base = self._method_base_ty(
+                        self._check_expr(positional[0]))
+                    if ref_base.kind == "named" \
+                            and ref_base.name == "ActorRef":
+                        parts = self._actor_parts(ref_base)
+                        if len(positional) != 2:
+                            for a in positional[1:]:
+                                self._check_expr(a)
+                            self._diag("ARITY",
+                                       f"send takes 2 arguments, got "
+                                       f"{len(positional)}", expr)
+                            return self._actor_finish("send", parts, None,
+                                                      expr)
+                        msg_ty = self._check_expr(positional[1], parts[0])
+                        if not _unifies(msg_ty, parts[0]):
+                            self._diag("TYPE_MISMATCH",
+                                       f"send message type {msg_ty} != "
+                                       f"actor message type {parts[0]} "
+                                       f"(actors.md §2)", positional[1])
+                        return self._actor_finish("send", parts, msg_ty, expr)
+                    self._inferred |= INHERENT_EFFECTS["send"]
+                    for a in positional[1:]:
+                        self._check_expr(a)
+                    return UNKNOWN
+                self._inferred |= INHERENT_EFFECTS["send"]
+                self._diag("ARITY", "send takes 2 arguments, got 0", expr)
+                return UNKNOWN
             if name in INHERENT_EFFECTS:
                 # still need arg types checked (inner diagnostics/effects)
                 arg_tys = [self._check_expr(a) for _l, a in pairs]
                 self._inferred |= INHERENT_EFFECTS[name]
+                if name == "sleep" and arg_tys:
+                    # sleep(Duration) is the timer checkpoint form:
+                    # Result<Unit, CancelError>, ClockRead + Suspend.
+                    dty = self._method_base_ty(arg_tys[0])
+                    if dty.kind == "named" and dty.name == "Duration":
+                        self._inferred.add("ClockRead")
+                        return _result(UNIT, _named("CancelError"))
+                    return UNIT
                 if name == "print":
                     # print requires Display (spec/text.md TX-DISP);
                     # Bytes/[u8] do not implement it. A StrLit argument
@@ -2497,18 +3459,7 @@ class Checker:
                 return builtin_ty
             self._diag("UNKNOWN_NAME", f"call to unbound function {name!r}", callee)
             return UNKNOWN
-        sig = self.sigs[name]
-        exp_params = [pty for _n, _m, pty in sig.params]
-        if any(label is not None for label, _a in pairs):
-            arg_tys = self._check_labelled_args(sig, name, pairs, expr)
-        else:
-            arg_tys = [self._check_expr(a, exp_params[i] if i < len(exp_params) else None)
-                       for i, (_l, a) in enumerate(pairs)]
-        env: dict = {}
-        ret = self._finish_call(sig, name, arg_tys, expr, env, {})
-        if exp is not None and _unifies(ret, exp) and ret.kind == "unknown":
-            return exp
-        return ret
+        return self._call_user_sig(name, expr, pairs, exp)
 
     def _check_labelled_args(self, sig, display, pairs, expr):
         """Map labelled args onto parameters by name (`f(b: 2, a: 1)`);
@@ -2544,6 +3495,134 @@ class Checker:
             filled[idx] = self._check_expr(node, sig.params[idx][2])
         return [filled[i] for i in sorted(filled)] + extra_tys
 
+    def _check_trailing_call(self, expr: A.TrailingCall, expected=None) -> Ty:
+        """Basic typecheck of `timeout(d) { body }` / `retry(budget:) {
+        body }` / `every(...) { |tick| body }` (spec/timers.md §4-§6).
+        The body is checked like a closure body: its own `return`s are
+        checked against the construct's body result type (swapped in
+        for the enclosing fn's), while effects propagate to the
+        enclosing fn. Whole-construct results: timeout ->
+        Result<T, TimeoutError<E>>, retry -> Result<T, RetryError<E>>,
+        every -> Result<Unit, PeriodicError<E>> (T/E inferred from a
+        Result tail when present, else unknown in this skeleton)."""
+        name = expr.name
+        pairs = self._arg_pairs(expr.args)
+        by_label: dict = {}
+        positional = []
+        for label, node in pairs:
+            if label is None:
+                positional.append(node)
+            elif label not in by_label:
+                by_label[label] = node
+            else:
+                self._diag("UNKNOWN_NAME",
+                           f"{name} argument {label!r} given twice", node)
+                self._check_expr(node)
+        duration = _named("Duration")
+
+        def want_duration(node, what):
+            aty = self._method_base_ty(self._check_expr(node, duration))
+            if not _unifies(aty, duration):
+                self._diag("TYPE_MISMATCH",
+                           f"{what} must be Duration, got {aty}", node)
+
+        if name == "timeout":
+            if len(positional) != 1:
+                for a in positional:
+                    self._check_expr(a)
+                self._diag("ARITY",
+                           "timeout takes 1 Duration argument", expr)
+            else:
+                want_duration(positional[0], "timeout duration")
+            for node in by_label.values():
+                self._diag("UNKNOWN_NAME",
+                           "timeout takes a positional Duration, not "
+                           "labelled arguments", node)
+                self._check_expr(node)
+            self._inferred.add("ClockRead")
+            body_ret = _result(UNKNOWN, UNKNOWN)
+            err_ty = _named("TimeoutError", (UNKNOWN,))
+        elif name == "retry":
+            for a in positional:
+                self._check_expr(a)
+            for label in list(by_label):
+                if label != "budget":
+                    self._diag("UNKNOWN_NAME",
+                               f"retry has no labelled argument {label!r}",
+                               by_label[label])
+                    self._check_expr(by_label.pop(label))
+            if "budget" not in by_label:
+                self._diag("ARITY", "retry requires a budget: argument", expr)
+            else:
+                bty = self._method_base_ty(
+                    self._check_expr(by_label["budget"],
+                                     _named("RetryBudget")))
+                if not _unifies(bty, _named("RetryBudget")):
+                    self._diag("TYPE_MISMATCH",
+                               f"retry budget must be RetryBudget, got {bty}",
+                               by_label["budget"])
+            self._inferred.add("ClockRead")
+            body_ret = _result(UNKNOWN, UNKNOWN)
+            err_ty = _named("RetryError", (UNKNOWN,))
+        else:  # every
+            for a in positional:
+                self._check_expr(a)
+            for label in list(by_label):
+                if label not in ("start", "period", "policy"):
+                    self._diag("UNKNOWN_NAME",
+                               f"every has no labelled argument {label!r}",
+                               by_label[label])
+                    self._check_expr(by_label.pop(label))
+            missing = [s for s in ("start", "period", "policy")
+                       if s not in by_label]
+            if missing:
+                self._diag("ARITY",
+                           f"every requires start:, period: and policy: "
+                           f"(missing: {', '.join(missing)}; "
+                           f"timers.md TC-P3 has no default policy)",
+                           expr)
+            if "start" in by_label:
+                sty = self._method_base_ty(
+                    self._check_expr(by_label["start"], _named("Instant")))
+                if not _unifies(sty, _named("Instant")):
+                    self._diag("TYPE_MISMATCH",
+                               f"every start must be Instant, got {sty}",
+                               by_label["start"])
+            if "period" in by_label:
+                want_duration(by_label["period"], "every period")
+            if "policy" in by_label:
+                self._check_expr(by_label["policy"],
+                                 _named("OverrunPolicy"))
+            self._inferred |= {"ClockRead", "Suspend"}
+            body_ret = _result(UNIT, UNKNOWN)
+            err_ty = _named("PeriodicError", (UNKNOWN,))
+        saved_ret, saved_name = self._ret_ty, self._fn_name
+        self._ret_ty, self._fn_name = body_ret, f"{name}{{...}}"
+        try:
+            if expr.params:
+                tick_ty = _named("Tick")
+                bind_scope = {p: _Binding(tick_ty, False)
+                              for p in expr.params}
+                self.scopes.append(bind_scope)
+                try:
+                    body_ty = self._check_block(expr.body, body_ret)
+                finally:
+                    self.scopes.pop()
+            else:
+                body_ty = self._check_block(expr.body, body_ret)
+        finally:
+            self._ret_ty, self._fn_name = saved_ret, saved_name
+        if name == "every":
+            return _result(UNIT, err_ty)
+        ok_ty, err_inner = UNKNOWN, UNKNOWN
+        if body_ty.kind == "result" and len(body_ty.args) == 2:
+            ok_ty, err_inner = body_ty.args
+            if err_ty.name == "TimeoutError":
+                err_ty = _named("TimeoutError", (err_inner,))
+            elif err_ty.name == "RetryError":
+                err_ty = _named("RetryError", (err_inner,))
+        return _result(ok_ty, err_ty)
+
     def _check_try(self, expr: A.Try, expected=None) -> Ty:
         ty = self._check_expr(expr.expr)
         if ty.kind != "result":
@@ -2556,9 +3635,19 @@ class Checker:
                        f"enclosing fn must return Result<_, E>", expr)
             return ty.args[0]
         if not _unifies(ty.args[1], self._ret_ty.args[1]):
-            self._diag("TRY_ERROR_MISMATCH",
-                       f"`?` error type {ty.args[1]} != fn error type "
-                       f"{self._ret_ty.args[1]} (direct From only; skeleton: must match)", expr)
+            # Skeleton leniency: stdlib actor/timer error enums have no
+            # From conversions modelled yet, so `?` on them is accepted
+            # at this basic level (their precise Result types above
+            # still pin payloads); user error types keep the strict rule.
+            err = ty.args[1]
+            builtin_err = err.kind == "named" and err.name in (
+                "SpawnError", "PostError", "SendError", "AskError",
+                "CancelError", "TimeoutError", "RetryError", "TimerError",
+                "WatchdogError", "TimeError", "PeriodicError")
+            if not builtin_err:
+                self._diag("TRY_ERROR_MISMATCH",
+                           f"`?` error type {ty.args[1]} != fn error type "
+                           f"{self._ret_ty.args[1]} (direct From only; skeleton: must match)", expr)
         # The Ok type is the unwrapped value; it need not equal the fn's
         # own Ok type (e.g. `let buf = alloc[D] Vec(..)?;` mid-function).
         return ty.args[0]

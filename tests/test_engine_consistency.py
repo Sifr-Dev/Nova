@@ -146,6 +146,10 @@ def probe_oracle(src: str) -> dict:
 # refinement methods (.isSome/.isNone/.unwrap...), char literals (checker
 # lexer CHAR token -> `char` type) with the `String` type alias, and
 # `Result<Unit, E>` mains that fall off the end (implicit `Ok(())`).
+# Re-probed after the checker gained slices `x[a..b]` (Str slice -> str,
+# Bytes slice -> Bytes, const-boundary check), text builtins
+# (`from_utf8`/`chars`/`to_owned`/`push_str`), and `Head::assoc(..)`
+# path calls (impl associated fns -- `opaque_brand` now both-accepts).
 LEGAL_SUPPORTED: frozenset[str] = frozenset({
     "ALLOC-legal-03-explicit-heap",
     "ALLOC-legal-05-shared-handles",
@@ -165,41 +169,50 @@ LEGAL_SUPPORTED: frozenset[str] = frozenset({
     "par-reduce-init-empty",
     "par-reduce-lowest-index-error",
     "text_interpolation_display",
+    "opaque_brand",
+    "text_bytes",
+    "text_len_slice",
+    "text_owned_borrowed",
+    "text_slice_mid_scalar_panics",
 })
 
 # Checker rejects, oracle parses (checker-subset gaps), grouped by the
 # actual diagnostic/parse error that blocks the checker (probed; where
 # removing the cited construct makes check_source return [], it is the
-# sole blocker). Re-probed after the oracle grew actor ops (spawn_actor/
-# post/send/ask/stop + `&ref`), `::` path expressions, trailing-block
-# timeout/retry calls, slices `x[a..b]`, and Bytes literals: the fixtures
-# below now parse in the oracle but the checker still rejects them
-# (actor stdlib names UNKNOWN_NAME, slice SV205 parse, path/trailing
-# surface parse errors) -- both-accept (LEGAL_SUPPORTED) still fails on
-# the checker side, so they pin here, not in LEGAL_SUPPORTED.
+# sole blocker). Re-probed after the checker grew actor stdlib
+# (spawn_actor/post/send/ask/stop), `::` path calls (Duration/Timer/
+# RetryBudget associations, impl associated fns, qualified enum
+# ctors), trailing-block timeout/retry/every calls, slices `x[a..b]`,
+# and the text builtins: the constructs below now typecheck in the
+# checker, and the fixtures that fully accept moved to
+# LEGAL_SUPPORTED (text_*, opaque_brand). What remains is the
+# schematic effect sets of the CL-2/CL-3 fixtures (checker:
+# MISSING_EFFECT for print/scope/join/Cell charges the fixture
+# signatures do not declare), plus TIMER-legal-03's `&Cell` passed
+# where `&mut Cell` is declared.
 LEGAL_KNOWN_MISMATCHES: dict[str, str] = {
-    # actor stdlib ops + `&ref` borrow (checker: UNKNOWN_NAME spawn_actor/...)
-    "actors-ask-failure-pending": "checker-actor-stdlib-unknown",
-    "actors-ask-no-reply": "checker-actor-stdlib-unknown",
-    "actors-handler-uses-par-map": "checker-actor-stdlib-unknown",
-    "actors-mailbox-full-post": "checker-actor-stdlib-unknown",
-    "actors-post-send-ask-order": "checker-actor-stdlib-unknown",
-    "actors-send-blocks-backpressure": "checker-actor-stdlib-unknown",
-    "actors-stop-semantics": "checker-actor-stdlib-unknown",
-    # slices `x[a..b]` + Bytes/from_utf8 (checker: SV205 expected ']', got '..')
-    "text_bytes": "checker-slice-parse-sv205",
-    "text_len_slice": "checker-slice-parse-sv205",
-    "text_owned_borrowed": "checker-slice-parse-sv205",
-    "text_slice_mid_scalar_panics": "checker-slice-parse-sv205",
-    # `::` path calls / trailing-block timeout-retry (checker parse/UNKNOWN)
-    "TIMER-legal-01-min-inheritance": "checker-path-and-trailing-block",
-    "TIMER-legal-02-scoped-timer-generation": "checker-path-and-trailing-block",
-    "TIMER-legal-03-timeout-retry-budget": "checker-path-and-trailing-block",
-    "TIMER-legal-06-watchdog-single-owner": "checker-path-and-trailing-block",
-    "TIMER-legal-08-watchdog-stale-feed": "checker-path-and-trailing-block",
-    # impl associated calls `Ns::m(..)` (checker: UNKNOWN_NAME)
-    "linear_token_commit": "checker-qualified-call",
-    "opaque_brand": "checker-qualified-call",
+    # actor stdlib resolves; sole blocker is scope{} -> Suspend, which
+    # the actor mains' !{ThreadSpawn, sync, alloc} sets do not declare
+    "actors-ask-failure-pending": "checker-actor-scope-effect",
+    "actors-ask-no-reply": "checker-actor-scope-effect",
+    "actors-handler-uses-par-map": "checker-actor-scope-effect",
+    "actors-mailbox-full-post": "checker-actor-scope-effect",
+    "actors-post-send-ask-order": "checker-actor-scope-effect",
+    "actors-send-blocks-backpressure": "checker-actor-scope-effect",
+    "actors-stop-semantics": "checker-actor-scope-effect",
+    # `::` paths / trailing timeout-retry / Timer / watchdog resolve;
+    # sole blockers are the fixtures' schematic effect sets
+    # (print -> IoWrite, sleep/wait -> Suspend, join -> sync,
+    # Cell(..) -> alloc; TIMER-03 also passes &Cell for &mut Cell)
+    "TIMER-legal-01-min-inheritance": "checker-timer-schematic-effects",
+    "TIMER-legal-02-scoped-timer-generation": "checker-timer-schematic-effects",
+    "TIMER-legal-03-timeout-retry-budget": "checker-timer-schematic-effects",
+    "TIMER-legal-06-watchdog-single-owner": "checker-timer-schematic-effects",
+    "TIMER-legal-08-watchdog-stale-feed": "checker-timer-schematic-effects",
+    # impl associated call `CommitToken::begin(..)` resolves; sole
+    # blockers are main's schematic effect set (print -> IoWrite,
+    # join -> sync)
+    "linear_token_commit": "checker-qualified-call-effects",
 }
 
 # Both engines reject (checker also rejects, so this is not a
@@ -213,15 +226,18 @@ LEGAL_ORACLE_GAPS: dict[str, str] = {
     # plain `as` cast at `sealed.len() as i64` (8:26): oracle "expected
     # expression, got 'as'", checker SV201 at the same site
     "ALLOC-legal-04-sealed-publish": "oracle-cast-as",
-    # `every(...) { |tick| ... }` trailing closures (the `::` paths and
-    # trailing-block surface now parse; 01/02/03/06/08 moved to
-    # LEGAL_KNOWN_MISMATCHES -- checker still rejects, oracle parses)
+    # `every(...) { |tick| ... }` trailing closures (the checker now
+    # parses the pipe form but still rejects on the fixtures' schematic
+    # effect sets; the oracle parser rejects the pipe itself.
+    # 01/02/03/06/08 pin in LEGAL_KNOWN_MISMATCHES: oracle parses,
+    # checker rejects on schematic effects)
     "TIMER-legal-04-periodic-skip-and-coalesce": "oracle-closure-pipe",
     "TIMER-legal-05-periodic-catchup-and-fail": "oracle-closure-pipe",
     # `wcet[...]` tier attribute on fn declarations
     "TIMER-legal-07-wcet-tiers": "oracle-wcet-attribute",
-    # actor ops, slices, and `::` paths now parse in the oracle (moved to
-    # LEGAL_KNOWN_MISMATCHES on re-probe: checker rejects, oracle parses)
+    # actor ops, slices, and `::` paths are now supported by both
+    # engines (text_*/opaque_brand in LEGAL_SUPPORTED; the rest pin in
+    # LEGAL_KNOWN_MISMATCHES on schematic effect sets)
     # comptime fn / `type` decl / `trait` decl (oracle program = fn/struct/enum)
     "dynamic_comptime_reflect": "oracle-comptime-type-trait-decl",
     "dynamic_typeid": "oracle-comptime-type-trait-decl",
@@ -234,13 +250,14 @@ LEGAL_ORACLE_GAPS: dict[str, str] = {
     # square-bracket generic parameter lists on fn declarations
     # (indexed_generic_shape now both-accepts -- see LEGAL_SUPPORTED)
     "indexed_successor": "oracle-square-generic-fn-params",
-    # `impl` associated calls `Ns::m(..)` now parse in the oracle (moved
-    # to LEGAL_KNOWN_MISMATCHES: checker rejects, oracle parses)
+    # `impl` associated calls `Ns::m(..)` are now supported by both
+    # engines (opaque_brand in LEGAL_SUPPORTED; linear_token_commit
+    # pins in LEGAL_KNOWN_MISMATCHES on schematic effects)
     # closures `|x| ...`
     "par-nested-helping-progress": "oracle-closure-pipe",
     "par-trailing-closure-form": "oracle-closure-pipe",
-    # slices `x[a..b]` now parse in the oracle (moved to
-    # LEGAL_KNOWN_MISMATCHES: checker rejects SV205, oracle parses)
+    # slices `x[a..b]` are now supported by both engines (text_*
+    # fixtures in LEGAL_SUPPORTED)
 }
 
 # Illegal fixtures that currently are NOT cleanly rejected (accepted, or
