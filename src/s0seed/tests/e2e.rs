@@ -544,14 +544,23 @@ fn bump_alloc_intrinsic() {
     // Narrowed runtime surface (no oracle coverage): bump_alloc
     // returns 8-aligned, strictly increasing, never-freed arena
     // pointers; exhaustion and negative sizes trap 101. Arena is
-    // 256 KiB, so a single 1_000_000-byte request must trap.
+    // a 16 MiB reservation (minus the 16 bytes parked at its base
+    // for argc/argv): a 1_000_000-byte request now succeeds where
+    // the old 256 KiB arena trapped, and a single request larger
+    // than the whole arena must still trap.
     assert_run(
         "fn main() { let a: i64 = bump_alloc(24); let b: i64 = bump_alloc(16); \
          print(b - a); print(a % 8); print(b > a); }",
         b"24\n0\ntrue\n",
         0,
     );
-    assert_run("fn main() { print(bump_alloc(1000000)); }", b"", 101);
+    assert_run(
+        "fn main() { let p: i64 = bump_alloc(1000000); \
+         print(p > 0); print(p % 8); }",
+        b"true\n0\n",
+        0,
+    );
+    assert_run("fn main() { print(bump_alloc(20000000)); }", b"", 101);
     assert_run("fn main() { print(bump_alloc(0 - 1)); }", b"", 101);
 }
 
@@ -618,6 +627,70 @@ fn file_write_and_read_intrinsics() {
         b"",
         101,
     );
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+#[test]
+fn read_file_exact_charge_and_large_arena_totals() {
+    // read_file charges its exact rounded size (len + 16 aligned)
+    // and the entry arena is 16 MiB. Regression coverage for the
+    // old regime (256 KiB arena + fixed 65545-byte charge per
+    // read), under which every case below except the empty file
+    // trapped 101 on arena exhaustion.
+    //
+    // Several files in one process totalling > 256 KiB of content
+    // (5 x 60000 = 300000 bytes; each under the 65536 read cap).
+    {
+        let chunk = vec![b'a'; 60_000];
+        let src = "fn main() { let a = read_file(\"f1.txt\"); let b = read_file(\"f2.txt\"); let c = read_file(\"f3.txt\"); let d = read_file(\"f4.txt\"); let e = read_file(\"f5.txt\"); print(len(a) + len(b) + len(c) + len(d) + len(e)); print(len(a)); }";
+        let (out, code, dir) = run_in_tempdir(
+            src,
+            &[
+                ("f1.txt", chunk.as_slice()),
+                ("f2.txt", chunk.as_slice()),
+                ("f3.txt", chunk.as_slice()),
+                ("f4.txt", chunk.as_slice()),
+                ("f5.txt", chunk.as_slice()),
+            ],
+        );
+        assert_eq!(out, b"300000\n60000\n");
+        assert_eq!(code, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // Repeated small reads: 1000 x 200 bytes at the exact charge
+    // (216 bytes/read) is ~216 KiB total, but at the old fixed
+    // 65545-byte charge it would be ~65 MB and exhaust even the
+    // 16 MiB arena.
+    {
+        let small = vec![b'x'; 200];
+        let src = "fn main() { let mut total: i64 = 0; let mut i: i64 = 0; while i < 1000 { let s: str = read_file(\"small.txt\"); total = total + len(s); i += 1; } print(total); }";
+        let (out, code, dir) = run_in_tempdir(src, &[("small.txt", small.as_slice())]);
+        assert_eq!(out, b"200000\n");
+        assert_eq!(code, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // Exact allocation up front, not just net of a max buffer:
+    // leave only 4096 arena bytes spare (16 MiB - 16 parked argv
+    // bytes - this bump_alloc), then a 200-byte read_file whose
+    // exact charge is 216 bytes must still succeed (a fixed
+    // 65545-byte charge would trap).
+    {
+        let small = vec![b'x'; 200];
+        let src = "fn main() { let p: i64 = bump_alloc(16773104); print(p > 0); print(len(read_file(\"small.txt\"))); }";
+        let (out, code, dir) = run_in_tempdir(src, &[("small.txt", small.as_slice())]);
+        assert_eq!(out, b"true\n200\n");
+        assert_eq!(code, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // Empty file: zero-size reports take the fallback path and
+    // still produce an empty str.
+    {
+        let src = "fn main() { print(len(read_file(\"empty.txt\"))); print(read_file(\"empty.txt\") == \"\"); }";
+        let (out, code, dir) = run_in_tempdir(src, &[("empty.txt", b"")]);
+        assert_eq!(out, b"0\ntrue\n");
+        assert_eq!(code, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(unix, target_arch = "x86_64"))]

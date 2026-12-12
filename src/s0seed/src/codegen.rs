@@ -7,8 +7,10 @@
 //! Runtime representation (narrowed subset, see `README.md`):
 //! every value occupies one 8-byte slot. Extended values are
 //! pointers (held in an i64 slot) into a bump-arena obtained with
-//! `mmap` at process entry (256 KiB, `PROT_READ|PROT_WRITE`,
-//! `MAP_PRIVATE|MAP_ANONYMOUS`; BOOTSTRAP SS8 tier syscall 9), or
+//! `mmap` at process entry (16 MiB virtual reservation,
+//! `PROT_READ|PROT_WRITE`, `MAP_PRIVATE|MAP_ANONYMOUS`; BOOTSTRAP
+//! SS8 tier syscall 9 — anonymous pages are demand-backed, so the
+//! reservation costs address space, not resident memory), or
 //! into read-only data for string literals:
 //! * `str` — `[+0]=byte_len, [+8..]=bytes, NUL after` (the NUL is
 //!   not counted; `len()` returns the header = byte length).
@@ -76,8 +78,14 @@ const TRAP_LABEL: &str = "__s0_trap";
 const MAIN_ERR_LABEL: &str = "__s0_main_err";
 const RESERVED_PREFIX: &str = "__s0_";
 
-/// Bump arena size mapped at entry (bytes).
-const ARENA_SIZE: i64 = 262_144;
+/// Bump arena size mapped at entry (bytes): a 16 MiB virtual
+/// reservation (`MAP_PRIVATE|MAP_ANONYMOUS`, so pages commit only
+/// as touched). The entry stub maps exactly this many bytes, sets
+/// the arena end (`R12 = base + ARENA_SIZE`), starts the bump
+/// cursor at `base + 16` (past the parked argc/argv pair at
+/// `base+0`/`base+8`), and `emit_arena_base` recovers the base as
+/// `R12 - ARENA_SIZE` — every use must go through this constant.
+const ARENA_SIZE: i64 = 16 * 1024 * 1024;
 /// Hard cap on `read_file` content bytes (narrowed subset).
 const READ_CAP: i64 = 65_536;
 
@@ -5719,6 +5727,28 @@ impl<'a> Compiler<'a> {
     /// `read_file(path)`: openat(O_RDONLY) + read loop into a fresh
     /// bump buffer `[len][bytes][NUL]`, capped at READ_CAP bytes.
     /// Traps 101 on open/read/close error or oversize files.
+    ///
+    /// Allocation is exact where the size is knowable up front: a
+    /// regular file is sized with `fstat` (BOOT-tier syscall 5;
+    /// `st_size` at `stat` offset 48, `st_mode` at offset 24) and
+    /// bump-allocates `size + 16` bytes (the allocator aligns the
+    /// request to 8), instead of the old fixed `READ_CAP + 9`
+    /// charge for every read. A regular file larger than READ_CAP
+    /// traps 101 before allocating, as before. Non-regular files,
+    /// zero-size regular files (a truly empty file or a size-less
+    /// pseudo-file such as procfs, whose reported size cannot be
+    /// trusted), and `fstat` failures fall back to the old
+    /// max-size buffer; on that path (and if a regular file shrank
+    /// since the `fstat`) the bump cursor is rewound at the end to
+    /// `buf + align8(len + 16)`, so the net arena charge is the
+    /// exact rounded size either way. The read loop is bounded by
+    /// a limit pointer in R9 (preserved by `gen_bump_alloc_inplace`
+    /// and by syscalls): `buf + alloc - 1` on the exact path
+    /// (reserving the NUL), `buf + 8 + READ_CAP` on the fallback
+    /// path (whose spare byte takes the probe + NUL). Reaching the
+    /// limit probes one more byte: EOF finishes, anything else
+    /// (more data, or an error) traps 101 — so a file of exactly
+    /// READ_CAP bytes succeeds and READ_CAP+1 traps, as before.
     fn gen_read_file(&mut self, ctx: &mut FnCtx, path: &Expr) -> Result<()> {
         self.gen_expr(ctx, path)?;
         self.asm.mov_r64_r64(R15, RAX); // path buffer
@@ -5732,22 +5762,62 @@ impl<'a> Compiler<'a> {
         self.asm.test_r64_r64(RAX, RAX);
         self.asm.jcc(CC_S, TRAP_LABEL);
         self.asm.mov_r64_r64(R13, RAX); // fd
+        let l_fallback = self.new_label("__s0_L");
+        let l_top = self.new_label("__s0_L");
+        let l_done = self.new_label("__s0_L");
+        let l_read = self.new_label("__s0_L");
+        // Size the file with fstat into a 144-byte stack buffer
+        // (`struct stat` on x86-64 Linux is 144 bytes).
+        self.asm.sub_r64_imm(RSP, 144);
+        self.asm.mov_r64_imm(RAX, 5); // SYS_fstat
+        self.asm.mov_r64_r64(RDI, R13);
+        self.asm.mov_r64_r64(RSI, RSP);
+        self.asm.syscall();
+        self.asm.test_r64_r64(RAX, RAX);
+        self.asm.jcc(CC_S, &l_fallback); // fstat failed -> fallback
+        self.asm.mov_r64_load(R8, RSP, 48); // st_size
+        self.asm.mov_r64_load(R9, RSP, 24); // st_mode (+ st_uid above)
+        self.asm.and_r64_imm(R9, 0xF000); // S_IFMT
+        self.asm.cmp_r64_imm(R9, 0x8000); // S_IFREG
+        self.asm.jcc(CC_NE, &l_fallback); // not a regular file
+        self.asm.test_r64_r64(R8, R8);
+        self.asm.jcc(CC_S, TRAP_LABEL); // negative size (cannot happen)
+        self.asm.jcc(CC_E, &l_fallback); // zero size: trust no reported size
+        self.asm.cmp_r64_imm(R8, READ_CAP);
+        self.asm.jcc(CC_A, TRAP_LABEL); // oversize: trap before allocating
+        self.asm.add_r64_imm(RSP, 144);
+        self.asm.mov_r64_r64(R9, R8); // size (preserved by bump_alloc)
+        self.asm.mov_r64_r64(RAX, R8);
+        self.asm.add_r64_imm(RAX, 16); // exact request; allocator aligns
+        self.gen_bump_alloc_inplace();
+        self.asm.mov_r64_r64(R14, RAX); // buf
+        self.asm.mov_r64_r64(R15, R14);
+        self.asm.add_r64_imm(R15, 8); // cursor
+        // Limit = buf + align8(size + 16) - 1 (reserve the NUL).
+        self.asm.add_r64_imm(R9, 16);
+        self.asm.and_r64_imm(R9, -8);
+        self.asm.add_r64_r64(R9, R14);
+        self.asm.sub_r64_imm(R9, 1);
+        self.asm.jmp(&l_top);
+        // Fallback: old max-size buffer (rsp still holds the stat
+        // scratch on every path that lands here).
+        self.asm.label(&l_fallback);
+        self.asm.add_r64_imm(RSP, 144);
         self.asm.mov_r64_imm(RAX, READ_CAP + 9);
         self.gen_bump_alloc_inplace();
         self.asm.mov_r64_r64(R14, RAX); // buf
         self.asm.mov_r64_r64(R15, R14);
         self.asm.add_r64_imm(R15, 8); // cursor
-        let l_top = self.new_label("__s0_L");
-        let l_done = self.new_label("__s0_L");
-        let l_read = self.new_label("__s0_L");
+        self.asm.mov_r64_r64(R9, R14);
+        self.asm.add_r64_imm(R9, READ_CAP + 8); // limit (see doc)
         self.asm.label(&l_top);
-        self.asm.mov_r64_r64(RDX, R14);
-        self.asm.add_r64_imm(RDX, READ_CAP + 8);
+        self.asm.mov_r64_r64(RDX, R9);
         self.asm.sub_r64_r64(RDX, R15); // remaining capacity
         self.asm.jcc(CC_NE, &l_read);
-        // Buffer exactly full (alloc has one spare byte for this
-        // probe + the NUL): a 1-byte probe distinguishes a file of
-        // exactly READ_CAP bytes (EOF -> done) from oversize.
+        // At the limit (the allocation has a spare byte here for
+        // this probe + the NUL): a 1-byte probe distinguishes a
+        // file ending exactly at the limit (EOF -> done) from one
+        // with more data (oversize / grew since the fstat).
         self.asm.mov_r64_imm(RAX, 0); // SYS_read
         self.asm.mov_r64_r64(RDI, R13);
         self.asm.mov_r64_r64(RSI, R15);
@@ -5777,6 +5847,17 @@ impl<'a> Compiler<'a> {
         self.asm.syscall();
         self.asm.test_r64_r64(RAX, RAX);
         self.asm.jcc(CC_S, TRAP_LABEL);
+        // Rewind the bump cursor to the exact rounded charge
+        // `align8(len + 16)` (a no-op when the exact path read a
+        // full-size file; frees the tail on the fallback path and
+        // when a regular file shrank since the fstat).
+        self.asm.mov_r64_r64(RAX, R15);
+        self.asm.sub_r64_r64(RAX, R14);
+        self.asm.sub_r64_imm(RAX, 8); // len
+        self.asm.add_r64_imm(RAX, 16);
+        self.asm.and_r64_imm(RAX, -8);
+        self.asm.mov_r64_r64(RBX, R14);
+        self.asm.add_r64_r64(RBX, RAX);
         self.asm.mov_r64_r64(RAX, R14);
         Ok(())
     }

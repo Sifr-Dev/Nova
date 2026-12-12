@@ -15,8 +15,8 @@
 //! `read_file`/`write_file`/`argv_len`/`argv_get` intrinsics
 //! (BUILTIN-IO SS3.0 argv surface: `Result<Str, ArgvError>` with
 //! `.OutOfBounds`/`.InvalidUtf8` errors as values, never traps)
-//! over a 256 KiB `mmap` bump
-//! arena. Output is a direct strict-profile x86-64 Linux ELF
+//! over a 16 MiB `mmap` bump arena (virtual reservation). Output
+//! is a direct strict-profile x86-64 Linux ELF
 //! (layout ported from `tools/elf_emitter.py`). Multiple files
 //! form one translation unit (see [`compile_sources`]): each file
 //! is a module, `pub` items are exported across files, and

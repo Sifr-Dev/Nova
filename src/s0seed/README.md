@@ -177,7 +177,7 @@ signed record, toolchain pin, DDC audit and the full §3.1 surface
   |---|---|---|
   | `len(x)` | `str`/`Bytes`/`Array` → `i64` | Header length: byte count for `str`/`Bytes` (TX-LEN), element count for `Array`; `len(char)` is a compile error. |
   | `bump_alloc(n)` | `i64` → `i64` (pointer) | 8-aligned bump allocation of `n` bytes from the arena below; never freed; traps 101 if `n < 0` or the arena is exhausted. |
-  | `read_file(path)` | `str` → `str` | `openat(O_RDONLY)` + read loop into a fresh bump buffer; content capped at 65536 bytes; traps 101 on open/read/close error or oversize. |
+  | `read_file(path)` | `str` → `str` | `openat(O_RDONLY)` + `fstat` sizing + read loop into a fresh bump buffer; content capped at 65536 bytes; traps 101 on open/read/close error or oversize. Regular files allocate their exact rounded size (`len + 16`, aligned to 8 by the allocator — never a fixed 65545-byte charge per read); non-regular/zero-size files read into a max buffer whose bump cursor is rewound to that exact size afterwards. |
   | `write_file(path, data)` | `str, str` → `i64` | `openat(O_WRONLY|O_CREAT|O_TRUNC, 0644)` + write-all + close; returns bytes written; traps 101 on any IO error. |
   | `argv_len()` | `() !{}` → `i64` | OS argument count parked at entry (BUILTIN-IO BIO-ARGV1; index 0 is the program name as invoked). Pure (`!{}` per BIO-E2): no effects charged. |
   | `argv_get(i)` | `i64 !{}` → `Result<Str, ArgvError>` | Checked accessor (BIO-ARGV2): out-of-range (incl. negative) is `Err(.OutOfBounds(i, argv_len()))`, invalid-UTF-8 OS bytes at index `i` are `Err(.InvalidUtf8(i))` — both plain `Err` values, never traps, validated lazily per accessed index. `ArgvError` is a builtin enum (tags `OutOfBounds=0`, `InvalidUtf8=1`); a program may instead declare `enum ArgvError { .OutOfBounds(i64, i64), .InvalidUtf8(i64) }` at exactly that shape (any other shape is rejected). Narrowed divergence from BIO-ARGV3: the seed's header-prefixed `str` cannot view OS bytes in place, so a successful call copies into the arena — arena exhaustion there (or on the `Result` record) traps 101, like `read_file`. |
@@ -211,13 +211,14 @@ zero-extended (unsigned) from the width's top bit — so the slot
 ABI and the `Array`/struct/enum layouts below are
 width-independent; every producer (literal, operation, call,
 store, conversion) normalises. Extended values are pointers
-into a 256 KiB bump arena `mmap`ed at process entry
+into a 16 MiB bump arena `mmap`ed at process entry (a virtual
+reservation — anonymous pages commit only as touched)
 (`PROT_READ|PROT_WRITE`, `MAP_PRIVATE|MAP_ANONYMOUS`), except
 string literals, which point into read-only data. The arena's
 first 16 bytes are reserved at entry for the parked OS argv pair
 (`[base+0]` = `argc`, `[base+8]` = `&argv[0]`, captured from the
 initial stack before they were discarded; the bump cursor starts
-at `base+16`, and the base is recoverable as arena-end − 256 KiB
+at `base+16`, and the base is recoverable as arena-end − 16 MiB
 because the end register is invariant):
 
 - `str`: `[+0]=byte_len, [+8..]=bytes, NUL after` (NUL not counted).
@@ -249,7 +250,7 @@ frame); a trap does not run pending defers (narrowed divergence
 from SM-U1, pinned in `tests/e2e.rs`).
 Emitted programs use only BOOT-tier syscalls (BOOTSTRAP §8.1):
 `mmap` (9) at entry, plus `write` (1), `read` (0), `openat` (257),
-`close` (3) and `exit` (60) as needed. The ELF layout is unchanged
+`close` (3), `fstat` (5, `read_file` sizing) and `exit` (60) as needed. The ELF layout is unchanged
 (single R+X `PT_LOAD` + `PT_GNU_STACK`, no sections/notes), so
 `tools/elf_check.py --strict` still passes on emitted programs.
 
@@ -318,7 +319,7 @@ and `print` of a unit value is rejected instead of typed.
 | Effects `!{...}` ⊆ declared | Implemented narrowed (closed GRAMMAR §3.2 atoms validated; inferred ⊆ declared enforced only when `!{...}` is written, omitted clause unchecked; `print`→`IoWrite`, `read_file`→`FsRead`+`alloc`, `write_file`→`FsWrite`+`alloc`, `bump_alloc`→`alloc`, `spawn`→`ThreadSpawn` if present, explicit `panic`→`panic`; implicit traps charge no `panic` per DLOG-FREEZE Q8; transitive through user-fn calls) |
 | Checked numerics, literal range errors, default `i64` | Implemented per width (`i8`–`u64`; literal/mixed-width errors are compile errors, runtime overflow/div0 traps 101) |
 | Concurrency spellings rejected | Implemented (rejected as outside subset) |
-| Runtime: bump allocation, UTF-8 len/slice, file+stdout, exit 0/1/101 | Implemented narrowed (256 KiB arena, 64 KiB read cap; exit 1 is `main -> Result` `Err`, 101 is trap; see above) |
+| Runtime: bump allocation, UTF-8 len/slice, file+stdout, exit 0/1/101 | Implemented narrowed (16 MiB arena, 64 KiB read cap, exact-size `read_file` charge; exit 1 is `main -> Result` `Err`, 101 is trap; see above) |
 | BUILTIN-IO argv (`argv_len`/`argv_get`, `ArgvError`) | Implemented narrowed (BIO-ARGV1/2 as written: bounds/UTF-8 are `Err` values, never traps, lazy per index; BIO-ARGV3 no-copy view narrowed to an arena copy for the header-prefixed `str`, trapping 101 only on arena exhaustion; `ArgvError` builtin enum, or user-declared at the exact §1 shape) |
 
 ## Layout
