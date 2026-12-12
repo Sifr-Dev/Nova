@@ -358,10 +358,17 @@ class TestConformanceAndGate(NovaCliCase):
         self.assertIn("GATE corpus PASS", r.stdout)
 
     def test_gate_unsigned_exit3(self):
-        # The corpus manifest is unsigned in this tree (Gate0 signing
-        # blocker), so the default gate run fails `signed` with the
-        # signing exit code 3.
-        r = nova("gate")
+        # Manifest is signed, but with no trusted pubkey supplied
+        # (env cleared so CI's NOVA_SIGN_PUBKEY_FILE cannot leak in)
+        # the default gate run fails `signed` with exit code 3.
+        import os
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("NOVA_SIGN_PUBKEY_FILE", "NOVA_SIGN_KEY_FILE",
+                            "NOVA_CONFORMANCE_KEY")}
+        r = subprocess.run(
+            [sys.executable, str(CLI), "gate"],
+            cwd=ROOT, capture_output=True, text=True, env=env,
+        )
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("GATE signed FAIL", r.stdout)
 
