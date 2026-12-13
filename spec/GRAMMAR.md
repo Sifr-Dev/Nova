@@ -652,27 +652,6 @@ though it parses:
    (SPEC-0001 Comptime row); the grammar exposes no comptime-only
    production beyond the optional `comptime` qualifier on `fn`.
 
-## 9. Non-goals: forms this grammar does not contain
-
-The following have NO production above and MUST be rejected by the
-front end (the first three with migration diagnostics E2001–E2003):
-
-| Rejected form | Status |
-|---|---|
-| `async fn` / `async` blocks | reserved word; suspension is `Suspend` + `spawn`/`join()` |
-| prefix or postfix `await` | reserved word; `handle.join()` replaces it |
-| builtin `Task[T]` / `Future` types | reserved identifier; `Handle<T>` replaces it |
-| `task{}` blocks, detached spawn | no production; `spawn` only inside `scope{}` |
-| square-bracket generics `Result[T,E]` | `[` is index/slice/list only |
-| braceless bodies, newline termination, empty `;` | SV201/SV202/SV203 parse errors |
-| `pub(crate)` / `pub(super)` and any tiered visibility | module-boundary `pub` only |
-| lifetime parameters/arguments (`'a` in type position) | region inference; no production |
-| macros of any spelling (definition or invocation) | none in v1; `!` introduces effects only |
-| `try`/`catch`/`throw`/`raise` constructs, `effects {}`/`effects []`/`requires` effect spellings, algebraic handlers (`handle`/`perform`) | no production; `Result<T,E>` + `fail e;` + trailing `!{...}` only |
-| `if let` | use `match { .Ctor(..) when guard => ... }` |
-| effect atoms `io`/`fs`/`net`/`clock`/`env`/`async`/`spawn` (atom position) | closed atom set, §3.2 |
-| numeric suffixes, `isize`/`usize`, `finally` | no production; see §2.3, §7 |
-
 ## 10. Worked example (canonical spellings)
 
 ```nova

@@ -269,55 +269,6 @@ by running its tests from the repo root (command per
 PYTHONPATH=src python3 -m unittest discover -s src/incremental/tests -v
 ```
 
-## Caveats
-
-Consolidated from the "Caveats" section of each file -- those
-sections are authoritative; this is a summary.
-
-- **Oracle != compiled Nova** (`RESULTS.md`): the oracle is a
-  Python tree-walk over a subset; its numbers describe CPython
-  tree-walk overhead. Types/effects are parsed and discarded.
-  String-concat rows also conflate differing stdlib growth
-  strategies (Rust `String + &str` may reuse its allocation;
-  CPython `str + str` allocates).
-- **Codegen != production compiler** (`CODEGEN-RESULTS.md`):
-  naive i64-only subset (<= 6 params, direct calls/recursion),
-  stack slots + spill-everywhere, no register allocation, no
-  inlining; `-O0` has no optimisation and `-O1` adds only literal
-  constant folding + spill peepholes. Its arithmetic has **no
-  checked-overflow traps** (unlike oracle/spec), so its numbers
-  are optimistic relative to spec semantics; no workload here
-  overflows i64, so checksums are unaffected.
-- **rustc -O2 may not run a literal scalar loop**: at opt-level 2
-  it may inline/vectorise/strength-reduce (loopsum may become a
-  closed form). Checksums/stdout are verified on every run, but
-  the instruction stream need not match the source loop.
-- **Compile rows compare different scopes of work**
-  (`COMPILE-RESULTS.md`): diagnostics-only vs ELF emission vs
-  full LLVM+link; warm caches (PERF-COMP is warm-start wall, not
-  cold-cache); Rust has no in-process row. Startup floors are
-  references only -- never subtracted.
-- **Scaling covers one workload shape** (`SCALING-RESULTS.md`):
-  many independent, identical-shape i64 functions; in-process and
-  subprocess-wall rows are kept separate; the Rust row's wall
-  includes printing the entire CST (stdout to `/dev/null` during
-  timing), so it is not pure parse time. Its ratios are
-  descriptive medians of that run only.
-- **Incremental file documents a previous O(N^2) demand shape**
-  (`INCREMENTAL-RESULTS.md`): in-process only (no daemon, watcher
-  or subprocess), "cold" means no-cache in a warm process. The
-  previous design (every `check` re-demanding `index`, which
-  re-demanded every `interface`) measured ~15x slower than the
-  naive recheck on this corpus; the file's current engine stats
-  are linear (0 demands warm, 301 on the supplementary 1-file
-  edit). Check `src/incremental`'s current status by running its
-  tests (see section 5).
-- **Single-machine microbenchmarks**: no pinning/governor/
-  isolation; treat small differences as noise. All ratios are
-  descriptive ratios of this run's medians on this machine.
-  No PERF budget ID publishes numeric ceilings, so no pass/fail
-  verdict against a ceiling is claimed in any file.
-
 ## What would need to happen before any "faster" claim
 
 A claim of the form "Nova (compiled) is faster than X" would

@@ -359,12 +359,3 @@ Parse-level (raised, not returned): `SV201` missing `;`, `SV202` empty
   variant by name (grammar says expected-type resolution — the lenient
   fallback is a subset convenience). No tuple/unit structs, no
   per-field visibility, no move/`Copy`/drop field semantics.
-
-## Non-goals
-
-Integer widths and literal ranges per-width,
-full WCET structural budgets (only the acyclic-graph rule is enforced),
-`Copy`/move analysis for cast extraction ownership (borrowed-source
-`as? T` shapes are not distinguished),
-channels/`select`/`shield`, move/drop analysis, and unused-effect
-warnings.

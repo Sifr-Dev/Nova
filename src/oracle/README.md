@@ -259,41 +259,6 @@ world already printed.
   converts the outcome and remaining defers still run (a second trap
   aborts remaining cleanup).
 
-## Non-goals / TODO
-
-Compound assignment (`+=` ...), bitwise `| ^ &` as operators,
-floats, `if` as an expression value,
-static checking, effects enforcement, timers/deadline constructs at run
-time beyond the sequential host simulation (`timeout`/`Timer`/watchdog
-trap `type`; `retry`/`every` run on the host fake clock — see above;
-`sleep(n)`/`sleep(Duration)` host inherited), handle escape/move checking
-(spawn captures binding places; double-join / join-after-scope-exit /
-spawn-outside-scope trap). Decl-level non-goals: top-level `type`
-aliases, top-level `const`, `use`/`mod`, `let` destructuring patterns,
-and tuple field access (`.0`) are parse errors. Trait/impl limits:
-generics are nominal-head-only (impl/trait/method type args, bounds,
-and `where` clauses parse & drop — no monomorphisation, no bound or
-conformance checking, `Fn(..)` trait-refs unsupported; generic *fn*
-instantiations bind type args only for `type_id<T>()`/`reflect<T>()`);
-`dyn Trait` values are host wrappers (no vtable — dispatch checks the
-single trait's surface then the concrete impl; a `dyn Trait` type
-*annotation* alone still does not convert, casts do); associated
-types/consts are name-only
-(no projection resolution, `Self::Item` is just a dropped type).
-Honest leniencies of the
-new subset: generic bounds/`where` clauses and value-pattern modes are
-parsed & dropped (a `where` bound containing `{` ends the clause early);
-`..` in struct patterns is parsed but not enforced; or-patterns are not
-required to bind identical name sets (duplicate binds within one
-alternative trap); same-named variants of different enums match by
-variant name alone; bare `Some`/`None`/`Ok`/`Err` are accepted though
-GRAMMAR.md §3.4 wants dotted ctors everywhere (the first10 examples use
-the bare spellings); `?`/`fail` use identity `From` only and return
-`Err` from any fn regardless of its declared type; list-literal
-Array-vs-Tensor shape is inferred from nesting (no expected-type
-elaboration), and field writes through a temporary place
-(`make().x = 1`) are allowed but discarded.
-
 ## Layout
 
 | File | Role |

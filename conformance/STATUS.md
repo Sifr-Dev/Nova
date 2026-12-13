@@ -319,13 +319,3 @@ Reason groups:
 | `text_len_slice` | legal | CL-2 | — | pass | fail | unsupported | unsupported | unsupported |
 | `text_owned_borrowed` | legal | CL-2 | — | pass | pass | unsupported | unsupported | unsupported |
 | `text_slice_mid_scalar_panics` | panic | CL-2 | — | pass | pass | unsupported | unsupported | unsupported |
-
-## Method & limitations
-
-- Fixtures and goldens come from `conformance/manifest.json` only (113 entries); `conformance/disguised/` generated variants are not source fixtures and are not run here.
-- Python engines run in-process with `PYTHONPATH=<root>/src` added by the script; oracle output is the recording FakeWorld's printed lines, codegen ELFs are executed with a 5s timeout in a temp dir.
-- Rust lexer: temp harness crate (path dep on `src/lexer`, zero-dependency, `--offline`); `lex_bytes` + `verify_lossless()`. Rust parser: `cargo build --offline` of `src/parser`, then the `nova-parser` binary per fixture (CST stdout discarded).
-- codegen reuses the checker subset parser, so its parse-unsupported groups overlap the checker's by construction; oracle has its own subset parser.
-- Several slice fixtures use provisional pre-grammar surface syntax (square-bracket indexed types `Array[i64, 3]`, `alloc[ScopeArena]`, trailing-block `timeout(...) { ... }`/`par_map(...) { |x| ... }`, `wcet[...]`). Where those disagree with GRAMMAR.md the grammar wins for the language, but these fixtures are what the engines above actually receive — hence the large `unsupported` counts. That is a corpus/engine subset mismatch, reported as-is.
-- Timeout: 30s per Rust subprocess, 5s per codegen ELF; oracle fuel is its built-in 1,000,000-step limit.
-- Machine-readable details (per-fixture group + engine message): rerun with `--json-out PATH`.

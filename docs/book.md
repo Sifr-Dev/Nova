@@ -268,21 +268,6 @@ quoted concept line diffed against its `.nova` file — is now automated
 by this gate. Re-run it whenever an example, an `.out` file, or a spec
 is added, renamed, or edited.
 
-### Known gaps the gate does not hide
-
-- The oracle interpreter (`src/oracle/`, subset skeleton,
-  [`src/oracle/README.md`](../src/oracle/README.md)) cannot run any
-  first-ten example today: all ten fail at parse time. The `.out`
-  files are the expected outputs on record, not oracle-produced
-  golden output.
-- The Rust parser (`src/parser/`, [`src/parser/README.md`](../src/parser/README.md))
-  rejects the first-ten examples' square-bracket generic spellings;
-  canonical angle-bracket generics are defined in
-  [`spec/GRAMMAR.md`](../spec/GRAMMAR.md) §3.3, which wins over older
-  spellings. Reconciling example spelling with the grammar is spec
-  work, not something this book may paper over by editing copies —
-  under the single-source rule, the fix lands in the `.nova` files.
-
 ## Missing / planned
 
 The following paths are **referenced by name only** (in backticks,

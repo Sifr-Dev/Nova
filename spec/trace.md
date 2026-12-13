@@ -385,15 +385,6 @@ Levels are cumulative. `nvif verify [--level 0|1|2|structure|chain|deep] PATH`
   accepted but behaves as level 1 (deep checks need the surrounding bundle;
   use `verify_path`).
 
-### 9.2 Level boundaries (what each level deliberately does not see)
-
-* A canonical-but-tampered text passes level 0 and fails level 1 (`E105`)
-  when the tampered segment has children (§3 anchoring caveat).
-* Missing blobs and stale binaries pass levels 0–1 and fail level 2
-  (`E111`/`E112`).
-* A bundle below level 2 is verified on its text alone: manifest, blobs
-  and binary are ignored (the directory must still contain `trace.nvif`).
-
 ### 9.3 CLI
 
 `nvif digest FILE` (level-0 parse, prints trace digest), `nvif verify`

@@ -71,23 +71,3 @@ sequences: body tweaks, signature flips, effect toggles, callee
 renames, parse breaks/heals, file add/remove, restores) assert the
 incremental engine agrees with it after every step, and that an
 immediate no-op rebuild executes nothing.
-
-## Limits (skeleton scope)
-
-- In-memory CAS only; no persistence, no eviction policy.
-- Single-threaded; executors must demand dependencies before
-  `resolve()` (dependencies demanded inside a compute thunk are not
-  recorded).
-- ASTs are re-parsed inside compute thunks: only interface values
-  and diagnostics are cached (as canonical values), not ASTs.
-- Interface granularity is per-file: any signature change in a file
-  busts all direct dependents, even for names they do not use.
-- Cross-file stubs cover plain functions whose return type has a
-  synthetic literal (ints, Bool, str, Unit, tuples, `Result`/`Option`
-  thereof); anything else poisons the dependent check
-  (`UnsupportedStub`) rather than checking against a wrong stub.
-  Struct/enum/trait cross-file references are recorded as
-  dependencies but not stubbed.
-- Diagnostics from stub declarations (there are none for supported
-  stubs) would be reported verbatim at combined-text line numbers;
-  file diagnostics are shifted back to file-local lines.
